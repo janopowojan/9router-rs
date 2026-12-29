@@ -17,32 +17,37 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use router_core::config_store::WarpConfig;
 use serde::{Deserialize, Serialize};
 
+use super::Trace;
+pub(super) use super::fresh::{
+    egress_key, is_burnt, is_colo_burnt, is_prefix_burnt, is_recent, same_prefix,
+};
+use super::regions::{country_advances, country_matches, next_country};
 use super::register;
-use super::rotate::next_utc_midnight;
 use super::socks::DnsCache;
-use super::{Trace, bind_socks, connect_driver, serve_socks, trace};
+pub use super::status::status_line;
+use super::status::status_value;
 
-fn now_unix() -> i64 {
+pub(super) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// One live egress generation: SOCKS front + sampled identity.
-struct Generation {
-    port: u16,
-    transport: &'static str,
-    endpoint: SocketAddr,
-    handshake_ms: u128,
-    trace: Trace,
-    pool_index: usize,
-    since_unix: i64,
-    turns: u64,
-    task: tokio::task::JoinHandle<()>,
+pub(super) struct Generation {
+    pub(super) port: u16,
+    pub(super) transport: &'static str,
+    pub(super) endpoint: SocketAddr,
+    pub(super) handshake_ms: u128,
+    pub(super) trace: Trace,
+    pub(super) pool_index: usize,
+    pub(super) since_unix: i64,
+    pub(super) turns: u64,
+    pub(super) task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Generation {
@@ -53,37 +58,69 @@ impl Drop for Generation {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct Persisted {
-    pool_index: usize,
-    rotations: u64,
-    burnt: HashMap<String, i64>,
-    last_egress: String,
-    last_country: String,
-    last_colo: String,
-    last_transport: String,
-    last_endpoint: String,
-    last_handshake_ms: u128,
-    last_rotation_unix: i64,
-    requests: u64,
-    reactive_rotations: u64,
-    proactive_rotations: u64,
+pub(super) struct Persisted {
+    pub(super) pool_index: usize,
+    pub(super) rotations: u64,
+    pub(super) burnt: HashMap<String, i64>,
+    /// When each burnt key was recorded (ledger display;
+    /// absent on pre-ledger state files).
+    pub(super) burnt_at: HashMap<String, i64>,
+    pub(super) recent_egresses: Vec<String>,
+    pub(super) last_egress: String,
+    pub(super) last_country: String,
+    pub(super) last_colo: String,
+    pub(super) last_transport: String,
+    pub(super) last_endpoint: String,
+    pub(super) last_handshake_ms: u128,
+    pub(super) last_rotation_unix: i64,
+    pub(super) requests: u64,
+    pub(super) reactive_rotations: u64,
+    pub(super) proactive_rotations: u64,
+    /// Country-loop position: index into
+    /// `config.countries` of the current target.
+    pub(super) country_index: usize,
+    /// Endpoint probe cache: endpoint -> colo last
+    /// sampled there (anycast scan memory; ordering
+    /// prefers probed non-burnt / target-country
+    /// endpoints, e.g. non-SIN over SIN).
+    pub(super) endpoint_probes: HashMap<String, String>,
 }
 
-struct Inner {
-    active: Option<Generation>,
-    spares: VecDeque<Generation>,
-    persisted: Persisted,
-    last_used_unix: i64,
-    building: bool,
+pub(super) struct Inner {
+    pub(super) active: Option<Generation>,
+    pub(super) spares: VecDeque<Generation>,
+    pub(super) persisted: Persisted,
+    pub(super) last_used_unix: i64,
+    pub(super) building_slots: std::collections::HashSet<usize>,
+    /// Fingerprint of the config the live generations
+    /// were built under; a CLI enable/set in another
+    /// process changes stored config, so the server
+    /// supervisor drops stale generations and rebuilds
+    /// instead of reporting/serving the old shape.
+    pub(super) config_fingerprint: String,
+    /// Last ensure/build failure (status honesty).
+    pub(super) last_error: String,
 }
 
 /// Shared supervisor; one per process (`AppState`) plus
 /// short-lived CLI instances for setup/status/rotate.
 pub struct Supervisor {
-    data_dir: PathBuf,
-    cache: DnsCache,
-    inner: tokio::sync::Mutex<Inner>,
-    semaphore: Arc<tokio::sync::Semaphore>,
+    pub(super) data_dir: PathBuf,
+    pub(super) cache: DnsCache,
+    pub(super) inner: tokio::sync::Mutex<Inner>,
+    pub(super) semaphore: Arc<tokio::sync::Semaphore>,
+    /// Endpoint probe cache (endpoint -> colo) +
+    /// burnt colos, mirrored out of persisted state so
+    /// build ordering can read it while the rotation
+    /// lock is held (anycast scan: prefer probed
+    /// non-burnt / target-country endpoints).
+    pub(super) probes: Mutex<ProbeCache>,
+}
+
+#[derive(Default)]
+pub(super) struct ProbeCache {
+    pub(super) map: HashMap<String, String>,
+    pub(super) burnt_colos: std::collections::HashSet<String>,
 }
 
 impl Supervisor {
@@ -91,15 +128,27 @@ impl Supervisor {
     pub fn new(data_dir: &Path) -> Arc<Self> {
         let mut cache = HashMap::new();
         cache.insert("1.1.1.1".to_string(), IpAddr::from([1, 1, 1, 1]));
+        let persisted = load_persisted(data_dir);
+        let probes = ProbeCache {
+            map: persisted.endpoint_probes.clone(),
+            burnt_colos: persisted
+                .burnt
+                .keys()
+                .filter_map(|key| key.strip_prefix("colo:").map(str::to_string))
+                .collect(),
+        };
         Arc::new(Self {
             data_dir: data_dir.to_path_buf(),
             cache: Arc::new(Mutex::new(cache)),
+            probes: Mutex::new(probes),
             inner: tokio::sync::Mutex::new(Inner {
                 active: None,
                 spares: VecDeque::new(),
-                persisted: load_persisted(data_dir),
+                persisted,
                 last_used_unix: 0,
-                building: false,
+                building_slots: std::collections::HashSet::new(),
+                config_fingerprint: String::new(),
+                last_error: String::new(),
             }),
             semaphore: Arc::new(tokio::sync::Semaphore::new(1024)),
         })
@@ -109,110 +158,88 @@ impl Supervisor {
         self.data_dir.join("warp")
     }
 
-    fn pool_path(&self, index: usize) -> PathBuf {
+    pub(super) fn pool_path(&self, index: usize) -> PathBuf {
         self.warp_dir().join(format!("pool-{index}.json"))
     }
 
-    fn cooldown_path(&self) -> PathBuf {
+    pub(super) fn cooldown_path(&self) -> PathBuf {
         self.warp_dir().join("cooldown.json")
     }
 
-    fn persist(&self, persisted: &Persisted) {
+    pub(super) fn persist(&self, persisted: &Persisted) {
         if let Ok(body) = serde_json::to_vec_pretty(persisted) {
             let _ = register::write_private(&self.warp_dir().join("state.json"), &body);
         }
     }
 
+    /// Existing pool slots below `pool` (registered
+    /// credentials on disk; usable without any API call).
+    pub(super) fn existing_slots(&self, pool: usize) -> Vec<usize> {
+        (0..pool)
+            .filter(|index| self.pool_path(*index).exists())
+            .collect()
+    }
+
     /// Register/enroll pooled devices up to `pool_size`
-    /// (setup). Returns how many pool slots exist.
+    /// (setup). Fresh registrations are paced (the
+    /// registration API 429s on bursts: device pool 6/8
+    /// then all-or-nothing failed enable). A partial pool
+    /// at/above the minimum viable size is usable: setup
+    /// succeeds with what registered, the rest fills in
+    /// on later setup/rotation after cooldown. Returns
+    /// how many pool slots exist.
     ///
     /// # Errors
-    /// Registration/enrollment or IO failure (incl. cooldown).
+    /// Fewer than the minimum viable pool registered.
     pub async fn setup(&self, config: &WarpConfig) -> anyhow::Result<usize> {
         std::fs::create_dir_all(self.warp_dir())?;
-        let pool = usize::try_from(config.pool_size).unwrap_or(4).clamp(1, 16);
+        let pool = usize::try_from(config.pool_size).unwrap_or(8).clamp(1, 16);
+        let min_viable = pool.min(3);
+        let mut fresh = 0usize;
+        let mut last_error = None;
         for index in 0..pool {
-            register::load_or_register_cooldown(
+            if self.pool_path(index).exists() {
+                continue;
+            }
+            if fresh > 0 {
+                // Pace fresh registrations ~2s apart.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            match register::load_or_register_cooldown(
                 &self.pool_path(index),
                 Some(&self.cooldown_path()),
                 config.registration_cooldown_minutes,
             )
             .await
-            .with_context(|| format!("warp pool registration {index} failed"))?;
-        }
-        Ok(pool)
-    }
-
-    /// Build one generation from pool slot `index`: connect
-    /// (endpoint failover), serve SOCKS, sample egress.
-    async fn build(
-        &self,
-        config: &WarpConfig,
-        index: usize,
-        sample: bool,
-    ) -> anyhow::Result<Generation> {
-        let (credentials, _) = register::load_or_register_cooldown(
-            &self.pool_path(index),
-            Some(&self.cooldown_path()),
-            config.registration_cooldown_minutes,
-        )
-        .await?;
-        let tls = super::tls::prepare(&credentials)?;
-        let mut candidates = Vec::new();
-        if !config.endpoint.is_empty() {
-            let parsed: SocketAddr = config
-                .endpoint
-                .parse()
-                .or_else(|_| {
-                    config
-                        .endpoint
-                        .parse::<IpAddr>()
-                        .map(|ip| SocketAddr::new(ip, 443))
-                })
-                .context("invalid warp endpoint override")?;
-            candidates.push(parsed);
-        }
-        for candidate in credentials.endpoint_candidates() {
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
-        }
-        let (driver, transport, handshake_ms, endpoint) =
-            connect_driver(&tls, &credentials, &candidates, &config.transport).await?;
-        let (listener, port) = bind_socks().await?;
-        let task = tokio::spawn(serve_socks(
-            listener,
-            self.cache.clone(),
-            Arc::new(driver),
-            port,
-            self.semaphore.clone(),
-        ));
-        let sampled = if sample {
-            match trace(port, &self.cache).await {
-                Ok(sampled) if sampled.warp_on => sampled,
-                Ok(_) => {
-                    task.abort();
-                    bail!("warp egress sample: warp not on (fail-closed)");
+            {
+                Ok((_, newly)) => {
+                    if newly {
+                        fresh += 1;
+                    }
                 }
                 Err(error) => {
-                    task.abort();
-                    return Err(error.context("warp egress sample failed (fail-closed)"));
+                    tracing::warn!(index, %error,
+                        "warp pool registration stopped; partial pool");
+                    last_error =
+                        Some(error.context(format!("warp pool registration {index} failed")));
+                    break;
                 }
             }
-        } else {
-            Trace::default()
-        };
-        Ok(Generation {
-            port,
-            transport,
-            endpoint,
-            handshake_ms,
-            trace: sampled,
-            pool_index: index,
-            since_unix: now_unix(),
-            turns: 0,
-            task,
-        })
+        }
+        let ready = self.existing_slots(pool).len();
+        if ready >= min_viable {
+            if ready < pool {
+                tracing::warn!(
+                    ready,
+                    pool,
+                    "warp partial pool usable; remaining slots register later"
+                );
+            }
+            return Ok(ready);
+        }
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("warp pool {ready}/{pool} below minimum viable {min_viable}")
+        }))
     }
 
     /// Ensure an active generation; returns its SOCKS port.
@@ -223,6 +250,15 @@ impl Supervisor {
     /// # Errors
     /// Build/sample failure; fail-closed, no direct fallback.
     pub async fn ensure_active(self: &Arc<Self>, config: &WarpConfig) -> anyhow::Result<u16> {
+        self.ensure_active_counted(config, true).await
+    }
+
+    async fn ensure_active_counted(
+        self: &Arc<Self>,
+        config: &WarpConfig,
+        count_request: bool,
+    ) -> anyhow::Result<u16> {
+        self.reload_persisted_if_idle().await;
         // Single-flight build OUTSIDE the lock: concurrent
         // first requests wait for the one builder instead of
         // racing duplicate sessions on one registration.
@@ -230,6 +266,7 @@ impl Supervisor {
             let build_index = {
                 let mut inner = self.inner.lock().await;
                 inner.last_used_unix = now_unix();
+                super::fresh::drop_stale_generations(&mut inner, config);
                 if config.idle_minutes > 0
                     && let Some(active) = &inner.active
                     && now_unix() - active.since_unix > config.idle_minutes * 60
@@ -251,19 +288,23 @@ impl Supervisor {
                             }
                         }
                     }
-                    inner.persisted.requests += 1;
+                    if count_request {
+                        inner.persisted.requests += 1;
+                    }
                     let active = inner
                         .active
                         .as_mut()
                         .ok_or_else(|| anyhow::anyhow!("warp active missing (fail-closed)"))?;
-                    active.turns += 1;
+                    if count_request {
+                        active.turns += 1;
+                    }
                     return Ok(active.port);
                 }
-                if inner.building {
+                if inner.building_slots.contains(&usize::MAX) {
                     None
                 } else {
-                    inner.building = true;
-                    let pool = usize::try_from(config.pool_size).unwrap_or(4).clamp(1, 16);
+                    inner.building_slots.insert(usize::MAX);
+                    let pool = usize::try_from(config.pool_size).unwrap_or(8).clamp(1, 16);
                     Some(inner.persisted.pool_index % pool)
                 }
             };
@@ -271,27 +312,99 @@ impl Supervisor {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             };
-            let built = self
-                .build(config, build_index, config.sample_egress())
-                .await;
+            let built = self.build_initial(config, build_index).await;
             let mut inner = self.inner.lock().await;
-            inner.building = false;
-            let generation = built?;
+            inner.building_slots.remove(&usize::MAX);
+            let generation = match built {
+                Ok(generation) => generation,
+                Err(error) => {
+                    inner.last_error = format!("{error:#}");
+                    return Err(error);
+                }
+            };
+            inner.last_error.clear();
             if inner.active.is_none() {
+                self.record_probe(&generation);
                 record_egress(&mut inner.persisted, &generation);
                 self.persist(&inner.persisted);
                 inner.active = Some(generation);
                 self.prewarm(config);
             }
-            inner.persisted.requests += 1;
+            if count_request {
+                inner.persisted.requests += 1;
+            }
             let active = inner
                 .active
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("warp active missing (fail-closed)"))?;
-            active.turns += 1;
+            if count_request {
+                active.turns += 1;
+            }
             return Ok(active.port);
         }
         bail!("warp generation build timed out (fail-closed)")
+    }
+
+    /// Initial generation: prefer registered slots
+    /// (no API call, cooldown-proof); a failed or
+    /// burnt/recent build resamples the next slot.
+    async fn build_initial(
+        self: &Arc<Self>,
+        config: &WarpConfig,
+        build_index: usize,
+    ) -> anyhow::Result<Generation> {
+        // Partial pool usable: prefer registered slots
+        // (no API call, cooldown-proof); only register
+        // on demand when no slot exists yet. A failed
+        // or burnt/recent initial build resamples the
+        // next existing slot before failing closed.
+        let pool = usize::try_from(config.pool_size).unwrap_or(8).clamp(1, 16);
+        // Country loop: initial target is the persisted
+        // loop position (ID first on a fresh loop).
+        let targeted;
+        let config = if config.country.is_empty() && !config.countries.is_empty() {
+            targeted = {
+                let mut c = config.clone();
+                let index = self.inner.lock().await.persisted.country_index;
+                c.country = c.countries[index % c.countries.len()].clone();
+                c
+            };
+            &targeted
+        } else {
+            config
+        };
+        let slots = self.ordered_slots(pool, build_index);
+        let mut built = Err(anyhow::anyhow!("warp no pool slot built"));
+        for slot in slots {
+            built = self.build(config, slot, config.sample_egress()).await;
+            let Ok(generation) = &built else { continue };
+            let rejected = config.sample_egress()
+                && ((config.burnt_ledger()
+                    && is_burnt(
+                        &self.inner.lock().await.persisted,
+                        &generation.trace.ip,
+                        now_unix(),
+                    ))
+                    || is_recent(&self.inner.lock().await.persisted, &generation.trace.ip));
+            if !rejected {
+                break;
+            }
+            tracing::info!(egress = %generation.trace.ip,
+                "warp initial probe rejected burnt/recent; resampling");
+        }
+        built
+    }
+
+    /// Cross-process reload: a CLI enable/set wrote
+    /// config + pool + state.json after this server
+    /// booted. When no generation is live, re-read
+    /// persisted state so counters/last-egress/pool
+    /// index match disk instead of boot-time zeros.
+    async fn reload_persisted_if_idle(&self) {
+        let mut inner = self.inner.lock().await;
+        if inner.active.is_none() {
+            inner.persisted = load_persisted(&self.data_dir);
+        }
     }
 
     fn proactive_due(inner: &Inner, config: &WarpConfig) -> bool {
@@ -321,16 +434,7 @@ impl Supervisor {
     ) -> anyhow::Result<u16> {
         let mut inner = self.inner.lock().await;
         if burn && config.burnt_ledger() {
-            let ip = inner
-                .active
-                .as_ref()
-                .map_or_else(String::new, |active| active.trace.ip.clone());
-            if !ip.is_empty() {
-                inner
-                    .persisted
-                    .burnt
-                    .insert(ip, next_utc_midnight(now_unix()));
-            }
+            self.burn_current(&mut inner, config);
         }
         self.rotate_locked(&mut inner, config, reason).await?;
         self.persist(&inner.persisted);
@@ -341,115 +445,310 @@ impl Supervisor {
             .ok_or_else(|| anyhow::anyhow!("warp active missing after rotate"))
     }
 
+    /// One rotation candidate: pre-warmed spare first,
+    /// then distinct pool slots, then one replenished
+    /// registration beyond the pool (cap 16, cooldown
+    /// honored). `Ok(None)` = pool full, stop sampling.
+    async fn build_candidate(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        config: &WarpConfig,
+        pool: usize,
+        attempt: usize,
+        attempts: usize,
+        replenished: &mut bool,
+    ) -> anyhow::Result<Option<Generation>> {
+        let region_cap = if config.region_strict || !config.country.is_empty() {
+            2
+        } else {
+            1
+        };
+        if attempt == 1
+            && let Some(spare) = inner.spares.pop_front()
+        {
+            return Ok(Some(spare));
+        }
+        let index = if attempt > attempts {
+            *replenished = true;
+            // Cooldown gates only fresh registrations
+            // beyond the pool; pooled rotation already ran.
+            if register::cooldown_until(&self.cooldown_path()).is_some() {
+                return Ok(None);
+            }
+            let ready = (0..16).filter(|i| self.pool_path(*i).exists()).count();
+            if ready >= 16 {
+                return Ok(None);
+            }
+            tracing::info!(
+                slot = ready,
+                "warp pool exhausted; replenishing registration"
+            );
+            ready
+        } else {
+            // Partial pool: sample registered slots only
+            // (missing slots would hit the registration
+            // API/cooldown mid-rotation).
+            let existing = self.existing_slots(pool);
+            if existing.is_empty() {
+                (inner.persisted.pool_index + attempt) % pool
+            } else {
+                existing[(inner.persisted.pool_index + attempt) % existing.len()]
+            }
+        };
+        if attempt == 1 {
+            inner.persisted.pool_index = index;
+        }
+        self.build_capped(config, index, config.sample_egress(), region_cap)
+            .await
+            .map(Some)
+    }
+
     async fn rotate_locked(
         self: &Arc<Self>,
         inner: &mut Inner,
         config: &WarpConfig,
         reason: &str,
     ) -> anyhow::Result<()> {
-        let pool = usize::try_from(config.pool_size).unwrap_or(4).clamp(1, 16);
+        // Country loop (Harry: ID->SG->MY->loop):
+        // every rotation advances the preferred country
+        // to the next in the list, skipping burnt
+        // countries; position persists across restarts.
+        // Quota-escape: colo burnt -> flip transport
+        // (H3 L4 <-> H2 CONNECT-IP identity) + relax
+        // region; anycast geography cannot steer colo.
+        let colo_burnt = reason == "reactive"
+            && inner
+                .active
+                .as_ref()
+                .is_some_and(|a| is_colo_burnt(&inner.persisted, &a.trace.colo, now_unix()));
+        let escape;
+        let config = if colo_burnt || !config.countries.is_empty() {
+            escape = {
+                let mut c = config.clone();
+                if !c.countries.is_empty() {
+                    let current = if c.country.is_empty() {
+                        c.countries[inner.persisted.country_index % c.countries.len()].clone()
+                    } else {
+                        c.country.clone()
+                    };
+                    // Manual/proactive/reactive advance;
+                    // connect-retry keeps the target so a
+                    // transport retry consumes no loop step.
+                    let next = if country_advances(reason) {
+                        let now = now_unix();
+                        next_country(&c.countries, &current, |code| {
+                            inner
+                                .persisted
+                                .burnt
+                                .get(&format!("country:{code}"))
+                                .is_some_and(|expiry| *expiry > now)
+                        })
+                    } else {
+                        current.clone()
+                    };
+                    inner.persisted.country_index = c
+                        .countries
+                        .iter()
+                        .position(|code| *code == next)
+                        .unwrap_or(0);
+                    if next != current {
+                        tracing::info!(from = %current, to = %next, "warp country rotation");
+                    }
+                    c.country = next;
+                }
+                if colo_burnt {
+                    c.transport = if c.transport == "h2" {
+                        "h3".into()
+                    } else {
+                        "h2".into()
+                    };
+                    c.region = "any".into();
+                    c.region_strict = false;
+                    // Same-endpoint flip: H3 198.2 -> H2
+                    // 198.2 is the pin-valid pair (device
+                    // PASS18 FAIL5); wandering anycast on
+                    // flip only harvested cert failures.
+                    // H2 restriction still wins if active
+                    // H3 endpoint was not the enrolled one.
+                    if let Some(active) = &inner.active {
+                        c.endpoint = active.endpoint.to_string();
+                    }
+                    tracing::info!(transport = %c.transport, endpoint = %c.endpoint, "warp quota escape: colo burnt, flipping transport");
+                }
+                c
+            };
+            &escape
+        } else {
+            config
+        };
+        if config.force_registration {
+            return self.rotate_fresh(inner, config, reason).await;
+        }
+        self.rotate_pooled(inner, config, reason).await
+    }
+
+    /// Pooled rotation (no registration API call): also
+    /// the honest fallback when force-fresh is blocked
+    /// by the registration cooldown.
+    pub(super) async fn rotate_pooled(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        config: &WarpConfig,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let pool = usize::try_from(config.pool_size).unwrap_or(8).clamp(1, 16);
+        // Sampling budget: at least one build per pool slot
+        // (plus configured attempts) so duplicate/burnt
+        // samples cannot exhaust rotation early; then one
+        // replenished registration if the pool is spent.
         let attempts = usize::try_from(config.sample_attempts)
-            .unwrap_or(4)
-            .clamp(1, 16);
+            .unwrap_or(8)
+            .clamp(1, 32)
+            .max(pool);
         let current_ip = inner
             .active
             .as_ref()
             .map_or_else(String::new, |active| active.trace.ip.clone());
+        let now = now_unix();
+        inner.persisted.burnt.retain(|_, expiry| *expiry > now);
         let mut last_error = None;
-        for attempt in 0..attempts {
-            // Prefer a pre-warmed spare; else build fresh
-            // from the next pool slot (identity rotation).
-            let candidate = if let Some(spare) = inner.spares.pop_front() {
-                spare
-            } else {
-                inner.persisted.pool_index = (inner.persisted.pool_index + 1) % pool;
-                match self
-                    .build(config, inner.persisted.pool_index, config.sample_egress())
-                    .await
-                {
-                    Ok(generation) => generation,
-                    Err(error) => {
-                        last_error = Some(error);
-                        continue;
-                    }
+        // Tier-2 fallback: non-burnt, non-current egress
+        // seen recently; accepted only after the full
+        // sampling budget + replenish find nothing fresher.
+        let mut fallback: Option<Generation> = None;
+        let mut replenished = false;
+        // Seen-set: SIN v4 pool is 2 pairs; resampling
+        // burnt pairs for the full budget only adds
+        // latency. 3 consecutive already-seen candidates
+        // = pool exhausted, accept fallback / fail fast.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut repeats = 0usize;
+        // Country-only misses sampled before accepting
+        // best-effort: anycast may never deliver the
+        // target country (SIN pool traces ID), so
+        // sampling the whole pool for it only adds
+        // latency (device rotations ~60-90s).
+        let mut country_misses = 0usize;
+        let mut attempt = 0;
+        while attempt < attempts || (!replenished && attempt < attempts + 2) {
+            attempt += 1;
+            let candidate = match self
+                .build_candidate(inner, config, pool, attempt, attempts, &mut replenished)
+                .await
+            {
+                Ok(Some(generation)) => generation,
+                Ok(None) => break,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
                 }
             };
-            let fresh = candidate.trace.ip != current_ip
-                && !(config.burnt_ledger()
-                    && is_burnt(&inner.persisted, &candidate.trace.ip, now_unix()));
-            if config.sample_egress() && !fresh && attempt + 1 < attempts {
-                tracing::info!(
-                    egress = %candidate.trace.ip,
-                    "warp spare duplicate/burnt; sampling another"
-                );
-                inner.persisted.pool_index = (candidate.pool_index + 1) % pool;
-                continue;
+            if !config.sample_egress() {
+                self.accept(inner, config, candidate, reason);
+                return Ok(());
             }
-            inner.active = Some(candidate);
-            inner.persisted.rotations += 1;
-            match reason {
-                "reactive" => inner.persisted.reactive_rotations += 1,
-                "proactive" => inner.persisted.proactive_rotations += 1,
-                _ => {}
+            let ip = &candidate.trace.ip;
+            let burnt = config.burnt_ledger() && is_burnt(&inner.persisted, ip, now_unix());
+            let colo_burnt = config.burnt_ledger()
+                && is_colo_burnt(&inner.persisted, &candidate.trace.colo, now_unix());
+            let duplicate = *ip == current_ip;
+            let recent = is_recent(&inner.persisted, ip);
+            // Prefix diversity before admit: same /32
+            // as current or a burnt prefix is soft-bad
+            // (fallback tier), not a hard /64 burn.
+            let prefix_bad = config.burnt_ledger()
+                && (is_prefix_burnt(&inner.persisted, ip, now_unix())
+                    || same_prefix(ip, &current_ip));
+            // Country loop admission: off-target country
+            // is soft-bad (fallback tier) — prefer the
+            // loop's next country, never brick on it.
+            let country_bad = !country_matches(
+                &config.country,
+                &candidate.trace.country,
+                &candidate.trace.colo,
+            );
+            if !burnt && !colo_burnt && !duplicate && !recent && !prefix_bad && !country_bad {
+                self.accept(inner, config, candidate, reason);
+                return Ok(());
             }
-            inner.persisted.last_rotation_unix = now_unix();
-            if let Some(active) = &inner.active {
-                record_egress(&mut inner.persisted, active);
+            if country_bad && !burnt && !colo_burnt && !duplicate && !recent && !prefix_bad {
+                country_misses += 1;
+                if country_misses >= 2 {
+                    tracing::warn!(egress = %candidate.trace.ip, country = %config.country,
+                        "warp country preference unmet after sampling; best-effort egress");
+                    self.accept(inner, config, candidate, reason);
+                    return Ok(());
+                }
             }
-            self.persist(&inner.persisted);
-            self.prewarm(config);
+            if !seen.insert(egress_key(ip)) {
+                repeats += 1;
+                if repeats >= 3 {
+                    tracing::info!(egress = %ip,
+                        "warp rotation pool exhausted (seen-set); stopping sampling");
+                    break;
+                }
+            }
+            if !burnt && !duplicate && fallback.is_none() {
+                fallback = Some(candidate);
+            } else {
+                tracing::info!(egress = %ip, burnt, duplicate, recent,
+                    "warp candidate rejected; sampling another");
+                last_error = Some(anyhow::anyhow!(
+                    "warp spare duplicate/burnt egress sampled (fail-closed)"
+                ));
+            }
+        }
+        if let Some(candidate) = fallback {
+            tracing::warn!(egress = %candidate.trace.ip,
+                "warp rotation accepting recent (unburnt) egress after sampling budget");
+            self.accept(inner, config, candidate, reason);
             return Ok(());
         }
         Err(last_error
             .unwrap_or_else(|| anyhow::anyhow!("no fresh warp egress sampled (fail-closed)")))
     }
 
-    /// Background-fill spares up to `spare_count`.
-    fn prewarm(self: &Arc<Self>, config: &WarpConfig) {
-        let wanted = usize::try_from(config.spare_count).unwrap_or(1).min(3);
-        if wanted == 0 {
-            return;
-        }
-        let supervisor = self.clone();
-        let config = config.clone();
-        tokio::spawn(async move {
-            loop {
-                let (have, building, next_index) = {
-                    let mut inner = supervisor.inner.lock().await;
-                    if inner.building || inner.spares.len() >= wanted {
-                        return;
-                    }
-                    inner.building = true;
-                    let pool = usize::try_from(config.pool_size).unwrap_or(4).clamp(1, 16);
-                    (
-                        inner.spares.len(),
-                        true,
-                        (inner.persisted.pool_index + 1 + inner.spares.len()) % pool,
-                    )
-                };
-                let _ = (have, building);
-                let built = supervisor
-                    .build(&config, next_index, config.sample_egress())
-                    .await;
-                let mut inner = supervisor.inner.lock().await;
-                inner.building = false;
-                match built {
-                    Ok(generation) => inner.spares.push_back(generation),
-                    Err(error) => {
-                        tracing::debug!(%error, "warp spare prewarm failed");
-                        return;
-                    }
-                }
-            }
-        });
-    }
-
     /// Rich status view (no secrets): config options, live
     /// egress IP/country/colo/transport/endpoint/latency,
     /// spares, counters, burnt count, cooldown.
-    pub async fn status(&self, config: &WarpConfig) -> serde_json::Value {
+    pub async fn status(self: &Arc<Self>, config: &WarpConfig) -> serde_json::Value {
+        // Enabled warp must be running in THIS process:
+        // a CLI enable builds its generation in the CLI
+        // process, which dies on exit, so the server
+        // supervisor builds its own on first status/
+        // request instead of reporting running=false
+        // with a usable pool on disk (device probe
+        // PASS11 FAIL5). Build failure stays honest:
+        // running=false + lastError, never fake success.
+        // Non-blocking (Harry device 2026-12-29): status
+        // must never wait on a tunnel dial — a reset
+        // endpoint (quinn sendmsg EIO) left Settings stuck
+        // on "checking warp status" with no settings UI.
+        // Kick ensure-active in the background (single
+        // flight via building_slots) and answer from
+        // cached/persisted state immediately; the panel
+        // polls and shows building/lastError honestly.
+        let building = {
+            let inner = self.inner.lock().await;
+            config.enabled && inner.active.is_none() && !inner.building_slots.contains(&usize::MAX)
+        };
+        if building {
+            let supervisor = Arc::clone(self);
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Err(error) = supervisor.ensure_active_counted(&config, false).await {
+                    tracing::warn!(%error, "warp status ensure-active failed");
+                }
+            });
+        }
         let inner = self.inner.lock().await;
-        status_value(config, &inner, &self.cooldown_path(), &self.warp_dir())
+        let mut value = status_value(config, &inner, &self.cooldown_path(), &self.warp_dir());
+        value["building"] = serde_json::json!(
+            config.enabled
+                && (building || inner.building_slots.contains(&usize::MAX))
+                && inner.active.is_none()
+        );
+        value
     }
 
     /// Status from persisted state only (CLI/doctor when no
@@ -461,7 +760,9 @@ impl Supervisor {
             spares: VecDeque::new(),
             persisted: load_persisted(data_dir),
             last_used_unix: 0,
-            building: false,
+            building_slots: std::collections::HashSet::new(),
+            config_fingerprint: String::new(),
+            last_error: String::new(),
         };
         status_value(
             config,
@@ -472,18 +773,35 @@ impl Supervisor {
     }
 }
 
-fn is_burnt(persisted: &Persisted, ip: &str, now: i64) -> bool {
-    !ip.is_empty() && persisted.burnt.get(ip).is_some_and(|expiry| *expiry > now)
-}
-
-fn record_egress(persisted: &mut Persisted, generation: &Generation) {
+pub(super) fn record_egress(persisted: &mut Persisted, generation: &Generation) {
     persisted.pool_index = generation.pool_index;
+    if !generation.trace.ip.is_empty() {
+        persisted
+            .recent_egresses
+            .retain(|ip| ip != &generation.trace.ip);
+        persisted.recent_egresses.push(generation.trace.ip.clone());
+        let excess = persisted.recent_egresses.len().saturating_sub(16);
+        persisted.recent_egresses.drain(..excess);
+    }
     persisted.last_egress.clone_from(&generation.trace.ip);
     persisted.last_country.clone_from(&generation.trace.country);
     persisted.last_colo.clone_from(&generation.trace.colo);
     persisted.last_transport = generation.transport.to_string();
     persisted.last_endpoint = generation.endpoint.to_string();
     persisted.last_handshake_ms = generation.handshake_ms;
+    if !generation.trace.colo.is_empty() {
+        if persisted.endpoint_probes.len() >= 64
+            && !persisted
+                .endpoint_probes
+                .contains_key(&generation.endpoint.to_string())
+        {
+            persisted.endpoint_probes.clear();
+        }
+        persisted.endpoint_probes.insert(
+            generation.endpoint.to_string(),
+            generation.trace.colo.clone(),
+        );
+    }
 }
 
 fn load_persisted(data_dir: &Path) -> Persisted {
@@ -491,158 +809,4 @@ fn load_persisted(data_dir: &Path) -> Persisted {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
-}
-
-fn status_value(
-    config: &WarpConfig,
-    inner: &Inner,
-    cooldown_path: &Path,
-    warp_dir: &Path,
-) -> serde_json::Value {
-    let persisted = &inner.persisted;
-    let now = now_unix();
-    let burnt_live = persisted
-        .burnt
-        .values()
-        .filter(|expiry| **expiry > now)
-        .count();
-    let pool_ready = (0..16)
-        .filter(|index| warp_dir.join(format!("pool-{index}.json")).exists())
-        .count();
-    let active = inner.active.as_ref().map(|generation| {
-        serde_json::json!({
-            "egressIp": generation.trace.ip,
-            "country": generation.trace.country,
-            "colo": generation.trace.colo,
-            "region": region(&generation.trace),
-            "warpOn": generation.trace.warp_on,
-            "transport": generation.transport,
-            "endpoint": generation.endpoint.to_string(),
-            "handshakeMs": generation.handshake_ms,
-            "poolIndex": generation.pool_index,
-            "sinceUnix": generation.since_unix,
-            "ageSeconds": now - generation.since_unix,
-            "turns": generation.turns,
-            "socksPort": generation.port,
-        })
-    });
-    serde_json::json!({
-        "enabled": config.enabled,
-        "running": inner.active.is_some(),
-        "options": {
-            "proactive": config.proactive(),
-            "reactive": config.reactive(),
-            "lanes": config.lanes,
-            "maxHops": config.max_hops,
-            "proactiveTurns": config.proactive_turns,
-            "proactiveMinutes": config.proactive_minutes,
-            "minRotateSeconds": config.min_rotate_seconds,
-            "spareCount": config.spare_count,
-            "poolSize": config.pool_size,
-            "sampleAttempts": config.sample_attempts,
-            "sampleEgress": config.sample_egress(),
-            "burntLedger": config.burnt_ledger(),
-            "registrationCooldownMinutes": config.registration_cooldown_minutes,
-            "transport": config.transport,
-            "endpoint": config.endpoint,
-            "idleMinutes": config.idle_minutes,
-            "maxConcurrent": config.max_concurrent,
-        },
-        "active": active,
-        "sparesReady": inner.spares.len(),
-        "poolReady": pool_ready,
-        "lastEgress": {
-            "ip": persisted.last_egress,
-            "country": persisted.last_country,
-            "colo": persisted.last_colo,
-            "transport": persisted.last_transport,
-            "endpoint": persisted.last_endpoint,
-            "handshakeMs": persisted.last_handshake_ms,
-        },
-        "counters": {
-            "requests": persisted.requests,
-            "rotations": persisted.rotations,
-            "reactiveRotations": persisted.reactive_rotations,
-            "proactiveRotations": persisted.proactive_rotations,
-            "burntEgresses": burnt_live,
-        },
-        "lastRotationUnix": persisted.last_rotation_unix,
-        "registrationCooldownUntilUnix": register::cooldown_until(cooldown_path),
-    })
-}
-
-fn region(trace: &Trace) -> String {
-    match (trace.country.is_empty(), trace.colo.is_empty()) {
-        (false, false) => format!("{} ({})", trace.country, trace.colo),
-        (false, true) => trace.country.clone(),
-        (true, false) => trace.colo.clone(),
-        (true, true) => String::new(),
-    }
-}
-
-/// One-line human status for CLI/doctor.
-#[must_use]
-pub fn status_line(status: &serde_json::Value) -> String {
-    let active = &status["active"];
-    let (ip, region, transport) = if active.is_object() {
-        (
-            active["egressIp"].as_str().unwrap_or(""),
-            active["region"].as_str().unwrap_or(""),
-            active["transport"].as_str().unwrap_or(""),
-        )
-    } else {
-        (
-            status["lastEgress"]["ip"].as_str().unwrap_or(""),
-            status["lastEgress"]["country"].as_str().unwrap_or(""),
-            status["lastEgress"]["transport"].as_str().unwrap_or(""),
-        )
-    };
-    format!(
-        "warp:     {} running={} egress={} region={} transport={} spares={} pool={} rotations={} burnt={}",
-        if status["enabled"].as_bool() == Some(true) {
-            "enabled"
-        } else {
-            "off"
-        },
-        status["running"].as_bool() == Some(true),
-        if ip.is_empty() { "-" } else { ip },
-        if region.is_empty() { "-" } else { region },
-        if transport.is_empty() { "-" } else { transport },
-        status["sparesReady"],
-        status["poolReady"],
-        status["counters"]["rotations"],
-        status["counters"]["burntEgresses"],
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Persisted, is_burnt, status_line};
-    use router_core::config_store::normalize_warp;
-
-    #[test]
-    fn status_shape_no_secrets() {
-        let config = normalize_warp(None);
-        let status = super::Supervisor::persisted_status(
-            std::path::Path::new("/nonexistent-warp-test"),
-            &config,
-        );
-        assert_eq!(status["enabled"], false);
-        assert_eq!(status["options"]["maxHops"], 2);
-        assert_eq!(status["options"]["transport"], "auto");
-        let line = status_line(&status);
-        assert!(line.contains("warp:"), "{line}");
-        let text = status.to_string();
-        assert!(!text.contains("token"), "{text}");
-        assert!(!text.contains("private"), "{text}");
-    }
-
-    #[test]
-    fn burnt_ledger_expiry() {
-        let mut persisted = Persisted::default();
-        persisted.burnt.insert("104.28.1.1".to_string(), 2_000);
-        assert!(is_burnt(&persisted, "104.28.1.1", 1_999));
-        assert!(!is_burnt(&persisted, "104.28.1.1", 2_000));
-        assert!(!is_burnt(&persisted, "", 1_000));
-    }
 }

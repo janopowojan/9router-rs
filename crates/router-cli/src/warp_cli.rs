@@ -19,7 +19,7 @@ pub(crate) struct WarpOptions {
     /// Provider lanes, comma-separated slugs (zen,kilo,custom…).
     #[arg(long)]
     lanes: Option<String>,
-    /// Max reactive hops per request (1..=5).
+    /// Max reactive hops per request (1..=5, default 3).
     #[arg(long)]
     max_hops: Option<i64>,
     /// Proactive turns per egress.
@@ -31,10 +31,10 @@ pub(crate) struct WarpOptions {
     /// Minimum seconds between proactive rotations.
     #[arg(long)]
     min_rotate_seconds: Option<i64>,
-    /// Pre-warmed spare sessions (0..=3).
+    /// Pre-warmed spare sessions (0..=5, default 2).
     #[arg(long)]
     spare_count: Option<i64>,
-    /// Pooled registrations (1..=16).
+    /// Pooled registrations (1..=16, default 8).
     #[arg(long)]
     pool_size: Option<i64>,
     /// Egress sampling attempts per rotation.
@@ -46,6 +46,9 @@ pub(crate) struct WarpOptions {
     /// Burnt-egress ledger on/off.
     #[arg(long)]
     burnt_ledger: Option<bool>,
+    /// Burnt-egress expiry minutes (5..=1440, default 60).
+    #[arg(long)]
+    burnt_minutes: Option<i64>,
     /// Registration 429 cooldown minutes.
     #[arg(long)]
     registration_cooldown_minutes: Option<i64>,
@@ -61,6 +64,9 @@ pub(crate) struct WarpOptions {
     /// Max concurrent tunnel streams.
     #[arg(long)]
     max_concurrent: Option<i64>,
+    /// Force fresh registration (/64 reset) on rotation.
+    #[arg(long)]
+    force_registration: Option<bool>,
 }
 
 #[derive(Subcommand)]
@@ -89,7 +95,12 @@ pub(crate) enum WarpCommand {
         json: bool,
     },
     /// Rotate the Warp egress now and show fresh status.
-    Rotate,
+    Rotate {
+        /// Force a fresh registration (/64 reset) for
+        /// this rotation only (not persisted).
+        #[arg(long)]
+        fresh: bool,
+    },
     /// W0 MASQUE L4 spike: register + prove egress
     /// rotation. Dev only; routes no production traffic.
     #[command(hide = true)]
@@ -154,6 +165,7 @@ fn write_warp_config(
     set("sampleAttempts", options.sample_attempts.map(Into::into));
     set("sampleEgress", options.sample_egress.map(Into::into));
     set("burntLedger", options.burnt_ledger.map(Into::into));
+    set("burntMinutes", options.burnt_minutes.map(Into::into));
     set(
         "registrationCooldownMinutes",
         options.registration_cooldown_minutes.map(Into::into),
@@ -168,6 +180,10 @@ fn write_warp_config(
     );
     set("idleMinutes", options.idle_minutes.map(Into::into));
     set("maxConcurrent", options.max_concurrent.map(Into::into));
+    set(
+        "forceRegistration",
+        options.force_registration.map(Into::into),
+    );
     std::fs::create_dir_all(&config.data_dir)?;
     let body = serde_json::to_vec_pretty(&root)?;
     let tmp = config.data_dir.join("config.json.tmp");
@@ -252,8 +268,11 @@ pub(crate) fn run(command: &WarpCommand) -> anyhow::Result<()> {
             out_line(format_args!("{}", warp_config.doctor_line()))?;
             Ok(())
         }
-        WarpCommand::Rotate => {
-            let warp_config = config.stored.warp.clone();
+        WarpCommand::Rotate { fresh } => {
+            let mut warp_config = config.stored.warp.clone();
+            if *fresh {
+                warp_config.force_registration = true;
+            }
             if !warp_config.enabled {
                 anyhow::bail!("warp is disabled; run `warp enable` first");
             }

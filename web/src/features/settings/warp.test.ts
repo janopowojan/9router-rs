@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { warpHeadline, warpSettingsPayload, type WarpOptions, type WarpStatus } from './warp'
+import {
+  burntCountdown,
+  warpHeadline,
+  warpSettingsPayload,
+  type WarpOptions,
+  type WarpStatus,
+} from './warp'
 
 const options: WarpOptions = {
   proactive: true,
@@ -14,19 +20,26 @@ const options: WarpOptions = {
   sampleAttempts: 3,
   sampleEgress: true,
   burntLedger: true,
+  burntMinutes: 60,
   registrationCooldownMinutes: 15,
   transport: 'auto',
   endpoint: '',
+  region: 'apac',
+  regionStrict: false,
+  countries: ['ID', 'SG', 'MY'],
   idleMinutes: 0,
   maxConcurrent: 64,
+  forceRegistration: false,
 }
 
 describe('warp panel helpers', () => {
   it('builds full settings payload with parsed lanes', () => {
-    const payload = warpSettingsPayload(true, options, 'Zen, kilo , custom-1')
+    const payload = warpSettingsPayload(true, options, 'Zen, kilo , custom-1', 'id, sg ,my')
     expect(payload.warp.enabled).toBe(true)
     expect(payload.warp.lanes).toEqual(['zen', 'kilo', 'custom-1'])
     expect(payload.warp.maxHops).toBe(2)
+    expect(payload.warp.region).toBe('apac')
+    expect(payload.warp.countries).toEqual(['ID', 'SG', 'MY'])
   })
 
   it('headlines off, idle and live egress', () => {
@@ -37,6 +50,8 @@ describe('warp panel helpers', () => {
       active: null,
       sparesReady: 0,
       poolReady: 0,
+      currentCountry: 'ID',
+      nextCountry: 'SG',
       lastEgress: { ip: '', country: '', colo: '', transport: '' },
       counters: {
         requests: 0,
@@ -45,6 +60,10 @@ describe('warp panel helpers', () => {
         proactiveRotations: 0,
         burntEgresses: 0,
       },
+      bestColo: '',
+      bestRegion: '',
+      quotaResetUnix: 0,
+      quotaResetInSeconds: 0,
       registrationCooldownUntilUnix: 0,
     }
     expect(warpHeadline(base)).toBe('off')
@@ -59,6 +78,14 @@ describe('warp panel helpers', () => {
           country: 'US',
           colo: 'SEA',
           region: 'US (SEA)',
+          coloRegion: 'north-america',
+          coloCountry: 'US',
+          preferredRegion: 'apac',
+          regionMatch: false,
+          preferredCountry: 'ID',
+          nextCountry: 'SG',
+          countryMatch: false,
+          countryReason: 'ID unmet',
           warpOn: true,
           transport: 'h2-connect-ip',
           endpoint: '162.159.198.2:443',
@@ -69,5 +96,13 @@ describe('warp panel helpers', () => {
         },
       })
     ).toBe('104.28.1.2 · US (SEA) · h2-connect-ip · warp=on')
+  })
+})
+
+describe('burnt ledger countdown', () => {
+  it('ticks down to expiry', () => {
+    expect(burntCountdown(1000, 900)).toBe('1m 40s')
+    expect(burntCountdown(1000, 1000)).toBe('0s')
+    expect(burntCountdown(10000, 0)).toBe('2h 46m 40s')
   })
 })

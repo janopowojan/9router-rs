@@ -16,6 +16,7 @@
   import { getBlockedModelIds } from '../modelCheckAll'
   import type { ProviderModelsState } from './modelSection.svelte'
   import { handleImportLiveCatalogModels } from './compatibleModelActions'
+  import { syncMetaLine } from './syncMode'
   import {
     toggleModelSelected,
     handleToolbarToggleAll,
@@ -134,12 +135,27 @@
               onSelect={() => handleCheckLatestModels(s)}
             />
           {/if}
-          <MenuItem
-            label="Sync Models"
-            icon="sync"
-            disabled={s.isSyncingModels}
-            onSelect={() => handleSyncModelDeprecations(s)}
-          />
+          {#if s.isBuiltinSync}
+            <MenuItem
+              label="Sync all latest models"
+              icon="sync"
+              disabled={s.isSyncingModels}
+              onSelect={() => handleSyncModelDeprecations(s, false)}
+            />
+            <MenuItem
+              label="Sync free models only"
+              icon="sync"
+              disabled={s.isSyncingModels}
+              onSelect={() => handleSyncModelDeprecations(s, true)}
+            />
+          {:else}
+            <MenuItem
+              label="Sync Models"
+              icon="sync"
+              disabled={s.isSyncingModels}
+              onSelect={() => handleSyncModelDeprecations(s)}
+            />
+          {/if}
         {/if}
         <div role="separator" class="my-1 border-t border-border-subtle"></div>
         {#if s.visibleModels.length > 0}
@@ -161,6 +177,10 @@
     </div>
   </div>
 
+  {#if syncMetaLine(s.providerId, s.syncMeta)}
+    <p class="mb-3 text-xs text-text-muted">{syncMetaLine(s.providerId, s.syncMeta)}</p>
+  {/if}
+
   {#if s.isCheckingAll || s.isCheckingLatest || s.isImportingLiveCatalogModels || s.isSyncingModels}
     <p role="status" class="mb-3 text-xs text-text-muted">
       {#if s.isCheckingAll}
@@ -170,6 +190,22 @@
       {#if s.isImportingLiveCatalogModels}Fetching the model catalog.{/if}
       {#if s.isSyncingModels}Syncing models.{/if}
     </p>
+  {/if}
+
+  {#if s.activeModelTestReply}
+    <div
+      class="mb-3 flex items-start gap-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-600 dark:text-emerald-400"
+    >
+      <span class="material-symbols-outlined shrink-0 text-base">check_circle</span>
+      <span class="min-w-0 flex-1 break-words">{s.activeModelTestReply}</span>
+      <button
+        type="button"
+        aria-label="Dismiss model test reply"
+        onclick={() => (s.activeModelTestReply = null)}
+      >
+        <span class="material-symbols-outlined text-base">close</span>
+      </button>
+    </div>
   {/if}
 
   {#if s.activeModelTestError}

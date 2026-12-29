@@ -10,6 +10,7 @@ pub(crate) mod evals;
 pub(crate) mod headroom;
 pub(crate) mod keys;
 pub(crate) mod models;
+pub(crate) mod oauth;
 pub(crate) mod policy;
 pub(crate) mod provider;
 pub(crate) mod sync;
@@ -308,6 +309,31 @@ fn stub_database_engine_routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/jailbreak/models/catalog", get api_jailbreak_catalog);
     route!(cfg, "/api/tunnel/status", get api_tunnel_status);
     route!(cfg, "/api/warp/status", get api_warp_status);
+    // OAuth core (O1): pkce/import/callback-result real;
+    // remaining flows named 501 (O2/O3), never bare 404.
+    route!(cfg, "/api/oauth/pkce/authorize", get crate::routes::oauth::api_oauth_pkce_authorize);
+    route!(cfg, "/api/oauth/pkce/exchange", post crate::routes::oauth::api_oauth_pkce_exchange);
+    route!(cfg, "/api/oauth/callback-result", get crate::routes::oauth::api_oauth_callback_result);
+    // O2/O3 special imports shadow the generic import route
+    // (cursor needs machine-id validation the generic core
+    // does not claim).
+    route!(cfg, "/api/oauth/device/start", post crate::routes::oauth::api_oauth_device_start);
+    route!(cfg, "/api/oauth/device/poll", post crate::routes::oauth::api_oauth_device_poll);
+    route!(cfg, "/api/oauth/kiro/import", post crate::routes::oauth::api_kiro_import);
+    route!(cfg, "/api/oauth/kiro/social-authorize", get crate::routes::oauth::api_kiro_social_authorize);
+    route!(cfg, "/api/oauth/kiro/social-exchange", post crate::routes::oauth::api_kiro_social_exchange);
+    route!(cfg, "/api/oauth/kiro/usage", get crate::routes::oauth::api_kiro_usage);
+    route!(cfg, "/api/oauth/kiro/import-cli-proxy", post crate::routes::oauth::api_oauth_gap);
+    route!(cfg, "/api/oauth/kiro/api-key", post crate::routes::oauth::api_kiro_api_key);
+    route!(cfg, "/api/oauth/antigravity/authorize", get crate::routes::oauth::api_antigravity_authorize, post crate::routes::oauth::api_antigravity_authorize_post);
+    route!(cfg, "/api/oauth/antigravity/exchange", post crate::routes::oauth::api_antigravity_exchange);
+    route!(cfg, "/api/oauth/antigravity/import", post crate::routes::oauth::api_antigravity_import);
+    route!(cfg, "/api/oauth/antigravity/usage", get crate::routes::oauth::api_antigravity_usage);
+    route!(cfg, "/api/oauth/cursor/import", post crate::routes::oauth::api_oauth_gap);
+    route!(cfg, "/api/oauth/{provider}/import", post crate::routes::oauth::api_oauth_import);
+    cfg.service(
+        web::resource("/api/oauth/{rest:.*}").route(web::to(crate::routes::oauth::api_oauth_gap)),
+    );
     route!(cfg, "/api/warp/rotate", post api_warp_rotate);
     route!(cfg, "/api/tunnel/enable", post api_gap_tunnel);
     route!(cfg, "/api/tunnel/disable", post api_gap_tunnel);
@@ -351,6 +377,7 @@ fn spa_routes(cfg: &mut web::ServiceConfig) {
         "/",
         "/login",
         "/callback",
+        "/oauth/callback",
         "/dashboard",
         "/media",
         "/connections",

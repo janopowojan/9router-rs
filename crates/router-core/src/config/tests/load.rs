@@ -168,13 +168,17 @@ fn caveman_wenyan_level_heals_to_full_flat_and_nested() {
 
 #[test]
 fn warp_defaults_off_fresh_and_imported() {
-    // Fresh: off, proactive on, Zen+Kilo, 2 hops.
+    // Fresh: off, proactive on, Zen+Kilo, 3 hops (hard max 5).
     let (config, invalid) = load_from_bytes(None);
     assert!(!invalid);
     assert!(!config.warp.enabled);
     assert!(config.warp.proactive());
     assert_eq!(config.warp.lanes, ["zen", "kilo"]);
-    assert_eq!(config.warp.max_hops, 2);
+    assert_eq!(config.warp.max_hops, 3);
+    assert_eq!(config.warp.pool_size, 8);
+    assert_eq!(config.warp.sample_attempts, 8);
+    assert_eq!(config.warp.burnt_minutes, 60);
+    assert_eq!(config.warp.countries.len(), 0);
     // Imported without warp: same defaults.
     let (config, _) = load_from_bytes(Some(br#"{"port":20128}"#));
     assert!(!config.warp.enabled);
@@ -201,15 +205,26 @@ fn warp_defaults_off_fresh_and_imported() {
     assert_eq!(config.warp.proactive_turns, 20);
     assert_eq!(config.warp.transport, "auto");
     let (config, _) = load_from_bytes(Some(
-        br#"{"warp":{"enabled":true,"reactive":false,"proactiveTurns":0,"spareCount":99,"poolSize":0,"transport":"bogus","endpoint":"not-an-ip","maxConcurrent":99999}}"#,
+        br#"{"warp":{"enabled":true,"reactive":false,"proactiveTurns":0,"spareCount":99,"poolSize":0,"burntMinutes":99999,"transport":"bogus","endpoint":"not-an-ip","maxConcurrent":99999}}"#,
     ));
     assert!(!config.warp.reactive());
     assert_eq!(config.warp.proactive_turns, 1);
-    assert_eq!(config.warp.spare_count, 3);
+    assert_eq!(config.warp.spare_count, 5);
     assert_eq!(config.warp.pool_size, 1);
+    assert_eq!(config.warp.burnt_minutes, 1_440);
     assert_eq!(config.warp.transport, "auto");
     assert_eq!(config.warp.endpoint, "");
     assert_eq!(config.warp.max_concurrent, 1024);
-    assert!(config.warp.lane_enabled("zen"));
     assert!(!config.warp.lane_enabled("custom-1"));
+    // Country loop: array + comma string normalize,
+    // dedupe in order, invalid codes drop.
+    let (config, _) = load_from_bytes(Some(
+        br#"{"warp":{"enabled":true,"countries":["id","SG","my","ID","bad","x1"]}}"#,
+    ));
+    assert_eq!(config.warp.countries, ["ID", "SG", "MY"]);
+    let (config, _) = load_from_bytes(Some(
+        br#"{"warp":{"enabled":true,"countries":"id, sg ,my"}}"#,
+    ));
+    assert_eq!(config.warp.countries, ["ID", "SG", "MY"]);
+    assert!(config.warp.lane_enabled("zen"));
 }

@@ -294,10 +294,92 @@ pub fn normalize_plugins(raw: Option<&Json>) -> PluginsConfig {
     }
 }
 
+/// Continental + subregional taxonomy worldwide;
+/// aliases heal, unknown heals to `any`.
+fn normalize_region(raw: Option<&Json>) -> String {
+    const REGIONS: &[&str] = &[
+        "apac",
+        "auto",
+        "america",
+        "asia",
+        "europe",
+        "north-america",
+        "south-america",
+        "oceania",
+        "africa",
+        "middle-east",
+        "southeast-asia",
+        "east-asia",
+        "south-asia",
+        "central-asia",
+        "western-europe",
+        "eastern-europe",
+        "northern-europe",
+        "southern-europe",
+        "central-europe",
+        "north-africa",
+        "west-africa",
+        "east-africa",
+        "southern-africa",
+        "central-america",
+        "caribbean",
+    ];
+    match raw {
+        Some(Json::String(text)) => {
+            let name = trim_space(text).to_ascii_lowercase();
+            match name.as_str() {
+                "asia-pacific" => "apac".to_string(),
+                "nearest" => "auto".to_string(),
+                "americas" => "america".to_string(),
+                "eu" => "europe".to_string(),
+                "na" => "north-america".to_string(),
+                "sa" => "south-america".to_string(),
+                other if REGIONS.contains(&other) => other.to_string(),
+                _ => "any".to_string(),
+            }
+        }
+        _ => "any".to_string(),
+    }
+}
+
+/// Country loop list: ISO alpha-2 codes from an array
+/// or comma string (`ID,SG,MY`), uppercased, deduped
+/// in order, capped 16; invalid entries drop.
+fn normalize_countries(raw: Option<&Json>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |text: &str, out: &mut Vec<String>| {
+        for part in text.split(',') {
+            let code = trim_space(part).to_ascii_uppercase();
+            if code.len() == 2
+                && code.bytes().all(|b| b.is_ascii_uppercase())
+                && !out.contains(&code)
+                && out.len() < 16
+            {
+                out.push(code);
+            }
+        }
+    };
+    match raw {
+        Some(Json::Array(items)) => {
+            for item in items {
+                if let Json::String(text) = item {
+                    push(text, &mut out);
+                }
+            }
+        }
+        Some(Json::String(text)) => push(text, &mut out),
+        _ => {}
+    }
+    out
+}
+
 /// Warp defaults: OFF, proactive+reactive on, Zen+Kilo
-/// lanes, max 2 hops, 20 turns/20 min proactive, 45s min
-/// interval, 1 spare, pool 4, sampling on (4 attempts),
-/// burnt ledger on, 15 min registration cooldown, auto
+/// lanes, max 4 hops (1..=8; pool 8 supports 4 quota
+/// hops + spares), 20 turns/20 min proactive, 45s min
+/// interval, 2 spares, pool 8 (5+ rotations + spare +
+/// duplicate/burnt headroom; setup-only registration
+/// cost), sampling on (8 attempts), burnt ledger on
+/// (60 min expiry), 15 min registration cooldown, auto
 /// transport, idle 0 (keep warm), 64 concurrent streams.
 /// Only explicit `enabled: true` enables; every numeric
 /// clamps, unknown transport heals to `auto`, endpoint
@@ -354,6 +436,12 @@ pub fn normalize_warp(raw: Option<&Json>) -> WarpConfig {
         }
         _ => String::new(),
     };
+    let region = normalize_region(field("region"));
+    let countries = normalize_countries(field("countries"));
+    let country = normalize_countries(field("country"))
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     WarpConfig {
         enabled,
         rotation: WarpRotation {
@@ -365,13 +453,14 @@ pub fn normalize_warp(raw: Option<&Json>) -> WarpConfig {
             burnt_ledger,
         },
         lanes,
-        max_hops: clamp_int(field("maxHops"), 2, 1, 5),
+        max_hops: clamp_int(field("maxHops"), 3, 1, 5),
         proactive_turns: clamp_int(field("proactiveTurns"), 20, 1, 10_000),
         proactive_minutes: clamp_int(field("proactiveMinutes"), 20, 1, 10_080),
         min_rotate_seconds: clamp_int(field("minRotateSeconds"), 45, 0, 86_400),
-        spare_count: clamp_int(field("spareCount"), 1, 0, 3),
-        pool_size: clamp_int(field("poolSize"), 4, 1, 16),
-        sample_attempts: clamp_int(field("sampleAttempts"), 4, 1, 16),
+        spare_count: clamp_int(field("spareCount"), 2, 0, 5),
+        pool_size: clamp_int(field("poolSize"), 8, 1, 16),
+        sample_attempts: clamp_int(field("sampleAttempts"), 8, 1, 32),
+        burnt_minutes: clamp_int(field("burntMinutes"), 60, 5, 1_440),
         registration_cooldown_minutes: clamp_int(
             field("registrationCooldownMinutes"),
             15,
@@ -380,8 +469,13 @@ pub fn normalize_warp(raw: Option<&Json>) -> WarpConfig {
         ),
         transport,
         endpoint,
+        region,
+        region_strict: field("regionStrict") == Some(&Json::Bool(true)),
+        countries,
+        country,
         idle_minutes: clamp_int(field("idleMinutes"), 0, 0, 10_080),
         max_concurrent: clamp_int(field("maxConcurrent"), 64, 1, 1_024),
+        force_registration: field("forceRegistration") == Some(&Json::Bool(true)),
     }
 }
 

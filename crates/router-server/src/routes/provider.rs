@@ -62,12 +62,32 @@ pub(crate) async fn api_provider_validate(State(state): State, body: String) -> 
     }
     // Custom node: probe its base_url with the supplied key
     // (or a stored connection key when none supplied).
+    // Built-in API-key provider (gemini/google,
+    // tokenharbor): probe the registry base, or the
+    // seeded node's repointed base when one exists.
+    // Validate never seeds a node.
     let node = state.providers.lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .and_then(|store| store.node(provider).ok().flatten())
+        guard.as_ref().and_then(|store| {
+            store.node(provider).ok().flatten().or_else(|| {
+                crate::providers::builtin::builtin(provider)
+                    .and_then(|row| store.node(&row.node_id()).ok().flatten())
+            })
+        })
     });
-    if let Some(node) = node {
+    let builtin_base = crate::providers::builtin::builtin(provider).map(|row| row.base_url);
+    if node.is_some() || builtin_base.is_some() {
+        let node = node.unwrap_or_else(|| crate::providers::Node {
+            id: String::new(),
+            node_type: "openai-compatible".to_string(),
+            name: String::new(),
+            prefix: provider.to_string(),
+            api_type: "chat".to_string(),
+            base_url: builtin_base.unwrap_or_default().to_string(),
+            url_suffix: String::new(),
+            url_suffix_generated: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
         let api_key = parsed
             .get("apiKey")
             .and_then(Value::as_str)
@@ -112,6 +132,89 @@ pub(crate) async fn api_provider_validate(State(state): State, body: String) -> 
     .into_response()
 }
 
+/// Kiro/Antigravity provider-models envelope with sync
+/// truth: mode persisted, last sync time, plan-limited
+/// when a sync-all listing still contains only free-plan
+/// rows (upstream listing is plan-scoped — same list as
+/// free is then correct, but must say so).
+fn oauth_provider_models(state: &AppState, id: &str) -> Response {
+    let (provider, prefix) = if matches!(id, "kiro" | "kr") {
+        ("kiro", "kr/")
+    } else {
+        ("antigravity", "ag/")
+    };
+    let models: Vec<Value> = catalog_snapshot(state)
+        .iter()
+        .filter(|model| model.source == provider)
+        .map(|model| {
+            let bare = model.id.strip_prefix(prefix).unwrap_or(&model.id);
+            json!({
+                "id": bare,
+                "name": model.name,
+                "paid": model.paid,
+                "free": !model.paid,
+            })
+        })
+        .collect();
+    let active_ids = if provider == "kiro" {
+        crate::kiro::active_ids(state)
+    } else {
+        crate::antigravity::active_ids(state)
+    };
+    let (lane, connections) = state.model_sync.lock().map_or_else(
+        |_| {
+            (
+                router_providers::models_sync::SyncedProvider::default(),
+                serde_json::Map::new(),
+            )
+        },
+        |store| {
+            // Per-connection sync truth: plan-limited is scoped
+            // to the account whose listing is free-only, never
+            // smeared over a paid sibling (Harry 2026-12-30).
+            let mut connections = serde_json::Map::new();
+            for conn_id in &active_ids {
+                let conn = store.lane(&crate::sync::models::connection_key(provider, conn_id));
+                let conn_synced = conn.synced_at_ms.is_some();
+                connections.insert(
+                    conn_id.clone(),
+                    json!({
+                        "synced": conn_synced,
+                        "freeOnly": conn.free_only,
+                        "lastSyncedAt": conn.synced_at_ms.map(crate::dashboard::api::format_rfc3339),
+                        "modelCount": conn.models.len(),
+                        "planLimited": conn_synced && !conn.free_only
+                            && !conn.models.is_empty()
+                            && conn.models.iter().all(|m| !m.paid),
+                        "lastError": conn.error,
+                    }),
+                );
+            }
+            (store.lane(provider), connections)
+        },
+    );
+    let synced = lane.synced_at_ms.is_some();
+    // Aggregate plan-limited only when the union itself is
+    // free-only; a paid sibling's models clear it.
+    let plan_limited =
+        synced && !lane.free_only && !models.is_empty() && models.iter().all(|m| m["free"] == true);
+    Json(json!({
+        "provider": provider,
+        "connectionId": id,
+        "models": models,
+        "sync": {
+            "synced": synced,
+            "freeOnly": lane.free_only,
+            "lastSyncedAt": lane.synced_at_ms.map(crate::dashboard::api::format_rfc3339),
+            "modelCount": models.len(),
+            "planLimited": plan_limited,
+            "lastError": lane.error,
+            "connections": connections,
+        },
+    }))
+    .into_response()
+}
+
 pub(crate) async fn api_provider_models(State(state): State, path: web::Path<String>) -> Response {
     let id = crate::dashboard::stub::unescape_segment(&path.into_inner());
     // Custom node/connection (C2a): its synced models, bare
@@ -126,7 +229,11 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
                     .id
                     .strip_prefix(&format!("{}/", node.prefix))
                     .unwrap_or(&model.id);
-                let mut entry = json!({ "id": bare });
+                let mut entry = json!({
+                    "id": bare,
+                    "paid": model.paid,
+                    "free": !model.paid,
+                });
                 if !model.name.is_empty() && model.name != bare {
                     entry["name"] = json!(model.name);
                 }
@@ -142,6 +249,19 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
             "models": models,
         }))
         .into_response();
+    }
+    // Built-in API-key provider with no connection yet:
+    // empty list in the same envelope, never a gap.
+    if let Some(row) = crate::providers::builtin::builtin(&id) {
+        return Json(json!({
+            "provider": row.id,
+            "connectionId": id,
+            "models": [],
+        }))
+        .into_response();
+    }
+    if matches!(id.as_str(), "kiro" | "kr" | "antigravity" | "ag") {
+        return oauth_provider_models(&state, &id);
     }
     let canonical = crate::dashboard::stub::canonical_provider(&id);
     let source = match canonical.as_str() {
@@ -329,9 +449,27 @@ fn probe_completion_verdict(parsed: &Value, status: u16, latency: i64) -> Value 
             "latencyMs": latency,
             "status": status,
             "note": "reasoning-only response (length-limited)",
+            "content": reasoning.unwrap_or_default().chars().take(500).collect::<String>(),
         });
     }
-    json!({ "ok": true, "latencyMs": latency, "status": status })
+    // Empty content is not a pass the operator can see
+    // (Harry 2026-12-29: Google stats counted tokens, model
+    // test showed nothing): name it instead of fake success.
+    // The reply text rides along (bounded) so the UI can show
+    // what the model actually answered, like the playground.
+    if content.trim().is_empty() && !has_tool_calls {
+        return probe_failure(
+            status,
+            latency,
+            "Provider returned empty content for this model",
+        );
+    }
+    json!({
+        "ok": true,
+        "latencyMs": latency,
+        "status": status,
+        "content": content.chars().take(500).collect::<String>(),
+    })
 }
 
 /// Go `chatVerdict` over the folded chat reply: an error
@@ -694,8 +832,12 @@ pub(crate) async fn api_warp_status(State(state): State) -> Json<Value> {
 /// `POST /api/warp/rotate`: rotate egress now (manual),
 /// returns fresh status. Fail-closed error shape on
 /// rotation failure; never direct egress.
-pub(crate) async fn api_warp_rotate(State(state): State) -> Response {
-    let config = crate::fresh_stored(&state).warp;
+pub(crate) async fn api_warp_rotate(State(state): State, uri: crate::Uri) -> Response {
+    let mut config = crate::fresh_stored(&state).warp;
+    // ?fresh=1: one-shot fresh registration (/64 reset).
+    if crate::routes::usage::query_opt(uri.query(), "fresh").as_deref() == Some("1") {
+        config.force_registration = true;
+    }
     if !config.enabled {
         return crate::flat_error_response(400, "warp is disabled");
     }

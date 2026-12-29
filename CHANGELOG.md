@@ -2,6 +2,166 @@
 
 ## Unreleased
 
+### Fixed
+
+- API key regenerate copy (2026-12-30, Harry): rotate
+  returned the full secret once but the table discarded
+  it, so copy still said "regenerate" after
+  regenerating. The one-time secret is kept in memory
+  for that row, revealed once, and copyable; server
+  storage stays hash+mask only.
+- Quota tracker reachable + per-connection OAuth sync
+  (2026-12-30, Harry device): the Quota Tracker tab was
+  in UNSUPPORTED_NAV_IDS and App never imported
+  QuotaTrackerView, and /api/providers/client listed
+  only the synthetic lanes — usage API answered 200 but
+  no tracker showed. Tab enabled, view lazy-loaded,
+  Kiro/Antigravity connections join the eligible list.
+  Model sync is per-connection (`provider:<id>` state)
+  with a union aggregate: a free Kiro account no longer
+  forces the catalog free-only beside a paid account,
+  plan-limited is scoped per connection, and chat
+  routing picks the connection whose listing owns the
+  model. `GET /api/models/caps` answers
+  kiro/antigravity/gemini/tokenharbor (was 404).
+  Antigravity fetchAvailableModels parses selector
+  groups/tiered/default ids, skips disabled/internal,
+  re-resolves an empty Cloud Code project, and names
+  the response keys on an empty listing.
+
+- Antigravity token grant 400 (2026-12-30, Harry):
+  PKCE verifier was 40 chars (RFC 7636 minimum 43),
+  pasted callback state was ignored, and a missing
+  server session exchanged without code_verifier.
+  Verifier/state now 64 chars, paste/handoff carry
+  state to the exact session, missing session is a
+  named restart-login error, and Google
+  error/error_description surface bounded.
+- Kiro sync-all visibility (2026-12-30, Harry):
+  sync-all showed the same free list silently.
+  Upstream ListAvailableModels is plan-scoped, so a
+  free-plan account legitimately returns only
+  free-plan models; the model list now shows last
+  synced time, mode, count, and a plan-limited note
+  (paid Opus needs a paid plan), catalogState
+  includes kiro/antigravity lanes, and provider
+  models carry sync metadata. Antigravity provider
+  models branch added (was missing).
+- Connection usage quota (2026-12-30, Harry device):
+  `GET /api/usage/kiro-<id>` answered 404 while Kiro
+  chat worked. The route now dispatches OAuth
+  connections to their live quota fetcher (Kiro
+  getUsageLimits credits, Antigravity
+  retrieveUserQuotaSummary 5h/weekly) for that exact
+  connection and answers the quota-card
+  `{plan, quotas}` shape; synthetic lanes/unknown ids
+  keep the fallback/404, upstream failure is a named
+  502 with empty quotas, never fabricated 0%.
+
+- Kiro Google/GitHub login (2026-12-30, Harry device):
+  social device flow primary (OmniRoute parity, no
+  callback redirect), temporary localhost:3128 listener
+  + paste-back fallback, bounded upstream exchange
+  errors. Antigravity one-click embedded installed-app
+  client default with operator override.
+
+### Changed
+
+- Kiro social callback (2026-12-30, Harry device):
+  dashboard serves `GET /oauth/callback` capturing
+  code/state with same-origin exchange + copyable URL;
+  pasting the full `localhost:3128/oauth/callback?…`
+  URL into the generic field now extracts code+state
+  and exchanges instead of "Direct OAuth login is not
+  supported". Provider sections reordered
+  Free / API Key / OAuth.
+
+- Warp region/country picker removed from UI + CLI
+  (2026-12-29, Harry): anycast egress follows client
+  location and never moved off SIN, so the picker
+  promised control it did not have. Stored config
+  fields still parse; status shows actual colo/region.
+  Burnt 429 egress ledger now lists entries
+  (egress/prefix/colo/country, burnt at, expiry)
+  with a ticking countdown in the Warp panel and
+  `warp status`, pi-bansos style.
+
+### Added
+
+- Antigravity provider (2026-12-29, Harry): Auth
+  (OAuth) category with Kiro — providers recategorized
+  Free / API Key / Auth like OmniRoute/9router, Kiro
+  no longer under Free. Google PKCE connect with an
+  operator-supplied OAuth client pair (embedded vendor
+  secret not shipped), refresh-token import, default-off
+  ToS-risk acknowledgement, vault-sealed masked tokens,
+  refresh wired, model sync all/free, `ag/…` chat
+  streaming + non-streaming via Cloud Code Assist,
+  5-hour/weekly quota usage route, own-drawn icon.
+
+- Kiro provider (2026-12-29, Harry): free tier
+  (50 credits/month) behind a default-off ToS-risk
+  acknowledgement. AWS Builder ID / IAM Identity
+  Center device flow, Google/GitHub social, refresh
+  token import, and API key connect; tokens
+  vault-sealed and masked, refresh wired, model
+  sync all/free with rate multipliers, `kr/…` chat
+  streaming + non-streaming via eventstream
+  translation, credits usage route, own-drawn icon.
+  Built-in Gemini/TokenHarbor internal nodes no
+  longer duplicate under Custom Providers.
+
+
+### Fixed
+
+- Kiro Google/GitHub login stuck after sign-in on
+  mobile (2026-12-29, Harry device): desktop `kiro://`
+  redirect has no handler in mobile Chrome. Portal
+  flow now returns to `localhost:3128/oauth/callback`
+  for copy/paste-back, verifier server-side by state.
+- Settings Warp panel stuck "checking warp status"
+  (2026-12-29, Harry device): status endpoint no
+  longer waits on the tunnel dial (background
+  ensure-active, cached answer, building/lastError),
+  settings render immediately and poll while building.
+
+- Warp force-reset retry (2026-12-29, Harry device):
+  auto transport gave up after H3 data-path reset
+  on 162.159.197.1 + one H2 pin-endpoint attempt.
+  Retries now spend H3 endpoint diversity first
+  (reset endpoints excluded, never resurrected in
+  a build; rotation 4 / initial 5 attempts), H2
+  CONNECT-IP last, and a fresh-registration build
+  failure re-registers on another slot (bounded,
+  paced; 429/cooldown still pooled fallback).
+
+- TokenHarbor/Gemini model sync (2026-12-29, Harry):
+  provider page now offers "Sync all latest models"
+  and "Sync free models only"; the synced list (not
+  the static registry) renders once synced, free
+  filter shows exactly the listed free models, and
+  the chosen mode persists across auto-sync. `:free`
+  rows are no longer marked paid. Same slice: playground
+  /api/keys effect loop on empty key list fixed (loaded
+  flag, 3 surfaces); model test now returns + shows the
+  reply text and names empty-content replies instead of
+  an invisible pass.
+
+- Google Gemini + TokenHarbor provider icons
+  (2026-12-29, Harry): neither shipped artwork
+  under `web/public/providers/`, so tiles fell
+  back to initials after a 404. Own-drawn
+  `gemini.svg` (sparkle) + `tokenharbor.svg`
+  (anchor) now serve via the png→svg sibling
+  route.
+
+- Warp settings UI unreachable since W3 (2026-12-29,
+  Harry): WarpPanel lived only in the unimported
+  legacy SettingsView; the shipped Settings tab
+  (ProfileSettingsView) had no Warp card. WarpCard
+  now renders it there, with an import-chain
+  regression test. API/CLI were unaffected.
+
 ### Changed
 
 - Web toolchain: vite-plus replaced (2026-12-28,
@@ -18,6 +178,157 @@
   only, no behavior change.
 
 ### Added
+
+- Google Gemini API + TokenHarbor built-in API-key
+  providers (2026-12-29, Harry): catalog API Key
+  section, connection create seeds an internal
+  openai-compatible node (vault-sealed key, masked
+  rows), connection-key model sync, chat routing
+  (streaming incl.) over each provider's
+  OpenAI-compatible surface. Native Gemini and
+  TokenHarbor Anthropic surfaces remain named
+  remainders; real-key exchange unproven (stub).
+
+- OAuth O1 core (2026-12-29, Harry): PKCE
+  authorize/exchange (claude/codex/xai/gitlab),
+  callback-result relay, generic token import;
+  tokens vault-sealed, masked connection rows.
+  Remaining OAuth flows (Kiro/Gemini O2, rest O3)
+  answer named 501 instead of bare 404.
+
+### Fixed
+
+- Warp country loop fix (2026-12-29, device
+  PASS46 FAIL16 Zen0/6): reactive burn marks the
+  attempted loop country, not the always-ID SIN
+  trace country (SG<->MY oscillation); countryMatch
+  is trace-country only with countryReason, status
+  adds bestColo/bestRegion + quotaResetUnix (UTC
+  free-usage reset); maxHops default 3 hard max 5;
+  burnt-colo wider endpoint scan (6 samples,
+  probed non-burnt APAC preferred, honest SIN
+  fallback); connect-retry consumes no loop step.
+
+- Warp country rotation loop (2026-12-29, Harry):
+  `warp.countries` (e.g. ID->SG->MY->loop, config/
+  CLI `--countries`/settings/UI parity); every
+  rotation advances the preferred egress country,
+  burnt countries skipped, position persisted;
+  status current/next country + match. Endpoint
+  probe cache (endpoint->colo) orders anycast scan
+  candidates probed target-country/non-burnt-colo
+  first (non-SIN escape), alternate-port 8443 scan
+  tail. Same Cloudflare egress pool as the
+  references (opencode-infinite/pi-bansos): country
+  preference is sampling + honest status, anycast
+  may not deliver it.
+
+- Warp identity per rotation (2026-12-29): epoch
+  change (manual/proactive rotation) burns a
+  caller-supplied Zen session too and mints fresh
+  session/project/parent; preserving it defeated
+  manual rotation for real OpenCode clients.
+
+- Warp prefix quota escape (2026-12-29): burn
+  /64+/32 prefix/colo, spread burnt expiry
+  UTC-capped, prefix-diverse candidate admission.
+
+- Warp H2 credential endpoint (2026-12-29): H2
+  CONNECT-IP restricted to the enrolled credential
+  endpoint (device: anycast candidates failed the
+  SPKI pin, credential 162.159.198.2 worked); H3
+  keeps anycast diversity; quota escape flips
+  transport on the same active endpoint.
+
+- Warp colo quota escape (2026-12-29): device SIN
+  v6 egresses unique /64s yet all Zen quota-429, so
+  reactive burn is colo-level; escape flips transport
+  (H3 L4 <-> H2 CONNECT-IP) + relaxes region, v6
+  anycast endpoints added, sample-reset endpoints
+  excluded on retry (197.1 loop), trace v6-literal
+  fallback.
+
+- Warp SIN Zen 429 (2026-12-29): L4 targets resolve
+  AAAA-first so egress follows the per-registration
+  IPv6 /64 instead of the tiny shared v4 NAT pool
+  (device SIN: 2 pairs, all quota-burnt); MASQUE
+  endpoint list rotates by pool slot; egress trace
+  capped at 10s, CONNECT response 8s; rotation stops
+  resampling burnt pairs (seen-set); fresh
+  registrations paced 2s; burnt/recent keyed by
+  IPv6 /64.
+
+- Warp H3 trace reset (2026-12-28): MASQUE L4
+  CONNECT authority is now always the resolved
+  IP:port, never the hostname (Cloudflare resets
+  hostname-authority CONNECT streams; DoH IP CONNECT
+  worked on device while trace/Zen reset on every
+  endpoint). Trace sampling falls back to the
+  1.1.1.1 IP-literal trace; QUIC keep-alive/idle
+  configured; per-attempt sample diagnostics logged.
+
+- Warp APAC weak spots (2026-12-28): duplicate/
+  burnt/recent fresh-registration samples retry up
+  to 4 fresh registrations then fall back to pooled
+  rotation instead of failing closed 502; a failed
+  reactive rotation claims another hop from the same
+  global budget and retries; rotation exhaustion on
+  quota returns the upstream 429 verbatim (Zen/Kilo/
+  custom), not a synthetic 502. `maxHops` default
+  2 -> 4, clamp 1..=8 (pool 8 headroom).
+
+- Warp server supervisor reload (2026-12-28): CLI
+  `warp enable` builds its generation in the CLI
+  process (dies on exit); the running server now
+  builds its own generation on first status/request,
+  re-reads persisted state, and drops stale
+  generations when stored config shape changes —
+  status no longer reports running=false with a
+  usable pool. `lastError` in status.
+
+- Warp partial pool (2026-12-28): registration 429
+  mid-pool no longer bricks enable/rotate — fresh
+  registrations are paced, a partial pool (>=3) is
+  usable, cooldown gates only fresh registrations
+  beyond the pool (force-fresh falls back to pooled
+  rotation), and egress-sample failures retry fresh
+  session/endpoint (auto drops to H2, forced
+  transport never switches).
+
+- Warp registration on Android/Termux (2026-12-28):
+  registration/enroll HTTPS now trusts bundled Mozilla
+  roots plus system paths; the previous default-paths-only
+  store was empty on Android and every registration failed
+  `CERTIFICATE_VERIFY_FAILED`. MASQUE SPKI pin unchanged.
+
+### Added
+
+- Warp Zen identity-per-egress (2026-12-28): Zen
+  session/project/parent identity now rotates with
+  the warp egress epoch (proactive, manual, reactive
+  429 and connect-failure hops all mint fresh; caller
+  session preserved on first hop) — egress change
+  alone did not reset Zen's session-keyed limit.
+  Connect/SOCKS 502s retry on a fresh egress within
+  the global `maxHops` budget instead of surfacing
+  immediately. `warp.forceRegistration` (default
+  off) + `warp rotate --fresh` / `?fresh=1` force a
+  fresh Warp registration per rotation (/64 reset),
+  cooldown fail-closed.
+
+- Warp rotation strength (2026-12-28): pool default 8,
+  spares 2 (max 5, parallel, TTL, probe-reject),
+  `burntMinutes` expiry (default 60), recent-egress
+  avoidance, pool replenish, endpoint diversity,
+  continental + subregional region taxonomy worldwide
+  (`america`, `auto` APAC-priority, subregions),
+  richer warp status depth.
+
+- Warp region/location selection (2026-12-28):
+  `warp.region` + `regionStrict` in config, CLI,
+  settings API and dashboard; colo classification,
+  bounded resampling, strict fail-closed, honest
+  `regionMatch` status.
 
 - Warp global hop budget (2026-12-28): one per-request
   reactive-rotation budget shared across same-model

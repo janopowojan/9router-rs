@@ -23,6 +23,11 @@
     gitlabBaseUrl: string
     gitlabClientId: string
     gitlabClientSecret: string
+    agClientId: string
+    agClientSecret: string
+    agRefreshToken: string
+    onAntigravityLogin: () => void
+    onAntigravityImport: () => void
     kiroResetSignal: number
     dashboardCallback: () => string
     onClose: () => void
@@ -64,6 +69,11 @@
     gitlabBaseUrl = $bindable(),
     gitlabClientId = $bindable(),
     gitlabClientSecret = $bindable(),
+    agClientId = $bindable(),
+    agClientSecret = $bindable(),
+    agRefreshToken = $bindable(),
+    onAntigravityLogin,
+    onAntigravityImport,
     kiroResetSignal,
     dashboardCallback,
     onClose,
@@ -187,6 +197,48 @@
             </button>
           </div>
         {/if}
+        {#if providerId === 'antigravity'}
+          <div class="space-y-2 p-3 border border-border rounded-md bg-sidebar/50">
+            <p class="text-[11px] text-text-muted">
+              One-click: Log in with Google uses the embedded installed-app client (like
+              OmniRoute). Optional: paste your own Client ID + Secret below to override
+              (stored vault-sealed), or paste a refresh token and Import instead.
+            </p>
+            <input
+              bind:value={agClientId}
+              placeholder="OAuth Client ID (optional override)"
+              class="w-full px-2.5 py-1.5 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary font-mono"
+            />
+            <input
+              bind:value={agClientSecret}
+              type="password"
+              placeholder="OAuth Client Secret (optional override)"
+              class="w-full px-2.5 py-1.5 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary font-mono"
+            />
+            <button
+              type="button"
+              onclick={onAntigravityLogin}
+              disabled={isConnecting}
+              class="w-full py-1.5 text-xs font-semibold rounded-[8px] bg-brand-500 hover:bg-brand-600 text-white disabled:opacity-50 cursor-pointer"
+            >
+              Log in with Google
+            </button>
+            <input
+              bind:value={agRefreshToken}
+              type="password"
+              placeholder="Refresh token (import instead of login)"
+              class="w-full px-2.5 py-1.5 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary font-mono"
+            />
+            <button
+              type="button"
+              onclick={onAntigravityImport}
+              disabled={isConnecting}
+              class="w-full py-1.5 text-xs font-semibold rounded-[8px] bg-surface-2 hover:bg-surface-3 border border-border disabled:opacity-50 cursor-pointer"
+            >
+              Import refresh token
+            </button>
+          </div>
+        {/if}
         {#if providerId === 'gitlab'}
           <div class="space-y-2 p-3 border border-border rounded-md bg-sidebar/50">
             <p class="text-[11px] text-text-muted">
@@ -274,13 +326,13 @@
             <div class="grid grid-cols-2 gap-2">
               <input
                 bind:value={gitlabClientId}
-                placeholder="OAuth Client ID"
+                placeholder="OAuth Client ID (optional override)"
                 class="w-full px-2.5 py-1.5 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary font-mono"
               />
               <input
                 bind:value={gitlabClientSecret}
                 type="password"
-                placeholder="OAuth Client Secret"
+                placeholder="OAuth Client Secret (optional override)"
                 class="w-full px-2.5 py-1.5 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary font-mono"
               />
             </div>

@@ -3,9 +3,7 @@
 use router_core::config_store::Combo;
 use serde_json::{Map, Value, json};
 
-use super::connections::{
-    ConnectionInput, has_active_cooldown, sanitize_connection, synthetic_connections_state,
-};
+use super::connections::{sanitize_connection, synthetic_connections_state};
 use super::prefix::RESERVED_PREFIXES;
 
 /// Fetcher pair for the OpenCode free lane, derived from the
@@ -59,19 +57,102 @@ fn kilocode_catalog_entry() -> Value {
     })
 }
 
+/// Kiro (O2): Auth (`OAuth`, non-apikey) category like
+/// OmniRoute/original 9router — not Free, even though a
+/// free tier exists (Harry recategorize). Default-off
+/// behind the ToS-risk acknowledgement.
+fn kiro_catalog_entry() -> Value {
+    json!({
+        "id": "kiro",
+        "name": "Kiro AI",
+        "alias": "kr",
+        "modelPrefix": "kr",
+        "category": "oauth",
+        "color": "#FF6B35",
+        "icon": "psychology_alt",
+        "serviceKinds": ["llm"],
+        "website": "https://kiro.dev",
+        "authType": "oauth",
+        "notice": {
+            "signupUrl": "https://kiro.dev",
+            "text": "RISK_NOTICE: Kiro is a proprietary AWS product.                      Routing it through a third-party proxy may violate                      Kiro/AWS terms and risk account action. Free tier:                      50 credits/month. Connect only if you accept the risk."
+        },
+    })
+}
+
+/// Antigravity (O3): Auth (`OAuth`) category, default-off
+/// ToS-risk ack; operator-supplied `OAuth` client pair.
+fn antigravity_catalog_entry() -> Value {
+    json!({
+        "id": "antigravity",
+        "name": "Antigravity",
+        "alias": "ag",
+        "modelPrefix": "ag",
+        "category": "oauth",
+        "color": "#4285F4",
+        "icon": "rocket_launch",
+        "serviceKinds": ["llm"],
+        "website": "https://antigravity.google",
+        "authType": "oauth",
+        "notice": {
+            "signupUrl": "https://antigravity.google",
+            "text": "RISK_NOTICE: Antigravity is a proprietary Google product. \
+                     Routing it through a third-party proxy may violate \
+                     Google terms and risk account action. Connect only \
+                     if you accept the risk."
+        },
+    })
+}
+
+/// One built-in API-key provider catalog entry, from the
+/// registry row. No `modelsFetcher`: both listings need
+/// the connection key, so models arrive via the
+/// connection-key sync, not the public suggested fetch.
+fn builtin_catalog_entry(row: crate::providers::builtin::Builtin) -> Value {
+    json!({
+        "id": row.id,
+        "name": row.name,
+        "alias": row.id,
+        "modelPrefix": row.id,
+        "category": "apikey",
+        "color": row.color,
+        "icon": row.icon,
+        "serviceKinds": ["llm"],
+        "website": row.website,
+        "notice": { "signupUrl": row.signup_url },
+    })
+}
+
 /// `GET /api/providers/catalog`: the two free lanes under one
 /// Free Tier section (Go folds `free` into that label),
-/// both in `noAuth`, plus the kind vocabulary, category
-/// order and reserved-prefix set from the Go constants.
+/// both in `noAuth`, the built-in API-key providers
+/// (gemini, tokenharbor) under API Key, plus the kind
+/// vocabulary, category order and reserved-prefix set
+/// from the Go constants.
 #[must_use]
 pub fn catalog_view() -> Value {
     let providers = vec![opencode_catalog_entry(), kilocode_catalog_entry()];
+    let auth = vec![kiro_catalog_entry(), antigravity_catalog_entry()];
+    let apikey: Vec<Value> = crate::providers::builtin::BUILTINS
+        .into_iter()
+        .map(builtin_catalog_entry)
+        .collect();
     json!({
         "sections": [{
             "key": "free",
             "label": "Free Tier Providers",
             "count": providers.len(),
             "providers": providers,
+        }, {
+            "key": "apikey",
+            "label": "API Key Providers",
+            "count": apikey.len(),
+            "providers": apikey,
+        }, {
+            "key": "oauth",
+            "label": "OAuth Providers",
+            "count": auth.len(),
+            "providers": auth,
         }],
         "noAuth": [opencode_catalog_entry(), kilocode_catalog_entry()],
         "kinds": {
@@ -86,7 +167,7 @@ pub fn catalog_view() -> Value {
             "video": "Video",
             "music": "Music",
         },
-        "categories": ["custom", "oauth", "freeTier", "free", "apikey", "webCookie"],
+        "categories": ["custom", "free", "freeTier", "apikey", "oauth", "webCookie"],
         "reservedPrefixes": RESERVED_PREFIXES,
     })
 }
@@ -163,12 +244,12 @@ pub struct ClientQuery<'a> {
     pub page_size: &'a str,
 }
 
-/// `GET /api/providers/client` over the synthetic
-/// connections. Adaptation: both keyless lanes count as
-/// usage-eligible (Go's eligibility list has neither, but
-/// they are the only connections this router has, and the
-/// quota tab should show them). Filters, sort, pagination
-/// clamp and totals otherwise port the Go handler.
+/// `OAuth` providers whose per-connection usage route is implemented
+/// (`GET /api/usage/{id}`); only these rows join the quota tracker's
+/// eligible list, so the page never renders a card it cannot read.
+const QUOTA_TRACKER_OAUTH_PROVIDERS: [&str; 2] = ["kiro", "antigravity"];
+
+/// `GET /api/providers/client` over the synthetic connections.
 #[must_use]
 pub fn providers_client_view(
     zen_ids: &[String],
@@ -188,6 +269,24 @@ pub fn providers_client_view_state(
     query: &ClientQuery<'_>,
     now_ms: i64,
 ) -> Value {
+    providers_client_view_extra(raw, zen_ids, kilo_ids, Vec::new(), query, now_ms)
+}
+
+/// [`providers_client_view_state`] plus already-sanitized `OAuth`
+/// connection rows (Kiro/Antigravity): the quota tracker reads this
+/// list, and excluding them left the tracker showing only the two
+/// keyless lanes after `OAuth` providers shipped. Rows for providers
+/// without a usage route are dropped here, never rendered unreadable.
+/// Filters, sort, pagination clamp and totals port the Go handler.
+#[must_use]
+pub fn providers_client_view_extra(
+    raw: &Map<String, Value>,
+    zen_ids: &[String],
+    kilo_ids: &[String],
+    extra_rows: Vec<Value>,
+    query: &ClientQuery<'_>,
+    now_ms: i64,
+) -> Value {
     let provider_filter = if query.provider.is_empty() {
         "all"
     } else {
@@ -201,29 +300,38 @@ pub fn providers_client_view_state(
     let page = parse_positive_int_query(query.page, 1);
     let page_size = parse_positive_int_query(query.page_size, 20).min(500);
 
-    let eligible = synthetic_connections_state(raw, zen_ids, kilo_ids);
-    let mut provider_options: Vec<String> = eligible.iter().map(|c| c.provider.clone()).collect();
+    let mut eligible: Vec<Value> = synthetic_connections_state(raw, zen_ids, kilo_ids)
+        .iter()
+        .map(|conn| sanitize_connection(conn, now_ms))
+        .collect();
+    eligible.extend(extra_rows.into_iter().filter(|row| {
+        row.get("provider")
+            .and_then(Value::as_str)
+            .is_some_and(|provider| QUOTA_TRACKER_OAUTH_PROVIDERS.contains(&provider))
+    }));
+    let field = |row: &Value, key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut provider_options: Vec<String> =
+        eligible.iter().map(|row| field(row, "provider")).collect();
     provider_options.sort();
     provider_options.dedup();
-    let provider_filtered: Vec<&ConnectionInput> = eligible
+    let provider_filtered: Vec<&Value> = eligible
         .iter()
-        .filter(|c| provider_filter == "all" || c.provider == provider_filter)
+        .filter(|row| provider_filter == "all" || field(row, "provider") == provider_filter)
         .collect();
-    let mut account_filtered: Vec<&ConnectionInput> = provider_filtered
+    let mut account_filtered: Vec<&Value> = provider_filtered
         .iter()
         .copied()
-        .filter(|conn| {
-            let sanitized = sanitize_connection(conn, now_ms);
-            match account_status {
-                "active" => sanitized["isEffectivelyActive"] == json!(true),
-                "inactive" => sanitized["isEffectivelyActive"] != json!(true),
-                "error" => sanitized["statusVariant"] == json!("error"),
-                "cooldown" => conn
-                    .data
-                    .as_object()
-                    .is_some_and(|data| has_active_cooldown(data, now_ms)),
-                _ => true,
-            }
+        .filter(|row| match account_status {
+            "active" => row["isEffectivelyActive"] == json!(true),
+            "inactive" => row["isEffectivelyActive"] != json!(true),
+            "error" => row["statusVariant"] == json!("error"),
+            "cooldown" => row.get("rateLimitedUntil").is_some_and(|v| !v.is_null()),
+            _ => true,
         })
         .collect();
     // Go ignores sortMode beyond accepting it: grouping is
@@ -236,11 +344,16 @@ pub fn providers_client_view_state(
                 .position(|p| *p == provider)
                 .unwrap_or(USAGE_SUPPORTED_PROVIDERS.len())
         };
-        order(&a.provider)
-            .cmp(&order(&b.provider))
-            .then_with(|| a.provider.cmp(&b.provider))
-            .then_with(|| a.priority.unwrap_or(0).cmp(&b.priority.unwrap_or(0)))
-            .then_with(|| a.name.cmp(&b.name))
+        order(&field(a, "provider"))
+            .cmp(&order(&field(b, "provider")))
+            .then_with(|| field(a, "provider").cmp(&field(b, "provider")))
+            .then_with(|| {
+                a.get("priority")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .cmp(&b.get("priority").and_then(Value::as_i64).unwrap_or(0))
+            })
+            .then_with(|| field(a, "name").cmp(&field(b, "name")))
     });
 
     let total = i64::try_from(account_filtered.len()).unwrap_or(i64::MAX);
@@ -256,7 +369,7 @@ pub fn providers_client_view_state(
         .iter()
         .skip(start.min(account_filtered.len()))
         .take(end.saturating_sub(start))
-        .map(|conn| sanitize_connection(conn, now_ms))
+        .map(|row| (*row).clone())
         .collect();
     json!({
         "connections": connections,

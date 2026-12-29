@@ -6,6 +6,7 @@
   import { PROVIDER_CATALOG, isChatProvider } from '../../shared/lib/providers'
   import ProviderCard from './ProviderCard.svelte'
   import { getProviderStats, matchesFilter, matchesSearch, providerAuthTypes } from './types'
+  import { isBuiltinInternalNode } from './models/syncMode'
 
   interface Props {
     connections: ProviderConnection[]
@@ -38,6 +39,7 @@
     providerNodes
       .filter(
         (n) =>
+          !isBuiltinInternalNode(n) &&
           matchesSearch(n.name, searchQuery, n.id) &&
           matchesFilter(getProviderStats(connections, n.id), statusFilter)
       )
@@ -186,41 +188,7 @@
     {/if}
   </div>
 
-  <!-- 2. OAuth Providers -->
-  {#if oauthProviders.length > 0}
-    <div class="flex flex-col gap-3">
-      <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <h2 class="text-lg sm:text-xl font-semibold leading-tight text-text-main">
-          OAuth Providers
-        </h2>
-        <Button
-          size="sm"
-          variant="outline"
-          class="text-xs w-full sm:w-auto text-text-muted hover:text-text-main"
-          onclick={() =>
-            void showAlertDialog(
-              'Test All is not available for OAuth connections yet. Open a provider to test its connections.'
-            )
-          }
-        >
-          <Play class="w-3.5 h-3.5 mr-1 text-text-muted" /> Test All
-        </Button>
-      </div>
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-3 lg:grid-cols-3 xl:grid-cols-4">
-        {#each oauthProviders as p (p.id)}
-          <ProviderCard
-            id={p.id}
-            name={p.name}
-            stats={p.stats}
-            onClick={() => onSelectProvider(p.id)}
-            onToggleAll={(active) => onToggleAll(p.id, active)}
-          />
-        {/each}
-      </div>
-    </div>
-  {/if}
-
-  <!-- 3. Free Tier Providers -->
+  <!-- 2. Free Tier Providers -->
   {#if freeTierProviders.length > 0}
     <div class="flex flex-col gap-3">
       <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -255,7 +223,7 @@
     </div>
   {/if}
 
-  <!-- 4. API Key Providers -->
+  <!-- 3. API Key Providers -->
   {#if apikeyProviders.length > 0}
     <div class="flex flex-col gap-3">
       <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -303,3 +271,37 @@
     </div>
   {/if}
 </div>
+  <!-- 4. OAuth Providers -->
+  {#if oauthProviders.length > 0}
+    <div class="flex flex-col gap-3">
+      <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <h2 class="text-lg sm:text-xl font-semibold leading-tight text-text-main">
+          OAuth Providers
+        </h2>
+        <Button
+          size="sm"
+          variant="outline"
+          class="text-xs w-full sm:w-auto text-text-muted hover:text-text-main"
+          onclick={() =>
+            void showAlertDialog(
+              'Test All is not available for OAuth connections yet. Open a provider to test its connections.'
+            )
+          }
+        >
+          <Play class="w-3.5 h-3.5 mr-1 text-text-muted" /> Test All
+        </Button>
+      </div>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-3 lg:grid-cols-3 xl:grid-cols-4">
+        {#each oauthProviders as p (p.id)}
+          <ProviderCard
+            id={p.id}
+            name={p.name}
+            stats={p.stats}
+            onClick={() => onSelectProvider(p.id)}
+            onToggleAll={(active) => onToggleAll(p.id, active)}
+          />
+        {/each}
+      </div>
+    </div>
+  {/if}
+

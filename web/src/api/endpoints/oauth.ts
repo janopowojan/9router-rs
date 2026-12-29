@@ -32,7 +32,7 @@ const oauthEndpoints = {
       method: 'POST',
       body: JSON.stringify({ connectionId, model }),
     }),
-  getAntigravityAuthorizeUrl: (redirectUri: string, proxy = false) =>
+  getAntigravityAuthorizeUrl: (redirectUri: string, proxy = false, clientId = '', clientSecret = '') =>
     request<{
       url: string
       redirectUrl: string
@@ -40,12 +40,25 @@ const oauthEndpoints = {
       state: string
       redirectUri: string
     }>(
-      `/api/oauth/antigravity/authorize?redirect_uri=${encodeURIComponent(redirectUri)}${proxy ? '&proxy=1' : ''}`
+      clientId
+        ? '/api/oauth/antigravity/authorize'
+        : `/api/oauth/antigravity/authorize?redirect_uri=${encodeURIComponent(redirectUri)}&ack=1${proxy ? '&proxy=1' : ''}`,
+      clientId
+        ? {
+            method: 'POST',
+            body: JSON.stringify({ redirectUri, clientId, clientSecret, tosAck: true }),
+          }
+        : undefined
     ),
+  antigravityImport: (refreshToken: string, clientId: string, clientSecret: string) =>
+    request<{ success: boolean; id?: string; error?: string }>('/api/oauth/antigravity/import', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken, clientId, clientSecret, tosAck: true }),
+    }),
   antigravityExchange: (code: string, redirectUri: string, state?: string) =>
     request<{ success: boolean; error?: string }>('/api/oauth/antigravity/exchange', {
       method: 'POST',
-      body: JSON.stringify({ code, redirectUri, state }),
+      body: JSON.stringify({ code, redirectUri, state, tosAck: true }),
     }),
   getAGYACPAuthorizeUrl: (redirectUri: string, proxy = false) =>
     request<{
@@ -288,7 +301,7 @@ const oauthEndpoints = {
     ),
   deviceStart: (
     provider: string,
-    opts?: { region?: string; startUrl?: string; authMethod?: string }
+    opts?: { region?: string; startUrl?: string; authMethod?: string; tosAck?: boolean }
   ) =>
     request<{
       device_code: string
@@ -381,7 +394,7 @@ const oauthEndpoints = {
   kiroImport: (refreshToken: string) =>
     request<{ success: boolean; id?: string; error?: string }>('/api/oauth/kiro/import', {
       method: 'POST',
-      body: JSON.stringify({ refreshToken }),
+      body: JSON.stringify({ refreshToken, tosAck: true }),
     }),
   kiroImportCliProxy: (jsonPayload: string) =>
     request<{ success: boolean; id?: string; error?: string }>('/api/oauth/kiro/import-cli-proxy', {
@@ -409,16 +422,16 @@ const oauthEndpoints = {
   kiroApiKey: (apiKey: string, region?: string) =>
     request<{ success: boolean; id?: string; error?: string }>('/api/oauth/kiro/api-key', {
       method: 'POST',
-      body: JSON.stringify({ apiKey, region }),
+      body: JSON.stringify({ apiKey, region, tosAck: true }),
     }),
   kiroSocialAuthorize: (provider: 'google' | 'github') =>
-    request<{ authUrl: string; url: string; state: string; codeVerifier: string }>(
+    request<{ authUrl: string; url: string; state: string; codeVerifier: string; deviceCode?: string; userCode?: string; interval?: number; flow?: string }>(
       `/api/oauth/kiro/social-authorize?provider=${provider}`
     ),
-  kiroSocialExchange: (code: string, codeVerifier: string, provider?: 'google' | 'github') =>
-    request<{ success: boolean; id?: string; error?: string }>('/api/oauth/kiro/social-exchange', {
+  kiroSocialExchange: (code: string, codeVerifier: string, provider?: 'google' | 'github', state?: string, deviceCode?: string) =>
+    request<{ success: boolean; id?: string; error?: string; status?: string; pending?: boolean }>('/api/oauth/kiro/social-exchange', {
       method: 'POST',
-      body: JSON.stringify({ code, codeVerifier, provider }),
+      body: JSON.stringify({ code, codeVerifier, provider, state, deviceCode, tosAck: true }),
     }),
   cursorImport: (accessToken: string, machineId: string) =>
     request<{ success: boolean; id: string; error?: string }>('/api/oauth/cursor/import', {

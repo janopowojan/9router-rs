@@ -81,6 +81,40 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
                 model
             }));
         }
+        // Kiro (O2): default-off — models publish only with
+        // an active connection; synced list wins, static
+        // free-plan fallback before first sync, kr/{bare}.
+        // Antigravity (O3): default-off like Kiro; ag/{bare}.
+        if crate::antigravity::has_active(state) {
+            let synced = store.lane("antigravity");
+            let lane_models = if synced.synced_at_ms.is_some() && !synced.models.is_empty() {
+                synced.models
+            } else {
+                crate::antigravity::static_free_models()
+            };
+            models.extend(lane_models.into_iter().map(|mut model| {
+                if !model.id.starts_with("ag/") {
+                    model.id = format!("ag/{}", model.id);
+                }
+                model.source = "antigravity".into();
+                model
+            }));
+        }
+        if crate::kiro::has_active(state) {
+            let synced = store.lane("kiro");
+            let lane_models = if synced.synced_at_ms.is_some() && !synced.models.is_empty() {
+                synced.models
+            } else {
+                crate::kiro::static_free_models()
+            };
+            models.extend(lane_models.into_iter().map(|mut model| {
+                if !model.id.starts_with("kr/") {
+                    model.id = format!("kr/{}", model.id);
+                }
+                model.source = "kiro".into();
+                model
+            }));
+        }
     }
     models
 }
@@ -102,6 +136,26 @@ pub(crate) fn model_sync_view(state: &AppState) -> Value {
     if let Ok(store) = state.model_sync.lock() {
         for lane in router_providers::models_sync::LANES {
             let enabled = crate::dashboard::stub::connection_flags(&raw, lane).0;
+            let lane_state = store.lane(lane);
+            if let Some(at) = lane_state.synced_at_ms {
+                last_sync = Some(last_sync.map_or(at, |prev: i64| prev.max(at)));
+            }
+            if !lane_state.error.is_empty() {
+                errors.push(format!("{lane}: {}", lane_state.error));
+            }
+            providers.insert(
+                lane.to_string(),
+                crate::sync::models::lane_view(&lane_state, lane, enabled, &settings, now),
+            );
+        }
+        // OAuth lanes (Kiro/Antigravity): same lane view so
+        // sync mode/time/count are visible, not silent.
+        for lane in ["kiro", "antigravity"] {
+            let enabled = if lane == "kiro" {
+                crate::kiro::has_active(state)
+            } else {
+                crate::antigravity::has_active(state)
+            };
             let lane_state = store.lane(lane);
             if let Some(at) = lane_state.synced_at_ms {
                 last_sync = Some(last_sync.map_or(at, |prev: i64| prev.max(at)));
@@ -383,6 +437,7 @@ pub(crate) async fn api_connections(State(state): State) -> Json<Value> {
     );
     if let Some(array) = rows.as_array_mut() {
         array.extend(crate::routes::custom::custom_connection_rows(&state));
+        array.extend(crate::routes::oauth::oauth_connection_rows(&state));
     }
     Json(rows)
 }
@@ -402,10 +457,11 @@ pub(crate) async fn api_providers_client(State(state): State, uri: Uri) -> Json<
         get("pageSize"),
     );
     let (zen_ids, kilo_ids) = lane_model_ids(&state);
-    Json(crate::dashboard::api::providers_client_view_state(
+    Json(crate::dashboard::api::providers_client_view_extra(
         &fresh_raw(&state),
         &zen_ids,
         &kilo_ids,
+        crate::routes::oauth::oauth_connection_rows(&state),
         &crate::dashboard::api::ClientQuery {
             provider: &provider,
             account_status: &account_status,

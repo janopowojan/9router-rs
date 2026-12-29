@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use super::ids::request_id_at;
 use super::ids::session_id_at;
+use super::ids::zen_rotation_disabled;
 use super::model::Identity;
 use super::{OPENCODE_UA_ENV, ZEN_ROTATION_ENV, now_ms};
 
@@ -43,6 +44,9 @@ pub struct ZenIdentityStore {
     /// reader unit lands.
     pub local_identity: Option<Identity>,
     pub random: RandomSource,
+    /// Warp egress epoch the next mint binds to (set by
+    /// [`Self::bind_egress_epoch`]); `None` on direct lane.
+    pub egress_epoch: Option<u64>,
     last_session_ts: i64,
     session_counter: i64,
     deterministic_counter: u64,
@@ -62,6 +66,7 @@ impl ZenIdentityStore {
             rotation_env: std::env::var(ZEN_ROTATION_ENV).unwrap_or_default(),
             local_identity: None,
             random: RandomSource::Os,
+            egress_epoch: None,
             last_session_ts: 0,
             session_counter: 0,
             deterministic_counter: 0,
@@ -237,10 +242,46 @@ impl ZenIdentityStore {
             parent,
             rotated: true,
             supersedes: burned.to_string(),
+            egress_epoch: self.egress_epoch,
         };
         self.burned = burned.to_string();
         self.save(&identity, now);
         identity
+    }
+
+    /// Bind identity to a warp egress epoch: when the
+    /// stored identity was minted for a different epoch
+    /// (egress rotated proactively/manually, or first
+    /// warp request), burn it and mint a fresh
+    /// session/project/parent for this epoch. Same epoch
+    /// keeps the identity (session continuity within one
+    /// egress). Returns true when a fresh identity was
+    /// minted. A caller-supplied session is burned too:
+    /// real OpenCode clients always send one, and
+    /// preserving it across a manual rotation kept the
+    /// quota-burnt session on every fresh egress (the
+    /// settle pass strips a burned caller session, so
+    /// later same-epoch requests keep the minted one).
+    /// Rotation-disabled stores never mint.
+    pub fn bind_egress_epoch(
+        &mut self,
+        epoch: u64,
+        now: i64,
+        caller_session: Option<&str>,
+    ) -> bool {
+        self.egress_epoch = Some(epoch);
+        if zen_rotation_disabled(&self.rotation_env) {
+            return false;
+        }
+        let current = self.load(now);
+        if current.egress_epoch == Some(epoch) && current.session != self.burned {
+            return false;
+        }
+        let burned = caller_session
+            .filter(|session| !session.is_empty())
+            .map_or_else(|| current.session.clone(), str::to_string);
+        self.mint_rotated(&burned, now);
+        true
     }
 
     /// TLS fingerprint variant for the current rotation count.

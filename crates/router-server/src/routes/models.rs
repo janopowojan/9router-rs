@@ -187,7 +187,7 @@ pub(crate) async fn api_models_caps(State(state): State, uri: Uri) -> Response {
                 "contextWindow": if model.context_window > 0 { model.context_window } else { 128_000 },
                 "maxOutput": if model.max_tokens > 0 { model.max_tokens } else { 4_096 },
                 "thinkingLevels": if model.reasoning { json!(["none", "low", "medium", "high"]) } else { json!([]) },
-                "free": false,
+                "free": !model.paid,
             });
             caps.insert(model.id.clone(), entry.clone());
             if let Some(bare) = model.id.strip_prefix(&format!("{}/", node.prefix)) {
@@ -522,8 +522,10 @@ fn append_custom_inventory(
 /// first active connection by priority supplies the key
 /// (keyless = no auth header), SSRF static + DNS recheck
 /// gate the dial, plain client (never the Zen identity),
-/// redirects refused. No free filter: every listed model is
-/// cached bare with `source = prefix`, `paid = true`.
+/// redirects refused. No free filter here (the sync mode
+/// decides): every listed model is cached bare with
+/// `source = prefix` and the listing's own paid flag
+/// (`:free` / zero-pricing rows are not paid).
 pub(crate) async fn fetch_custom_models(
     state: &AppState,
     node_id: &str,
@@ -602,10 +604,24 @@ async fn fetch_custom_models_inner(
     })
     .await
     .map_err(|_| format!("{} models listing parse task failed", node.prefix))??;
+    // Built-in id normalization (Google lists
+    // `models/gemini-…`, chat takes the bare id), then
+    // dedupe on the normalized spelling.
+    for model in &mut models {
+        model.id = crate::providers::builtin::normalize_model_id(&node.prefix, &model.id);
+        if model.name.starts_with("models/") {
+            model.name.clone_from(&model.id);
+        }
+    }
     let mut seen = std::collections::BTreeSet::new();
     models.retain(|model| seen.insert(model.id.clone()));
     for model in &mut models {
-        model.paid = true;
+        // Id normalization can expose a `:free` suffix the
+        // raw listing id hid; never mark those paid. Other
+        // rows keep the parser's listing-evidence flag.
+        if model.id.ends_with(":free") {
+            model.paid = false;
+        }
         if node.node_type == "custom-embedding" {
             model.kind = "embedding".to_string();
         }

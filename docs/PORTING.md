@@ -1730,3 +1730,749 @@ combo/media failover re-dial. Inactive when
 warp/reactive is off, preserving normal retry/
 failover semantics. Activity records the terminal
 429 as an error row. Device-pending.
+
+## Warp region/location selection (2026-12-28)
+
+Harry: region selection in settings UI + CLI/config,
+rotation strength tested per colocation. Added
+`warp.region` (`any|apac|asia|europe|north-america|
+south-america|oceania|africa|middle-east`, aliases
+`asia-pacific|eu|na|sa` heal in normalize) +
+`warp.regionStrict`, parity across config, CLI
+(`warp enable/set --region --region-strict`),
+settings API, dashboard select + strict toggle.
+Supervisor classifies the sampled colo into a coarse
+region (`apac` = asia + oceania), resamples bounded
+by `sampleAttempts` (endpoint order rotates) for a
+colo in region; strict mismatch fails closed,
+non-strict accepts best effort with honest status
+(`coloRegion`, `preferredRegion`, `regionMatch`).
+Cloudflare anycast limit, proven in Pax VM (H2
+fallback, UDP denied): egress colo follows client
+location, all samples landed US colos, so
+apac/asia/europe/south-america preferences were
+unmet best-effort and only north-america matched.
+On Harry's device (APAC) apac/asia should match
+naturally; strict mode proves it fail-closed.
+Rotation strength, 5 rotations/region, real Zen
+chat each: asia 5/5 200, europe 5/5, north-america
+4/5, apac 3/5, south-america 0/5 (late-run egress
+pool exhaustion: repeated 104.28.x IPs, burnt
+ledger + duplicate sampling exhausted, 429/502).
+Device-pending.
+
+## Warp rotation strength (2026-12-28)
+
+Pool-exhaustion fix: default pool 4→8 (5+ rotations +
+spare + duplicate/burnt headroom; registration cost is
+setup-only), spares 1→2 (max 5, parallel async prewarm,
+TTL drop, probe-reject duplicate/burnt), sample
+attempts 4→8 with rotation budget at least one build
+per pool slot, recent-egress ring (16) avoidance with
+tier-2 unburnt fallback, burnt expiry option
+`warp.burntMinutes` default 60 (5..=1440, config/CLI/
+UI/status) instead of UTC midnight, pool replenish
+(fresh registration beyond pool, cap 16, cooldown
+honored) when sampling exhausts, initial-egress
+probe-reject, endpoint diversity (8 anycast endpoints,
+order rotates by slot, H2 failover bounded to 4),
+region resampling capped (4 build / 1 rotate) so
+budgets cannot multiply into minute-long rotates.
+Continental + subregional taxonomy worldwide
+(447 colos): continents apac/america/europe/africa/
+middle-east, subregions southeast/east/south/central
+asia, western/central/northern/southern/eastern
+europe, north/central/south america, caribbean,
+north/west/east/southern africa, oceania; `auto` =
+nearest with APAC priority; south-america anycast
+fallback reports Americas reason in status
+(`regionReason`, `coloContinent`, `coloSubregion`,
+spares/burnt/recent depth). Endpoint decides colo:
+anycast follows client location, preference is
+sampling + honest status, strict fails closed.
+Local probe (VM, H2 fallback UDP denied, APAC first
+sequentially, 5 rotations/region, real Zen each):
+apac/asia/europe/america each 5/5 unique egress IPs
+(20/20 unique), america coloMatch 5/5, others 0/5
+(US colos, anycast limit); Zen returned 429
+FreeUsageLimit on 17/20 and 502 connect on 3/20 —
+quota now binds identity/shared 104.28 pool, not
+rotation (earlier same-day runs: asia/europe 5/5 200).
+Africa/middle-east legs not run (pattern established,
+anycast NA). Device-pending: H3 + APAC colo match.
+
+## Warp Zen identity-per-egress + connect retry (2026-12-28)
+
+Retest diagnosis: 20/20 unique egress but Zen 429 on
+17/20 — the warp hop loop reused the SAME Zen session
+identity on every fresh egress (headers cloned per
+hop; proactive/manual rotation never re-minted), and
+Zen quota keys on session identity as well as IP.
+Fix: identity binds to a warp egress epoch (48-bit
+salted hash of rotation counter + sampled egress +
+pool slot, persisted as `egressEpoch` in
+`zen-identity.json`, never logged raw). First warp
+request / proactive / manual rotation mints fresh
+session+project+parent before dialing; every reactive
+429 hop and connect-failure hop burns the previous
+hop's session (caller-supplied included) and mints
+fresh for the new epoch, plan `prompt_cache_key`
+rebuilt per hop. Caller session semantics preserved
+on hop 0; rotation kill switch still wins; Bun JA4
+unchanged; Kilo/custom lanes never see Zen identity.
+Connect/SOCKS 502s (first-send, mid-rotation, Kilo
+send/body, egress ensure) now rotate to a fresh
+egress within the same global `maxHops` budget
+(no burnt-ledger entry — not quota) instead of
+surfacing 502 immediately. No Kilo fallback (Harry:
+user option later, not yet). Force /64 reset:
+`warp.forceRegistration` (default off, config/CLI
+`--force-registration`/UI toggle/status) makes every
+rotation register a brand-new Warp device (free slot
+replenish, else recycle non-active slot; spares
+dropped) since CONNECT-IP egress follows the
+registration /64; one-shot CLI `warp rotate --fresh`
+and API `POST /api/warp/rotate?fresh=1` + UI button.
+Registration cooldown checked before discarding any
+credential, fail-closed with old egress kept;
+duplicate/burnt sample retries one more fresh
+registration then fails closed. Device-pending.
+Local proof (VM, H2 fallback UDP denied, fresh data
+dir, region apac non-strict — US colos, anycast
+limit honest): baseline Zen 200 after 1 reactive
+egress+identity hop; 5 one-shot fresh rotations
+4/5 Zen 200 (one fresh /64 429'd through 3 pooled
+hops); then `forceRegistration` on, 5 rotations
+5/5 unique egress (104.28.192.247 EWR,
+104.28.196.75 EWR, 104.28.195.105 ORD,
+104.28.208.214 IAD, 104.28.224.252 DEN) each
+followed by real Zen `big-pickle` 200 straight.
+Identity minted per epoch in logs (epoch hash only,
+no session ids), files mode 0600.
+
+## Warp registration trust roots Android fix (2026-12-28)
+
+Device batch at d938b97: registration POST to
+api.cloudflareclient.com failed CERTIFICATE_VERIFY_FAILED
+on Termux/Android, pool never built, all warp legs
+fail-closed 502. Root cause: register/enroll (and the
+spike probe legs) built an explicit wreq CertStore from
+OpenSSL default paths only, overriding wreq's bundled
+webpki roots; Android/Termux default paths hold no CA
+bundle, so the store was empty. Fix: shared
+`register::trust_store()` = bundled Mozilla roots
+(webpki-root-certs 1.0.12, latest, already wreq's own
+transitive root set) plus system default paths
+(SSL_CERT_FILE/DIR still honored for VM egress proxies;
+bundled-only fallback if default paths error). MASQUE
+endpoint SPKI pin unchanged and independent of this
+store. Other wreq clients never set an explicit store,
+so they already used bundled roots. Device retest
+pending.
+
+## Warp partial pool + sample retry (2026-12-28)
+
+Device batch at f1d9900: registration 429 at pool
+6/8, persisted cooldown, enable/rotate all-or-nothing
+failed despite 6 usable registrations; H3 trace
+sample Connection reset by peer failed the build on
+first attempt. Fix: fresh registrations paced ~2s in
+setup; partial pool >= min viable (3) usable, rest
+fills later; initial/rotation/prewarm sample
+registered slots only (no API call); cooldown gates
+only fresh registrations beyond the pool —
+force-fresh under cooldown (or fresh 429/sample
+failure) falls back to pooled rotation, honest warn;
+egress-sample/connect failures retry fresh session +
+next endpoint (3 attempts, transport+endpoint in
+error), auto transport retry drops to H2 CONNECT-IP
+(status honest), forced h3/h2 never switches.
+Generation build split to warp/build.rs (file bound).
+Local proof: fresh dir pool8 paced registered 8/8 no
+429, egress IAD h2 fallback, Zen 200, fresh rotate
+200, Zen 200, rotate 200 (pool 11), modes 600.
+Device retest pending (H3 reset path).
+
+## Warp APAC weak-spot strengthening (2026-12-28)
+
+Sequential region retest: Zen 18/20, APAC 3/5 —
+duplicate/burnt fresh-registration samples failed
+closed 502 after 2 attempts, and quota 429 went
+terminal after the default 2 hops. Fix: fresh
+rotation rejects duplicate/burnt/recent egress and
+retries another fresh registration up to 4 attempts
+(sampleAttempts-clamped), then pooled rotation
+fallback (fail-closed only if pooled cannot move);
+reactive rotate failure claims another hop from the
+same per-request global budget and retries another
+fresh/pooled rotation (burn once, identity minted
+per accepted hop); ensure-active rotate failure
+likewise retries within budget; rotation exhaustion
+on quota surfaces upstream 429 verbatim terminal
+(Zen/Kilo/custom) instead of synthetic 502.
+maxHops default 4, clamp 1..=8, CLI/settings/status
+parity. Local APAC 5-rotation retest blocked in VM:
+registration succeeded but MASQUE H2 endpoint TLS
+pin rejected the sandbox egress MITM
+(CERTIFICATE_VERIFY_FAILED, pin correct); device
+retest pending.
+
+## Warp H3 CONNECT authority fix (2026-12-28)
+
+Device FAIL at `d07fca1`: partial pool 6/8 usable
+(good), then H3 egress sample reset by peer on
+attempt 4 endpoint 162.159.197.1 and rotation 3
+endpoint 162.159.199.1 (Zen 502) — endpoint rotation
+was working, every endpoint reset. Root cause:
+MASQUE L4 CONNECT `:authority` carried the DNS
+hostname (www.cloudflare.com / opencode.ai);
+Cloudflare resets hostname-authority CONNECT
+streams. DoH CONNECT to 1.1.1.1 (IP authority)
+succeeded in the same run, proving the tunnel.
+Fix: authority always resolved IP:port (DNS via
+DoH in SOCKS front, TLS SNI end-to-end), trace
+fallback to 1.1.1.1 IP-literal trace, QUIC
+keep-alive 15s / idle 120s / 256 bidi streams,
+per-attempt sample warn diagnostics. H3 proof owed
+on device via small probe batch (enable+trace+Zen);
+VM UDP denied, unit test pins authority shape.
+
+## Warp server supervisor reload (2026-12-28)
+
+Device H3 probe at `4d24d3b` PASS11 FAIL5: CLI
+enable H3 egress 104.28.219.244 ID (SIN) PASS
+(authority fix proven), but server status
+running=false active=null pool=4 and Zen 429 with
+no visible hop. Root: CLI generation lives in the
+CLI process and dies on exit; server supervisor
+never built until a lane request, status only
+reported. Fix: status ensure-active (uncounted)
+when enabled, persisted state re-read when no
+generation live, config-shape fingerprint drops
+stale generations on CLI/settings change,
+lastError surfaced. Reactive hop path unchanged
+(global budget, fresh identity per hop); with
+active built at status, Zen 429 hops from a known
+egress. Small probe updated: status egress leg +
+serve log tail.
+
+## Warp SIN egress diversity (2026-12-29)
+
+Device probe at `12b6974` PASS16 FAIL2: H3 status
+running, egress 104.28.251.244 ID (SIN)
+regionMatch=true, but Zen 429 after 3 hops/115s.
+L4 v4 egress at SIN is a tiny shared NAT pool
+(104.28.219.244/245 + 251.244/245 only, all
+quota-burnt); credentials endpoint always first
+meant every generation hit the same MASQUE server;
+30s trace x primary+fallback x attempts x hops
+multiplied latency. Fix: DoH AAAA-first targets
+(v6 egress follows per-registration /64, pi-bansos
+IPv6-pin lesson; A fallback), endpoint list rotated
+by pool slot, 10s trace budget + 6s trace client +
+8s CONNECT response, rotation seen-set early break
+(3 repeats = pool exhausted), fresh-registration
+2s pacing, burnt/recent keyed by v6 /64. Small
+probe gains status-egress-ipv6 leg. Device retest
+owed; VM UDP/MITM blocks local H3 proof.
+
+## Warp colo quota escape (2026-12-29)
+
+Device probe at `f6d186a` PASS17 FAIL2, 28s: v6
+egress unique (2a09:bac1/bac5 SIN, regionMatch)
+yet Zen quota-429 across 4 hops incl. fresh /64 —
+quota keys warp egress reputation at colo level,
+not /64; identity minted per epoch (audit: same
+code/identity shape got Zen 200 from US egress in
+VM, so geography/reputation, not identity). Also
+162.159.197.1 QUIC-connects but CONNECT trace
+resets; order rotation re-picked it every retry.
+Fix: reactive burn records colo; escape flips
+transport H3<->H2 CONNECT-IP + relaxes region
+(anycast endpoint geography cannot steer colo —
+all endpoints land SIN from ID), v6 anycast
+endpoints 2606:4700:103::1/2 + 188.114.97.1,
+sample-reset endpoint exclusion, trace v6-literal
+fallback. Probe gains america region-escape leg.
+Device retest owed.
+
+## Warp H2 credential endpoint (2026-12-29)
+
+Device probe at `f2d1731` PASS18 FAIL5: H3 SIN
+v6 + colo burn worked, but quota-escape/auto H2
+wandered anycast candidates and every endpoint
+except enrolled credential 162.159.198.2 failed
+CERTIFICATE_VERIFY_FAILED — SPKI pin scope is the
+enrollment endpoint, not the anycast set. Fix: H2
+CONNECT-IP candidates restricted to the credential
+endpoint (sample + auto fallback, excluded = fail
+closed, two retries same endpoint); H3 keeps full
+anycast diversity + slot rotation; quota escape
+flips transport on the same active endpoint
+(H2 restriction wins if that was not enrolled).
+Probe america leg now forced H2 + transport leg.
+Device retest owed.
+
+## Warp prefix quota escape (2026-12-29)
+
+Device APAC 5-rotation probe PASS36 FAIL10: unique
+SIN v6 /64s (bac1+bac5 prefixes), regionMatch 5/5,
+Zen 429 5/5 — quota broader than /64+identity.
+Fix (lean, no Zen models probe: listing does not
+signal chat quota): reactive burn records /64 +
+/32 prefix + colo; burnt expiry hash-spread
+75-125% of burntMinutes capped at UTC midnight
+(quota day reset); fresh candidate admission
+rejects burnt prefix / same prefix as current and
+registers again; pooled candidate same-prefix is
+soft-bad fallback tier only. Device retest owed.
+
+## Warp identity per rotation audit (2026-12-29)
+
+Device APAC probe PASS39 FAIL8, Zen 1/5: manual
+fresh rotations unique SIN egress + regionMatch, and
+identity DID mint per epoch for the probe (no caller
+session: epoch = rotations+egress+slot hash, bind
+mints session/project/parent; reactive hops mint via
+rotate_for_egress). Gap: caller-supplied session
+skipped epoch bind entirely, so real OpenCode clients
+kept the quota-burnt session/project across manual
+rotations. Fix: bind always on warp lane; epoch
+change burns caller session too (settle strips it,
+minted identity rides same-epoch requests); reactive
+hop mint unchanged. Zen 1/5 itself is egress/colo
+quota, not session reuse. Device retest owed.
+## Warp country rotation loop (2026-12-29)
+
+Harry: region/country rotation ID->SG->MY->loop.
+`warp.countries` ISO alpha-2 list (config array or
+comma string, CLI `warp enable/set --countries
+ID,SG,MY`, settings API + dashboard panel parity;
+empty = off). Manual/proactive/reactive rotations
+advance the preferred country to the next in the
+list, looping back (connect-retry does not consume
+a step); reactive burn burns the ATTEMPTED loop
+country (device PASS46 FAIL16 Zen0/6: burning the
+always-ID SIN trace country oscillated SG<->MY and
+skipped ID forever), burnt countries skipped (all
+burnt still loops, never bricks). Loop position
+persists; status reports currentCountry/nextCountry
++ preferredCountry/countryMatch/countryReason/
+coloCountry, bestColo/bestRegion (probed non-burnt
+APAC first) and quotaResetUnix (next UTC midnight,
+free-usage reset). Country match = trace country
+only (SIN colo egress geolocates ID: SG target is
+unmet, not matched via colo — country did not move
+egress off the same SIN pool on device). maxHops
+default 3, hard max 5. Burnt-colo starvation widens
+the endpoint scan to 6 samples, excluding sampled
+burnt endpoints, preferring probed non-burnt APAC
+colos, honest fallback when only SIN answers.
+Admission: build resampling + pooled soft-tier
+prefer target country (country-only misses capped,
+fresh re-registration never for country alone);
+strict (`regionStrict`) fails closed. Spares prewarm for the
+next country. Endpoint probe cache (endpoint->colo,
+persisted, status `endpointProbes`) orders anycast
+scan candidates: probed target-country colo, probed
+non-burnt colo (non-SIN escape), unknown, probed
+burnt colo last; alternate-port 8443 candidates tail
+the scan list. Honest limit (Harry): same Cloudflare
+egress pool as opencode-infinite/pi-bansos/opencode
+references, so country preference is sampling +
+honest status only — anycast follows client location
+and may keep serving SIN; quota result may match the
+references. Device probe: 2 cycles (6 rotations),
+preferred-country cycle + Zen after each.
+
+## OAuth O1 core (2026-12-29)
+
+Harry next unit OAuth; Snap split O0 audit / O1 core /
+O2 Kiro+Gemini / O3 rest. Hand-written against Go pin
+`82f140b` (`handlers/oauth/{pkce,redirect,callback,
+oauth}.go`) + JS pin `44e0aa4` UI shapes (no
+rust-anything recording: network/token handlers,
+declared here). Audit table (UI endpoint templates in
+`web/src/api/endpoints/oauth.ts`, machine-counted 52):
+
+| Surface | Count | Disposition | Core proof |
+|---|---:|---|---|
+| `pkce/authorize` + `pkce/exchange` | 2 | real: claude/codex/xai/gitlab S256; chatgpt SIWC named 501 | authorize matrix (all 4 + gitlab guard), exchange matrix, RFC 7636 vector |
+| `callback-result` (+ `/callback` record) | 1 | real: 5min TTL, 64 entries, 4096 cap, pop-once | relay TTL/take-once/eviction/oversize tests + serve smoke |
+| `{provider}/import` | 1 | real generic (slug-validated); kiro/cursor special imports shadowed 501 | sealed/masked store test + serve smoke |
+| every other UI template (device, freebuff, free-pi, antigravity, cline, authcode, autoclaw, trae/windsurf/zed, lease, kiro, cursor, kimchi, gitlab PAT, iflow, mimo, commandcode, codex/chatgpt proxies, auto-imports) | 48 | named 501, never bare 404 | route catch-all + serve smoke 501 legs |
+
+Tokens vault-sealed in `oauth_connections`
+(providers.sqlite3, 0600), masked rows merged into
+`/api/connections` (name token-mask, expiry derived),
+stable per-account id when the id_token names an email
+so re-exchange replaces the row and keeps a stored
+refresh token when omitted. Security strongest:
+redirect override http(s) authority-only (no
+userinfo/fragment), forwarded host/proto trusted only
+from loopback proxies, gitlab base https-public or
+http-loopback with userinfo/query/fragment refused,
+metadata/private refused incl. DNS-answer recheck on
+custom bases (TOCTOU bound as providers), token
+exchange no-redirect/no-proxy, 64KiB response cap,
+bounded error shaping, field length caps. Named
+remainders: chatgpt SIWC + codex/chatgpt loopback
+proxies, xAI OIDC discovery (static fallback is Go's
+own), gitlab/claude userinfo/email (no-email
+re-exchange keys the access token), codex account-id
+validation, refresh/usage/routing wiring for OAuth
+connections (stored, not yet routed), O2 Kiro/Gemini,
+O3 rest. Device probe owed: authorize shapes,
+import+connections masked, callback relay pop-once,
+501 legs, secrets absent.
+
+## Google API + TokenHarbor built-in providers (2026-12-29)
+
+Harry: add google api + tokenharbor first while Snap
+deep-dives Kiro/Antigravity. Hand-written registry
+(`providers/builtin.rs`, no rust-anything recording:
+provider HTTP surfaces, declared here) verified on
+official docs 2026-12-29: Google Gemini API
+OpenAI-compatibility base
+`generativelanguage.googleapis.com/v1beta/openai`
+(Bearer Gemini key, `/models`, `/chat/completions`
+streaming); TokenHarbor `tokenharbor.ai/v1` (Bearer
+`thk_live_…`, keyed `/models`, `:free` ids). Each
+materializes as an internal openai-compatible node
+(prefix = catalog id `gemini`/`tokenharbor`, both
+reserved; `google` spelling accepted) on first
+connection create, reusing custom-node CRUD, vault
+sealing, masked rows (provider = catalog id),
+connection-key model sync, catalog (`{prefix}/{bare}`,
+Google `models/` id prefix stripped), chat routing
+with cooldown/failover, export. Catalog gains an
+API Key section; no suggested-models fetcher (both
+listings need the key). Operator may repoint the
+node base_url; prefix locked; node delete resets.
+Named remainders: real-key exchange unproven (stub
+only), native Gemini `generateContent` surface,
+TokenHarbor Anthropic surface + free-tier limits
+unverified, usage/quota endpoints, other catalog
+apikey providers still named-gap on connection
+create. Device probe owed. Icon fix 2026-12-29
+(Harry): no artwork shipped for either id, tiles
+fell back to initials after a 404; own-drawn
+`web/public/providers/gemini.svg` +
+`tokenharbor.svg` added (png→svg sibling route
+serves them). Device PASS=22 FAIL=0 at 2d56202
+for the provider slice; icon render pending.
+Sync fix 2026-12-29 (Harry: free showed 4-5, truth
+2): hand-written, no rust-anything recording.
+`POST /api/models/sync?provider=..&free=1|0` (absent
+keeps stored mode); free = `:free` suffix, `isFree`,
+or zero prompt+completion pricing in the listing;
+mode persists in provider-models.json so auto-sync
+cannot resurrect paid ids; UI renders the synced
+list for gemini/tokenharbor (static pre-first-sync
+only), menu shows both sync options, list reloads
+in place; generic parser records paid from listing
+evidence. Gaps: device render/sync pending; caps
+endpoint still lane-only (UI free flag from synced
+rows); other apikey catalog providers unchanged. Addenda
+2026-12-29 (Harry): Gemini page gets both sync
+options too (was static-list/free-chip only);
+playground GET /api/keys ~11ms loop root-caused to
+effect guarding on keys.length (empty list retrigger)
+— loaded-flag fix in Playground/JailbreakPlayground/
+JailbreakTester + source regression test; model test
+verdict dropped reply content and empty-content
+counted ok (playground rendered fine) — verdict now
+carries bounded content, empty content is a named
+failure, UI shows the reply.
+
+## Warp settings UI reachability fix (2026-12-29)
+
+Harry: "Why in this build not found the settings?"
+Root cause: WarpPanel (W3) was embedded only in
+`features/settings/SettingsView.svelte`, which nothing
+imports — App's settings tab renders
+`ProfileSettingsView`. Warp UI was unreachable since
+W3; API/CLI/device probes were unaffected and missed
+it. Fix: `profile/WarpCard.svelte` wraps WarpPanel in
+the profile card pattern (self-saving, save-hint
+opt-out), rendered by ProfileSettingsView; import-
+chain regression test added. SettingsView and its
+other panels (ModelHealth, SystemStatus) remain
+unimported legacy — not deleted in this slice;
+`settingsBackupButtons.test.ts` and
+`requireApiKeyCheckboxLabel.test.ts` read that dead
+file and can pass without proving shipped UI.
+Remainder: real-browser render + enabled-warp status
+in sandbox (ensure-active tunnel dial) unproven
+locally; device check owed.
+
+## Warp force-reset retry fix (2026-12-29)
+
+Harry device: force reset failed — quinn sendmsg
+EIO to 162.159.197.1:443, H3 sample attempt 1
+trace/DoH reset, H2 CONNECT-IP 162.159.198.2
+attempt 2 same reset, gave up. Root in code:
+rotation sample budget was 2 attempts and auto
+sequencing dropped to H2 on attempt 2, so H3
+endpoint diversity was never retried after a
+data-path reset (handshake had succeeded, so
+connect failover never engaged); excluded
+endpoints could also resurrect when the usable
+list emptied; fresh-registration build error went
+straight to pooled fallback. Fix (hand-written,
+declared): auto attempts are H3-diversity
+(`auto-h3`, UDP-blocked memory kept) with reset
+endpoints excluded for the build, H2 pin endpoint
+final attempt only; budgets rotation 4 / initial
+5 (extra attempts consumed only on sample
+failure); fresh build failure re-registers on
+another slot bounded by sampleAttempts clamp
+2..4 with 2s pacing, 429/cooldown pooled fallback
+unchanged. H2 pin rule, region/country honesty,
+maxHops unchanged. Device retest owed.
+
+## OAuth O2 Kiro (2026-12-29)
+
+Harry queue: Kiro first, then Antigravity/Qoder/ZCode.
+Hand-written clean-room (no rust-anything recording:
+network/token handlers, declared here). Verified
+firsthand 2026-12-29: decolua/9router LICENSE MIT +
+registry/oauth/models/usage/executor files (device
+Builder ID/IdC via AWS SSO OIDC register/device/token,
+desktop social Google/GitHub PKCE + refreshToken,
+ListAvailableProfiles/Models, getUsageLimits,
+generateAssistantResponse eventstream on
+runtime/codewhisperer/q hosts, registry deprecated +
+RISK_NOTICE); diegosouzapw/OmniRoute MIT docs (free
+50 credits/month, per-connection OIDC registration,
+API-key auth, profileArn resolution); CLIProxyAPI MIT
+(Kiro mainly Plus/forks, ranked third). Kiro product
+proprietary AWS; no vendor code/secrets/binaries.
+Free tier (kiro.dev pricing): 50 credits/month, Auto
+1.0x, Sonnet 4.5 1.3x, Haiku 4.5 0.4x, DeepSeek 3.2
+0.25x, GLM-5 0.5x, Qwen3 Coder Next 0.05x, MiniMax;
+live `rateMultiplier` authoritative, paid flag =
+not-free-plan model.
+
+Shipped: catalog Free entry (kr prefix, RISK_NOTICE),
+default-off (no connection = no models/routing),
+dashboard ToS ack checkbox + backend `tosAck` gate on
+connect calls, device start/poll (client secret
+server-side session only), social authorize/exchange,
+refresh-token import (aorAAAAAG validated by refresh),
+API-key connect (validated via ListAvailableModels),
+tokens + provider data (authMethod/region/profileArn/
+OIDC client) vault-sealed in oauth_connections
+(migration columns), masked rows with non-secret
+providerSpecificData, refresh wired (OIDC or desktop,
+expiry + 401 retry, rotated tokens persisted), model
+sync all/free (ListAvailableModels, mode persists),
+kr/{bare} catalog + chat streaming/non-streaming via
+eventstream translation (CRC-checked frames, reasoning,
+tool calls, metering credits, metadata-only = named
+empty error), endpoint failover runtime→codewhisperer→q,
+usage route (getUsageLimits credits/limit/reset/plan),
+own-drawn kiro.svg icon. Same slice (Harry UI):
+builtin internal nodes (gemini/tokenharbor prefix)
+excluded from Custom Providers grid, category section
+only, regression test.
+
+Named remainders: auto-import + CLIProxy JSON import
+(named 501), external-IdP import, CreateResponse
+fallback, thinking/agentic variants strip to base
+(no additionalModelRequestFields schema verified),
+real-account exchange unproven (stub smoke only),
+usage UI quota card wired 2026-12-30 (see below).
+
+## Warp region picker removed + burnt ledger (2026-12-29)
+
+Harry: region/country picker never moved egress off
+SIN (anycast follows client location) — "just remove
+the options in UI/CLI then". Removed: WarpPanel
+region select, country-loop input, strict-region
+toggle; CLI `warp set/setup/enable --region/
+--region-strict/--countries`. Config fields still
+parsed/stored for compat (payload preserves stored
+values), status still shows actual colo/region/
+best-region/quota-reset honestly, rotation logic
+unchanged. Gap: region control removed, anycast
+nearest only.
+
+Harry: burnt 429 egress like pi-bansos ledger with
+countdown. Status `burnt[]` now bounded (64,
+soonest expiry first) entries {key, kind
+egress/prefix/colo/country, value, burntAtUnix,
+expiresUnix, expiresInSeconds} reusing existing
+burnt map + expiry jitter/UTC cap; `burntAt`
+persisted alongside (absent on old state files).
+WarpPanel lists entries with per-second ticking
+countdown; CLI `warp status` prints burnt lines.
+No secrets.
+
+## OAuth O3 Antigravity + Auth recategorize (2026-12-29)
+
+Harry queue: Antigravity after Kiro; "recategorize
+providers, kiro should not in free providers, but auth
+(non-apikey) like omniroute/original 9router".
+Categories now Free / API Key / Auth (OAuth): Kiro +
+Antigravity under Auth Providers (category `oauth`),
+Free section keyless lanes only; catalog regression
+test asserts placement. Hand-written clean-room (no
+rust-anything recording: network/token handlers,
+declared). Verified firsthand 2026-12-29:
+decolua/9router MIT (issues/PRs: daily-cloudcode-pa
+v1internal loadCodeAssist/onboardUser free-tier,
+fetchAvailableModels, retrieveUserQuotaSummary weekly
++ 5h on daily host, streamGenerateContent?alt=sse,
+IDE/hub UA gates roster, Claude/Gemini/GPT-OSS);
+diegosouzapw/OmniRoute MIT (wire envelope, endpoint
+order); router-for-me/CLIProxyAPI MIT (OAuth PKCE
+loopback 51121, scopes cloud-platform/userinfo/cclog/
+experimentsandconfigs, daily-first host failover,
+response.candidates unwrap). Antigravity proprietary
+Google; embedded consumer OAuth secret NOT copied —
+operator supplies client pair (ANTIGRAVITY_CLIENT_ID/
+SECRET env or import payload), vault-sealed; authorize
+501 named when unconfigured. OAuth-deprecated/ToS
+risk: default-off, ack gate (authorize ack=1, exchange/
+import tosAck 403), RISK_NOTICE catalog banner.
+
+Shipped: authorize PKCE + exchange, refresh-token
+import (validated by refresh), tokens + client pair/
+project/tier vault-sealed masked, refresh wired
+(expiry + 401 retry), loadCodeAssist project/tier +
+onboardUser free-tier best effort, sync all/free
+(fetchAvailableModels; free = Flash/GPT-OSS roster),
+ag/{bare} catalog default-off, chat stream/non-stream
+CCA envelope translation (tools, thought parts),
+daily->prod failover, usage route
+(retrieveUserQuotaSummary groups/buckets; free-tier
+403 named, never 0%), own-drawn antigravity.svg.
+
+Named remainders: real-account exchange unproven
+(stub smoke only, operator client required), agy-acp
+variant, image generation, thoughtSignature replay,
+usage UI quota card wired 2026-12-30 (see below).
+
+## Kiro social portal + Warp status non-blocking (2026-12-29)
+
+Harry device: Kiro Google login stuck not redirected;
+Settings warp status stuck checking, settings hidden,
+quinn sendmsg EIO 162.159.198.1:443. Root causes:
+(1) social redirect_uri was desktop `kiro://` custom
+scheme — no handler on mobile Chrome, code never
+surfaces. OmniRoute/cockpit parity: portal flow
+app.kiro.dev/signin (state/PKCE/redirect_from=KiroIDE/
+login_option) returning to allowlisted
+localhost:3128/oauth/callback; full URL visible/
+copyable for paste-back even with nothing listening,
+verifier server-side keyed by state (10min), legacy
+kiro:// paste still accepted. (2) /api/warp/status
+awaited ensure-active tunnel dial inline; reset
+endpoint retries blocked it and WarpPanel gated all
+settings on status. Status now answers cached/
+persisted immediately, ensure-active background
+single-flight, `building` + lastError surfaced, panel
+renders settings with defaults immediately and polls
+while building. EIO/reset endpoints already excluded
+per build (never resurrected).
+
+## Kiro callback page + paste exchange (2026-12-30)
+
+Harry device: localhost:3128 not reached and pasted callback
+URL hit the generic unsupported error. Dashboard now serves
+GET /oauth/callback (record + same-origin social exchange,
+copyable full URL fallback); generic manual paste accepts the
+full portal callback URL (code/state/login_option) and
+exchanges. Provider order Free / API Key / OAuth. Hand-written
+fix, OmniRoute portal parity; real-account exchange still
+device-pending.
+
+## Kiro social device + Antigravity embedded client (2026-12-30)
+
+Harry device: portal callback unreachable (nothing on
+3128), paste exchange failed. Firsthand OmniRoute (MIT)
+check: current social flow is *device* flow, not portal
+— POST prod.us-east-1.auth.desktop.kiro.dev
+/oauth/device/authorization {clientId:"kiro-cli",
+loginProvider:Google|Github}, poll /oauth/device/poll
+{deviceCode, clientId}; pending via error/status
+authorization_pending|slow_down. Legacy desktop PKCE
+exchange redirect_uri is kiro://kiro.kiroAgent/
+authenticate-success (Cognito whitelist), so portal
+localhost redirect_uri exchange shape was wrong.
+Ours now: device flow primary (auto-poll UI, user code),
+temporary 127.0.0.1:3128 listener (single callback,
+10m TTL, port-in-use named) capturing portal callback,
+paste-back fallback; upstream status/error surfaced
+bounded, never tokens. Antigravity: embedded
+installed-app client pair default (OmniRoute MIT masked
+bytes, public native-app credentials), dialog/env
+override, default-off ToS ack unchanged; risk: vendor
+rotation/revocation breaks one-click until updated.
+Real-account exchange device-pending.
+
+## Connection usage quota wiring (2026-12-30)
+
+Harry device: Kiro works, agent replies, but
+`GET /api/usage/kiro-<id>` 404 — the quota card route
+only knew synthetic opencode/kilocode. Route now looks
+up the connection's provider (no token open) and
+dispatches kiro/antigravity to usage_for(id) — that
+exact connection's credentials, provider mismatch
+named error — answering quota-card `{plan, quotas}`:
+Kiro credits {used,total,remaining,
+remainingPercentage,resetAt RFC3339 from epoch},
+Antigravity gemini/claude_gpt/argon session+weekly
+rows from remainingFraction (percent used/total,
+resetAt, window); free-tier 403 = empty quotas +
+message, never 0%. `/api/oauth/{kiro,antigravity}/usage`
+keep their fields plus quotas/plan. Unknown id 404,
+synthetic fallback unchanged, upstream failure 502
+named. Device retest owed.
+
+Kiro sync-all follow-up (Harry device): same free list
+after sync-all. Backend audit: mode persists
+(freeOnly), ListAvailableModels live, UI reloads in
+place, paid rows parse (opus paid=true) — upstream
+listing is plan-scoped, free plan returns only
+free-plan models. Fix is visibility: catalogState
+now includes kiro/antigravity lane views,
+/api/providers/{kiro,antigravity}/models carries
+sync {synced,freeOnly,lastSyncedAt,modelCount,
+planLimited,lastError} (planLimited = synced
+sync-all with only free rows), model card shows
+last-synced/mode/count + plan-limited note, sync
+alert repeats it. Antigravity provider-models
+branch was missing, added.
+
+Antigravity grant follow-up (Harry device 400):
+OmniRoute parity shape is loopback
+http://localhost:PORT/callback + PKCE S256 +
+exchange code/code_verifier/redirect_uri exact.
+Bugs ours: verifier 40 chars (RFC7636 min 43),
+manual paste ignored callback state (pending match
+by ''), session-miss exchanged verifier-less.
+Fixed: 64-char verifier/state, state parsed from
+paste + handoff carries state, session-miss named
+restart error, token grant surfaces bounded Google
+error/error_description. Device retest owed.
+
+## Quota tracker + per-connection OAuth sync (2026-12-30)
+
+Harry device: usage API 200, no quota tracker shown;
+2 Kiro keys (paid+free) forced free/plan-limited;
+`/api/models/caps` 404; Antigravity listing no models.
+Root causes: quota tab unsupported/unimported (vendored
+QuotaTrackerView), providers/client eligible list
+synthetic-only, sync/chat used first active connection
+only, caps lane list Zen/Kilo only, Antigravity parse
+models-map only with possibly-empty project. Fix:
+tab+view wired with reachability test, OAuth rows in
+eligible list, per-connection sync state
+(`kiro:<id>`/`antigravity:<id>`, cache-persisted) with
+union aggregate and owner routing, caps for
+kiro/antigravity/gemini/tokenharbor, Antigravity
+selector-group parse + project re-resolve + named
+empty-listing shape. Hand-written against OmniRoute
+(MIT) discovery behavior; device confirmation pending.

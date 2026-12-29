@@ -10,9 +10,13 @@
 //! the W2 supervisor owns concurrency, pre-warmed spares,
 //! burnt-egress ledger and fail-closed routing.
 
+pub mod regions;
+mod status;
 pub mod supervisor;
 
+mod build;
 mod connectip;
+mod fresh;
 mod register;
 mod rotate;
 mod session;
@@ -35,6 +39,18 @@ const ZEN_HOST: &str = "opencode.ai";
 const KILO_HOST: &str = "ai-gateway.kilo.ai";
 
 pub(crate) fn proxied_client(port: u16, bun: bool) -> anyhow::Result<wreq::Client> {
+    proxied_client_timed(port, bun, 30, 15)
+}
+
+/// Proxied client with explicit total/connect budgets:
+/// egress sampling must fail fast (device: 30s trace x
+/// primary+fallback x attempts x hops = 115s Zen 429).
+fn proxied_client_timed(
+    port: u16,
+    bun: bool,
+    total_secs: u64,
+    connect_secs: u64,
+) -> anyhow::Result<wreq::Client> {
     // Sequential spike driver: close each connection so
     // the next SOCKS request is not queued behind a
     // keepalive pump. W2 concurrent driver drops this.
@@ -46,8 +62,8 @@ pub(crate) fn proxied_client(port: u16, bun: bool) -> anyhow::Result<wreq::Clien
     let mut builder = wreq::Client::builder()
         .default_headers(headers)
         .proxy(wreq::Proxy::all(format!("socks5h://127.0.0.1:{port}"))?)
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(15));
+        .timeout(Duration::from_secs(total_secs))
+        .connect_timeout(Duration::from_secs(connect_secs));
     if bun {
         builder = builder
             .tls_options(router_providers::fingerprint::bun_tls_options())
@@ -72,25 +88,36 @@ pub(crate) async fn resolve_via_doh(
     {
         return Ok(ip);
     }
-    let client = proxied_client(port, false)?;
-    let body: serde_json::Value = client
-        .get(format!("https://1.1.1.1/dns-query?name={host}&type=A"))
-        .header("accept", "application/dns-json")
-        .send()
-        .await
-        .context("DoH request through tunnel failed")?
-        .json()
-        .await
-        .context("DoH response invalid")?;
-    let ip = body["Answer"]
-        .as_array()
-        .and_then(|answers| {
+    // IPv6 first: L4 v4 egress is a tiny shared NAT pool
+    // per colo (device SIN: only 104.28.219.244/245 +
+    // 251.244/245, all Zen-quota-burnt), while v6 egress
+    // follows the per-registration /64 (pi-bansos IPv6
+    // pin lesson). A is the fallback for v4-only hosts.
+    let client = proxied_client_timed(port, false, 8, 5)?;
+    let mut found = None;
+    for (record, code) in [("AAAA", 28), ("A", 1)] {
+        let body: serde_json::Value = client
+            .get(format!(
+                "https://1.1.1.1/dns-query?name={host}&type={record}"
+            ))
+            .header("accept", "application/dns-json")
+            .send()
+            .await
+            .context("DoH request through tunnel failed")?
+            .json()
+            .await
+            .context("DoH response invalid")?;
+        found = body["Answer"].as_array().and_then(|answers| {
             answers
                 .iter()
-                .filter(|answer| answer["type"].as_u64() == Some(1))
+                .filter(|answer| answer["type"].as_u64() == Some(code))
                 .find_map(|answer| answer["data"].as_str()?.parse::<IpAddr>().ok())
-        })
-        .with_context(|| format!("DoH returned no A record for {host}"))?;
+        });
+        if found.is_some() {
+            break;
+        }
+    }
+    let ip = found.with_context(|| format!("DoH returned no AAAA/A record for {host}"))?;
     cache
         .lock()
         .map_err(|_| anyhow::anyhow!("DNS cache poisoned"))?
@@ -109,20 +136,53 @@ pub struct Trace {
 }
 
 pub(crate) async fn trace(port: u16, cache: &DnsCache) -> anyhow::Result<Trace> {
+    // Primary hostname trace, fallback IP-literal trace
+    // (1.1.1.1 serves cdn-cgi/trace, cert valid for the
+    // IP): a reset on one target must not brick egress
+    // sampling when the tunnel itself is healthy.
+    // Hard 10s sample budget total (primary+fallback):
+    // a hung trace must not multiply across attempts.
+    let sampled = async {
+        match trace_host(port, cache, TRACE_HOST).await {
+            Ok(sampled) => Ok(sampled),
+            Err(primary) => {
+                match trace_url(port, "https://[2606:4700:4700::1111]/cdn-cgi/trace").await {
+                    Ok(sampled) => Ok(sampled),
+                    Err(v6) => trace_url(port, "https://1.1.1.1/cdn-cgi/trace")
+                        .await
+                        .map_err(|fallback| {
+                            fallback.context(format!(
+                                "trace fallback failed; primary: {primary:#}; v6: {v6:#}"
+                            ))
+                        }),
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), sampled)
+        .await
+        .context("warp egress trace timed out (10s budget)")?
+}
+
+async fn trace_host(port: u16, cache: &DnsCache, host: &str) -> anyhow::Result<Trace> {
     if cache
         .lock()
         .map_err(|_| anyhow::anyhow!("DNS cache poisoned"))?
-        .get(TRACE_HOST)
+        .get(host)
         .is_none()
     {
-        resolve_via_doh(port, cache, TRACE_HOST).await?;
+        resolve_via_doh(port, cache, host).await?;
     }
-    let client = proxied_client(port, false)?;
+    trace_url(port, &format!("https://{host}/cdn-cgi/trace")).await
+}
+
+async fn trace_url(port: u16, url: &str) -> anyhow::Result<Trace> {
+    let client = proxied_client_timed(port, false, 6, 4)?;
     let body = client
-        .get(format!("https://{TRACE_HOST}/cdn-cgi/trace"))
+        .get(url)
         .send()
         .await
-        .context("trace request through tunnel failed")?
+        .with_context(|| format!("trace request through tunnel failed url={url}"))?
         .text()
         .await?;
     let field = |name: &str| {
@@ -215,9 +275,14 @@ pub(crate) async fn bind_socks() -> anyhow::Result<(TcpListener, u16)> {
 }
 
 /// Connect one session honoring transport preference
-/// (`auto`/`h3`/`h2`) with endpoint failover across
-/// `candidates`. H3 L4 first in auto; UDP-blocked falls
-/// back to H2 CONNECT-IP (remembered per process).
+/// (`auto`/`auto-h3`/`h3`/`h2`) with endpoint
+/// failover across `candidates`. H3 L4 first in
+/// auto; UDP-blocked falls back to H2 CONNECT-IP
+/// (remembered per process). `auto-h3` is the build
+/// retry sequencing: H3 diversity only, no H2 drop
+/// (the caller reserves H2 for its final attempt),
+/// but UDP-blocked memory still short-circuits to
+/// H2 instead of rescanning every candidate.
 pub(crate) async fn connect_driver(
     tls: &tls::TlsMaterial,
     credentials: &register::Credentials,
@@ -246,8 +311,16 @@ pub(crate) async fn connect_driver(
                 }
             }
         }
-        if transport == "h3" {
-            return Err(last_error.expect("candidates nonempty"));
+        if transport == "h3" || transport == "auto-h3" {
+            if transport == "auto-h3" {
+                // Every H3 candidate failed to connect:
+                // remember UDP-blocked so later attempts
+                // do not rescan the whole list.
+                UDP_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Err(
+                last_error.unwrap_or_else(|| anyhow::anyhow!("no warp endpoint candidates"))
+            );
         }
         UDP_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::info!("warp h3 unavailable, falling back to h2 connect-ip");
@@ -260,8 +333,14 @@ async fn connect_ip(
     credentials: &register::Credentials,
     candidates: &[SocketAddr],
 ) -> anyhow::Result<(Driver, &'static str, u128, SocketAddr)> {
+    // H2 pin scope is the enrolled credential endpoint
+    // alone (device PASS18 FAIL5: anycast candidates
+    // CERTIFICATE_VERIFY_FAILED, credential 198.2
+    // worked). Auto fallback must not wander the H3
+    // diversity list; two retries on the one endpoint.
+    let restricted = build::h2_candidates(credentials, candidates);
     let mut last_error = None;
-    for endpoint in candidates {
+    for endpoint in &restricted {
         for _ in 0..2 {
             match connectip::IpSession::connect(tls, credentials, *endpoint).await {
                 Ok(session) => {
@@ -272,7 +351,9 @@ async fn connect_ip(
             }
         }
     }
-    Err(last_error.expect("candidates nonempty"))
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("warp h2: enrolled credential endpoint unavailable/excluded (fail-closed)")
+    }))
 }
 
 /// Run `legs` against a fresh session's SOCKS front.
@@ -572,9 +653,7 @@ async fn zen_chat(port: u16, cache: &DnsCache) -> anyhow::Result<u16> {
 
 /// Real Zen chat without the tunnel (control leg).
 async fn zen_chat_direct() -> anyhow::Result<u16> {
-    let store = wreq::tls::trust::CertStore::builder()
-        .set_default_paths()
-        .build()?;
+    let store = register::trust_store()?;
     let client = wreq::Client::builder()
         .tls_cert_store(store)
         .timeout(Duration::from_secs(30))
@@ -607,9 +686,7 @@ async fn zen_chat_direct() -> anyhow::Result<u16> {
 /// spike seeds known hosts so the first CONNECT leg is a
 /// provider/trace target, not the resolver itself.
 async fn resolve_direct_doh(cache: &DnsCache, host: &str) -> anyhow::Result<IpAddr> {
-    let store = wreq::tls::trust::CertStore::builder()
-        .set_default_paths()
-        .build()?;
+    let store = register::trust_store()?;
     let client = wreq::Client::builder()
         .tls_cert_store(store)
         .http1_only()

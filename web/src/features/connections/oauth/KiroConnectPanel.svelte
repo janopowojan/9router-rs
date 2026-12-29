@@ -29,6 +29,9 @@
     resetSignal = 0,
   }: Props = $props()
 
+  // Default-off ToS-risk gate (O2): no method is reachable
+  // until the operator acknowledges the proxy risk.
+  let kiroTosAck = $state(false)
   let kiroIdcStartUrl = $state('')
   let kiroIdcRegion = $state('us-east-1')
   let kiroApiKey = $state('')
@@ -38,6 +41,10 @@
   let kiroSocialAuthUrl = $state('')
   let kiroSocialCallback = $state('')
   let kiroSocialCodeVerifier = $state('')
+  let kiroSocialState = $state('')
+  let kiroSocialDevice = $state('')
+  let kiroSocialUserCode = $state('')
+  let kiroSocialPolling = $state(false)
 
   function resetKiroMethod() {
     kiroMethod = null
@@ -152,13 +159,39 @@
       const res = await api.kiroSocialAuthorize(provider)
       kiroSocialAuthUrl = res.authUrl || res.url || ''
       kiroSocialCodeVerifier = res.codeVerifier || ''
+      kiroSocialState = res.state || ''
+      kiroSocialDevice = res.deviceCode || ''
+      kiroSocialUserCode = res.userCode || ''
       if (typeof window !== 'undefined' && kiroSocialAuthUrl) {
         window.open(kiroSocialAuthUrl, '_blank', 'width=600,height=700')
       }
+      if (kiroSocialDevice) void pollKiroSocial(provider, res.interval || 5)
     } catch (err) {
       onError?.(err instanceof Error ? err.message : String(err))
     } finally {
       onConnectingChange?.(false)
+    }
+  }
+
+  async function pollKiroSocial(provider: 'google' | 'github', intervalSec: number) {
+    kiroSocialPolling = true
+    const deadline = Date.now() + 10 * 60 * 1000
+    try {
+      while (Date.now() < deadline && kiroSocialDevice) {
+        await new Promise((r) => setTimeout(r, Math.max(2, intervalSec) * 1000))
+        const res = await api.kiroSocialExchange('', '', provider, kiroSocialState, kiroSocialDevice)
+        if (res?.success || res?.status === 'authorized') {
+          onClose?.()
+          resetKiroMethod()
+          onConnected()
+          return
+        }
+      }
+      onError?.('Kiro sign-in timed out; start again')
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : String(err))
+    } finally {
+      kiroSocialPolling = false
     }
   }
 
@@ -171,8 +204,10 @@
     // Accept a full kiro:// callback URL or a bare code (upstream
     // KiroSocialOAuthModal parity: code + state query params).
     let code = raw
+    let callbackState = kiroSocialState
     try {
       const url = new URL(raw)
+      callbackState = url.searchParams.get('state') || callbackState
       const errParam = url.searchParams.get('error')
       if (errParam) {
         onError?.(url.searchParams.get('error_description') || errParam)
@@ -193,7 +228,8 @@
       await api.kiroSocialExchange(
         code,
         kiroSocialCodeVerifier,
-        kiroMethod === 'social-github' ? 'github' : 'google'
+        kiroMethod === 'social-github' ? 'github' : 'google',
+        callbackState
       )
       onClose?.()
       resetKiroMethod()
@@ -206,7 +242,20 @@
   }
 </script>
 
-{#if providerId === 'kiro' && !kiroMethod && !deviceUserCode}
+{#if providerId === 'kiro' && !kiroTosAck && !deviceUserCode}
+  <div class="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3">
+    <p class="text-sm font-semibold mb-1">Kiro risk notice — default off</p>
+    <p class="text-xs text-text-muted mb-2">
+      Kiro is a proprietary AWS product. Routing it through a third-party proxy may violate Kiro/AWS
+      terms and risk account action. Free tier is 50 credits/month. Connect only if you accept the
+      risk.
+    </p>
+    <label class="flex items-start gap-2 text-xs cursor-pointer">
+      <input type="checkbox" bind:checked={kiroTosAck} class="mt-0.5" />
+      <span>I understand and accept the risk</span>
+    </label>
+  </div>
+{:else if providerId === 'kiro' && !kiroMethod && !deviceUserCode}
   <p class="text-sm text-text-muted mb-3">Choose your authentication method:</p>
   <div class="space-y-2 mb-3">
     <button
@@ -464,7 +513,7 @@
   <div class="space-y-3 p-3 border border-border rounded-md bg-sidebar/50 mb-3">
     {#if kiroSocialAuthUrl}
       <p class="text-xs text-text-muted">
-        Open this URL, log in, then paste the callback URL (kiro://…) below:
+        Open this URL, log in and approve{kiroSocialUserCode ? ` (code ${kiroSocialUserCode})` : ''}. 9router polls automatically — no callback paste needed. Paste fallback below only if polling fails:
       </p>
       <div class="flex gap-2">
         <input
@@ -483,7 +532,7 @@
     {/if}
     <input
       bind:value={kiroSocialCallback}
-      placeholder="kiro://kiro.kiroAgent/authenticate-success?code=…"
+      placeholder="http://localhost:3128/oauth/callback?login_option=google&code=…&state=…"
       class="w-full px-2.5 py-1.5 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary font-mono"
     />
     <div class="flex gap-2">

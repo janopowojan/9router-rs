@@ -222,7 +222,18 @@ fn sanitize_masks_secret_and_filters_data() {
 fn catalog_shape() {
     let view = catalog_view();
     let sections = view["sections"].as_array().expect("sections");
-    assert_eq!(sections.len(), 1);
+    assert_eq!(sections.len(), 3);
+    // Built-in API-key providers (gemini, tokenharbor).
+    assert_eq!(sections[1]["key"], json!("apikey"));
+    assert_eq!(sections[1]["count"], json!(2));
+    let apikey = sections[1]["providers"].as_array().expect("apikey");
+    assert_eq!(apikey[0]["id"], json!("gemini"));
+    assert_eq!(apikey[0]["category"], json!("apikey"));
+    assert_eq!(apikey[0]["modelPrefix"], json!("gemini"));
+    assert!(apikey[0].get("modelsFetcher").is_none());
+    assert!(apikey[0].get("noAuth").is_none());
+    assert_eq!(apikey[1]["id"], json!("tokenharbor"));
+    assert_eq!(apikey[1]["category"], json!("apikey"));
     assert_eq!(sections[0]["key"], json!("free"));
     assert_eq!(sections[0]["label"], json!("Free Tier Providers"));
     assert_eq!(sections[0]["count"], json!(2));
@@ -238,11 +249,31 @@ fn catalog_shape() {
     assert_eq!(providers[1]["category"], json!("free"));
     assert_eq!(providers[1]["noAuth"], json!(true));
     assert_eq!(providers[1]["modelPrefix"], json!("kc"));
+    // Auth (OAuth) section: Kiro + Antigravity, not Free
+    // (Harry recategorize, OmniRoute/9router parity).
+    assert_eq!(sections[2]["key"], json!("oauth"));
+    assert_eq!(sections[2]["label"], json!("OAuth Providers"));
+    assert_eq!(sections[2]["count"], json!(2));
+    let auth = sections[2]["providers"].as_array().expect("auth");
+    assert_eq!(auth[0]["id"], json!("kiro"));
+    assert_eq!(auth[0]["category"], json!("oauth"));
+    assert_eq!(auth[0]["modelPrefix"], json!("kr"));
+    assert!(auth[0].get("noAuth").is_none());
+    assert!(
+        auth[0]["notice"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("RISK_NOTICE")
+    );
+    assert_eq!(auth[1]["id"], json!("antigravity"));
+    assert_eq!(auth[1]["category"], json!("oauth"));
+    assert_eq!(auth[1]["modelPrefix"], json!("ag"));
+    assert!(providers.iter().all(|p| p["category"] == json!("free")));
     assert_eq!(view["noAuth"].as_array().map(Vec::len), Some(2));
     assert_eq!(view["kinds"]["llm"], json!("LLM"));
     assert_eq!(
         view["categories"],
-        json!(["custom", "oauth", "freeTier", "free", "apikey", "webCookie"])
+        json!(["custom", "free", "freeTier", "apikey", "oauth", "webCookie"])
     );
     let reserved = view["reservedPrefixes"].as_array().expect("reserved");
     assert!(reserved.contains(&json!("oc")));
@@ -326,6 +357,45 @@ fn client_pagination_and_filters() {
     assert_eq!(parse_positive_int_query("x", 7), 7);
     assert_eq!(parse_positive_int_query("0", 7), 7);
     assert_eq!(parse_positive_int_query(" 3 ", 7), 3);
+}
+
+#[test]
+fn client_includes_oauth_quota_rows() {
+    // Regression (2026-12-30): quota tracker eligible list was the two
+    // synthetic lanes only, so Kiro/Antigravity connections never
+    // rendered a quota card. OAuth rows with a usage route join;
+    // providers without one stay out.
+    let query = ClientQuery {
+        provider: "",
+        account_status: "",
+        sort: "",
+        page: "",
+        page_size: "",
+    };
+    let extra = vec![
+        json!({"id": "kiro-abc", "provider": "kiro", "authType": "oauth",
+               "name": "Kiro", "isActive": 1, "isEffectivelyActive": true}),
+        json!({"id": "antigravity-def", "provider": "antigravity",
+               "authType": "oauth", "name": "AG", "isActive": 1,
+               "isEffectivelyActive": true}),
+        json!({"id": "claude-ghi", "provider": "claude", "authType": "oauth",
+               "name": "Claude", "isActive": 1, "isEffectivelyActive": true}),
+    ];
+    let view = providers_client_view_extra(&Map::new(), &[], &[], extra, &query, 0);
+    assert_eq!(
+        view["providerOptions"],
+        json!(["antigravity", "kilocode", "kiro", "opencode"])
+    );
+    assert_eq!(view["totals"]["eligibleConnections"], json!(4));
+    let ids: Vec<&str> = view["connections"]
+        .as_array()
+        .expect("connections")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"kiro-abc"), "{ids:?}");
+    assert!(ids.contains(&"antigravity-def"), "{ids:?}");
+    assert!(!ids.contains(&"claude-ghi"), "{ids:?}");
 }
 
 #[test]
