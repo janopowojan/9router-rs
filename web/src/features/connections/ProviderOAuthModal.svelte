@@ -73,6 +73,7 @@
   let agClientId = $state('')
   let agClientSecret = $state('')
   let agRefreshToken = $state('')
+  let agProjectId = $state('')
 
   function setAuthorizing(value: boolean) {
     onAuthorizingChange(value)
@@ -86,9 +87,7 @@
       providerId === 'gitlab' ||
       providerId === 'chatgpt'
   )
-  let isAuthCodeOAuth = $derived(
-    providerId === 'gemini-cli' || providerId === 'iflow' || providerId === 'autoclaw'
-  )
+  let isAuthCodeOAuth = $derived(providerId === 'gemini-cli' || providerId === 'iflow')
   let isCustomOAuth = $derived(
     providerId === 'trae' || providerId === 'windsurf' || providerId === 'zed'
   )
@@ -134,9 +133,6 @@
   // ChatGPT (SIWC) binds its returned id_token to this attempt with a nonce
   // the authorize step minted; the exchange sends it back.
   let pkceNonce = $state('')
-  let autoclawDeviceId = $state('')
-  let autoclawCaptchaHost = $state<HTMLElement | null>(null)
-  let autoclawCaptchaBusy = $state(false)
   let gitlabBaseUrl = $state('')
   let gitlabClientId = $state('')
   let gitlabClientSecret = $state('')
@@ -197,7 +193,6 @@
     if (patch.pkceState !== undefined) pkceState = patch.pkceState
     if (patch.pkceRedirectUri !== undefined) pkceRedirectUri = patch.pkceRedirectUri
     if (patch.pkceNonce !== undefined) pkceNonce = patch.pkceNonce
-    if (patch.autoclawDeviceId !== undefined) autoclawDeviceId = patch.autoclawDeviceId
     if (patch.customState !== undefined) customState = patch.customState
     if (patch.customVerifier !== undefined) customVerifier = patch.customVerifier
     if (patch.customSystemId !== undefined) customSystemId = patch.customSystemId
@@ -256,8 +251,8 @@
   })
 
   function openFlow() {
-    if (providerId === 'antigravity' || providerId === 'agy-acp') {
-      const riskKey = providerId === 'agy-acp' ? 'agcpy_risk_confirmed' : 'ag_risk_confirmed'
+    if ((providerId === 'antigravity-cli' || providerId === 'antigravity')) {
+      const riskKey = 'ag_risk_confirmed'
       const confirmed = typeof window !== 'undefined' && localStorage.getItem(riskKey) === 'true'
       if (!confirmed) {
         onRiskNotice()
@@ -351,7 +346,7 @@
     oauthError = null
     callbackInput = ''
     copiedAuthUrl = false
-    if (providerId === 'antigravity') {
+    if ((providerId === 'antigravity-cli' || providerId === 'antigravity')) {
       // Dialog first: client pair / refresh import fields live
       // there; authorize starts from its button, never env-only.
       isOpen = true
@@ -376,11 +371,28 @@
           loopbackCallback(),
           rememberPending,
           agClientId.trim(),
-          agClientSecret.trim()
+          agClientSecret.trim(),
+          agProjectId.trim()
         )
       )
     } catch (err) {
       oauthError = err instanceof Error ? err.message : String(err)
+    }
+  }
+
+  async function saveAntigravityProject() {
+    if (!reconnectConnectionId) return
+    oauthError = null
+    isConnecting = true
+    try {
+      const res = await api.antigravitySetProject(reconnectConnectionId, agProjectId.trim())
+      if (res?.error) throw new Error(res.error)
+      isOpen = false
+      onConnected()
+    } catch (err) {
+      oauthError = err instanceof Error ? err.message : String(err)
+    } finally {
+      isConnecting = false
     }
   }
 
@@ -391,7 +403,8 @@
       const res = await api.antigravityImport(
         agRefreshToken.trim(),
         agClientId.trim(),
-        agClientSecret.trim()
+        agClientSecret.trim(),
+        agProjectId.trim()
       )
       if (res?.error) throw new Error(res.error)
       isOpen = false
@@ -515,13 +528,6 @@
           reconnectConnectionId,
           dashboardCallback,
           remember: rememberPending,
-          onCaptchaStart: async () => {
-            autoclawCaptchaBusy = true
-            isOpen = true
-            await tick()
-            return autoclawCaptchaHost
-          },
-          onCaptchaDone: () => (autoclawCaptchaBusy = false),
         })
       )
       isOpen = true
@@ -740,7 +746,6 @@
         pkceState,
         pkceRedirectUri,
         pkceNonce,
-        autoclawDeviceId,
         customState,
         customVerifier,
         customSystemId,
@@ -789,8 +794,6 @@
     {oauthAuthUrl}
     {copiedAuthUrl}
     {oauthError}
-    {autoclawCaptchaBusy}
-    bind:autoclawCaptchaHost
     bind:specialToken
     bind:specialExtra
     bind:specialBaseUrl
@@ -801,6 +804,8 @@
     bind:agClientId
     bind:agClientSecret
     bind:agRefreshToken
+    bind:agProjectId
+    onAntigravitySetProject={saveAntigravityProject}
     onAntigravityLogin={startAntigravityLogin}
     onAntigravityImport={importAntigravityRefresh}
     {kiroResetSignal}

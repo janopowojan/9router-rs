@@ -16,15 +16,29 @@
 //! with Go-named tables (`usageHistory`/`usageDaily`/
 //! `requestDetails`, DDL-compatible columns; `tokens`/`meta`/
 //! daily payloads are 9router-rs shapes and credential columns
-//! stay empty — no verbatim content or keys are stored).
+//! stay empty). Detailed-log upgrade: correlation id / TTFT /
+//! stream-chunk columns on the ledger row, redacted bounded
+//! (32 Ki chars, secret keys + inline images masked) client
+//! request/response payload columns on the retention-pruned
+//! detail row — detail pruning drops payloads, history and
+//! correlation survive; observability mode gates recording
+//! (and therefore payload capture) as before.
 //! There is no JSONL rollback after J1; recovery from a
 //! corrupt DB is restoring a backup (the `.migrated` files
 //! preserve the pre-J1 history for manual re-import).
-//! Retention (Go `usage_retention.go` bounds): `requestDetails`
-//! diagnostic rows are pruned past 30 days / newest 5000 on
-//! open and at most every 6h on the record path — history
-//! reads reconstruct from `usageHistory`, so detail pruning
-//! loses no usage history. `usageHistory` is the ledger: kept
+//! Retention (`observability::RetentionSettings`, persisted
+//! config keys): `requestDetails` diagnostic rows are pruned
+//! past `retentionDays` (default 30) / newest
+//! `maxRequestRecords` (default 1000) / `maxStorageMb` used
+//! bytes: drained fully in bounded chunks on open, one chunk
+//! on the record path when due (6h, 60s while a backlog
+//! remains, immediately when the persisted settings change,
+//! or on any write that lands over the count cap). History
+//! reads reconstruct from `usageHistory`,
+//! so detail pruning loses no usage history; the request-log
+//! list reads retained detail rows only, so its total falls
+//! to the cap instead of counting the ledger.
+//! `usageHistory` is the ledger: kept
 //! until the operator prune endpoints run (Go ledger opt-in
 //! parity). Pre-migration JSONL backups keep the 3 newest per
 //! month file. A legacy `<data_dir>/activity.json`
@@ -33,7 +47,7 @@
 //! behaviour; Go daily is UTC — stated divergence); the local
 //! zone is read from `TZ`/`/etc/localtime` (`TZif`).
 //!
-//! Recorded/diffed/gated in `porting/README.md`
+//! Recorded/diffed/gated in `docs/PORTING.md`
 //! (`Stats`/`GetEvents`/`GetInFlight` window logic over imported
 //! events at an injected fixed offset). Deliberate divergences:
 //! rollups save synchronously on record instead of the original's
@@ -44,6 +58,7 @@
 mod db;
 mod doctor;
 mod jsonl;
+mod observability;
 mod prune;
 mod read;
 mod redact;
@@ -55,10 +70,15 @@ mod tests;
 mod tests_j1;
 #[cfg(test)]
 mod tests_j2;
+#[cfg(test)]
+mod tests_observability;
 mod types;
 mod tz;
 
 pub use doctor::doctor_line;
+pub use observability::RetentionSettings;
+pub use prune::DetailPruneReport;
+pub use redact::{redact_headers, redact_payload};
 pub use store::{DbReport, Store};
 pub use types::{Event, InFlight, Input, ModelRollup, UpstreamRollup, UsageStats};
 pub use tz::{Tz, window_start};
@@ -79,10 +99,9 @@ const PAYLOAD_VERSION: i64 = 1;
 /// Open/migration keeps 5000ms: the store is not yet shared.
 const DB_BUSY_TIMEOUT_MS: i64 = 100;
 const DB_INIT_BUSY_TIMEOUT_MS: i64 = 5000;
-/// Go `DefaultRequestDetailRetention` (30d) and
-/// `retentionMaxRows` (5000) for the diagnostic detail table.
-const DETAIL_RETENTION_MS: i64 = 30 * 86_400_000;
-const DETAIL_MAX_ROWS: i64 = 5000;
+/// Rows deleted per retention pass at most: bounds the
+/// record-path stall; a backlog drains over later passes.
+const RETENTION_CHUNK: usize = 1000;
 /// Go retention loop interval (6h); the pass also runs on
 /// open instead of Go's 60s initial delay (stated divergence:
 /// no timer thread, record path checks the clock).

@@ -12,6 +12,9 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use super::stream::{
+    FIRST_FRAME_SECONDS, LiveReply, Peek, SendOutcome, peek_first_frame, wreq_chunk_stream,
+};
 use crate::{
     AppState, BTreeMap, ForwardError, ModelDef, TtValue, UpstreamReply, auth_snapshot, endpoint,
     forward_error_for, hooks, now_ms,
@@ -19,6 +22,79 @@ use crate::{
 
 const DEFAULT_COOLDOWN_MS: i64 = 60_000;
 const MAX_COOLDOWN_MS: i64 = 15 * 60_000;
+/// Stream first-byte bound (Harry Gemini 46s slow log):
+/// headers/first frame must arrive inside this, else the
+/// attempt fails over instead of holding the caller.
+const STREAM_FIRST_BYTE_SECONDS: u64 = 20;
+
+/// Media reply caps (bytes), enforced while reading —
+/// never buffer-then-check. Sized to the lane's request
+/// caps: embeddings 2048 items, images `n` <= 8
+/// `b64_json`, speech the existing 32MiB bound, STT
+/// verbose JSON for a 25MiB upload; rerank/moderations
+/// replies are scores only. Oversize is a named 502 and
+/// fails over like a 5xx, never a truncated reply.
+const MAX_EMBEDDINGS_REPLY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RERANK_REPLY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MODERATIONS_REPLY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGES_REPLY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SPEECH_REPLY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STT_REPLY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MEDIA_REPLY_BYTES: usize = 32 * 1024 * 1024;
+
+fn media_reply_cap(path: &str) -> usize {
+    match path {
+        "embeddings" => MAX_EMBEDDINGS_REPLY_BYTES,
+        "rerank" => MAX_RERANK_REPLY_BYTES,
+        "moderations" => MAX_MODERATIONS_REPLY_BYTES,
+        "images/generations" | "images/edits" => MAX_IMAGES_REPLY_BYTES,
+        "audio/speech" => MAX_SPEECH_REPLY_BYTES,
+        "audio/transcriptions" | "audio/translations" => MAX_STT_REPLY_BYTES,
+        _ => MAX_MEDIA_REPLY_BYTES,
+    }
+}
+
+/// Append one chunk under `cap`; `false` = would exceed
+/// (nothing appended, so memory stays within the cap).
+fn append_capped(body: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    if chunk.len() > cap.saturating_sub(body.len()) {
+        return false;
+    }
+    body.extend_from_slice(chunk);
+    true
+}
+
+enum CappedReadError {
+    TooLarge,
+    Failed,
+}
+
+/// Read a media reply body chunk by chunk under `cap`:
+/// a declared `content-length` over the cap refuses
+/// before any read, and the stream aborts the moment
+/// the running total would cross it.
+async fn read_capped(response: wreq::Response, cap: usize) -> Result<Vec<u8>, CappedReadError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > u64::try_from(cap).unwrap_or(u64::MAX))
+    {
+        return Err(CappedReadError::TooLarge);
+    }
+    let mut stream = wreq_chunk_stream(response);
+    let mut body = Vec::new();
+    loop {
+        let next = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+        match next {
+            Some(Ok(chunk)) => {
+                if !append_capped(&mut body, &chunk, cap) {
+                    return Err(CappedReadError::TooLarge);
+                }
+            }
+            Some(Err(_)) => return Err(CappedReadError::Failed),
+            None => return Ok(body),
+        }
+    }
+}
 
 /// Classify one dial address under the custom-node policy:
 /// metadata/link-local/non-routable always blocked (hooks
@@ -29,8 +105,14 @@ const MAX_COOLDOWN_MS: i64 = 15 * 60_000;
 fn classify_custom_ip(ip: IpAddr, allow_private: bool) -> Result<(), &'static str> {
     let loopback = match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
+        // Embedded forms too (compatible/NAT64/6to4/
+        // Teredo): ::127.0.0.1 must not slip past the
+        // opt-in gate via the hooks loopback allowance.
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            v6.is_loopback()
+                || hooks::embedded_ipv4(v6)
+                    .iter()
+                    .any(std::net::Ipv4Addr::is_loopback)
         }
     };
     if loopback && !allow_private {
@@ -94,7 +176,10 @@ async fn pinned_client(
     if matches!(host.as_str(), "metadata" | "instance-data") {
         return Err("URL not allowed".to_string());
     }
-    let effective = allow_private && auth_on;
+    // Built-in registry host (TokenHarbor/Gemini default):
+    // fake-IP DNS answers are not SSRF (see providers).
+    let effective =
+        (allow_private && auth_on) || crate::providers::builtin_registry_host(base_url, &host);
     // Warp lane: DNS resolves via DoH inside the tunnel
     // (SOCKS5h), so no host DNS pin; SSRF classification
     // still applies to IP literals, and private targets
@@ -175,6 +260,13 @@ fn mark_cooling(state: &AppState, connection_id: &str, until: i64) {
 /// failover, or a named pre-dial failure (SSRF/key/client).
 enum Attempt {
     Reply(UpstreamReply),
+    /// Committed live stream (first frame peeked good).
+    Live(Box<LiveReply>),
+    /// 200 with an error first frame: pre-commit
+    /// failover to the next connection, no cooldown
+    /// park (buffered stream-error parity); the last
+    /// one returns buffered for model failover.
+    ErrorFrame(UpstreamReply),
     Failed(Box<ForwardError>),
 }
 
@@ -192,48 +284,99 @@ struct Job<'a> {
     /// even on an anthropic-compatible node. `None` = chat.
     media_path: Option<&'a str>,
     warp_port: Option<u16>,
+    /// Slice 1 live commit (openai-compatible chat
+    /// stream only; judged by the caller).
+    live: bool,
+}
+
+/// Send one attempt. Error strings name the prefix only:
+/// a wreq error would embed the operator-private base
+/// URL. Stream requests get a first-byte (response
+/// header) bound: a thinking upstream that sends
+/// nothing for 46s (Harry Gemini log) fails over to the
+/// next connection/model instead of holding the caller.
+/// Non-stream keeps the 120s total bound — a long think
+/// is legitimate there.
+async fn send_attempt(
+    request: wreq::RequestBuilder,
+    job: &Job<'_>,
+) -> Result<wreq::Response, Box<Attempt>> {
+    let failed =
+        |message: String| Box::new(Attempt::Failed(forward_error_for(job.model, 502, message)));
+    let sent = if job.stream && job.media_path.is_none() {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_FIRST_BYTE_SECONDS),
+            request.send(),
+        )
+        .await
+        {
+            Ok(sent) => sent,
+            Err(_) => {
+                return Err(failed(format!(
+                    "{} upstream first byte timeout after {}s (stream)",
+                    job.node.prefix, STREAM_FIRST_BYTE_SECONDS
+                )));
+            }
+        }
+    } else {
+        request.send().await
+    };
+    sent.map_err(|_| failed(format!("{} upstream request failed", job.node.prefix)))
+}
+
+/// Vault key for one connection; sealed-unopenable is a
+/// named error with no key material.
+fn connection_key(
+    job: &Job<'_>,
+    conn: &crate::providers::Connection,
+) -> Result<Option<String>, Box<Attempt>> {
+    let failed = |status: i64, message: String| {
+        Box::new(Attempt::Failed(forward_error_for(
+            job.model, status, message,
+        )))
+    };
+    let guard = job
+        .state
+        .providers
+        .lock()
+        .map_err(|_| failed(500, "providers store unavailable".to_string()))?;
+    let store = guard.as_ref().ok_or_else(|| {
+        failed(
+            500,
+            job.state
+                .providers_error
+                .clone()
+                .unwrap_or_else(|| "providers store unavailable".to_string()),
+        )
+    })?;
+    store.connection_key(&conn.id).map_err(|error| {
+        let message = error
+            .body
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("stored provider key cannot be opened")
+            .to_string();
+        failed(i64::from(error.status), message)
+    })
 }
 
 async fn attempt_connection(job: &Job<'_>, conn: &crate::providers::Connection) -> Attempt {
-    let key = {
-        let Ok(guard) = job.state.providers.lock() else {
-            return Attempt::Failed(forward_error_for(
-                job.model,
-                500,
-                "providers store unavailable".to_string(),
-            ));
-        };
-        let Some(store) = guard.as_ref() else {
-            return Attempt::Failed(forward_error_for(
-                job.model,
-                500,
-                job.state
-                    .providers_error
-                    .clone()
-                    .unwrap_or_else(|| "providers store unavailable".to_string()),
-            ));
-        };
-        match store.connection_key(&conn.id) {
-            Ok(key) => key,
-            // Sealed-unopenable: named error, no key material.
-            Err(error) => {
-                let message = error
-                    .body
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("stored provider key cannot be opened")
-                    .to_string();
-                return Attempt::Failed(forward_error_for(
-                    job.model,
-                    i64::from(error.status),
-                    message,
-                ));
-            }
+    let key = match connection_key(job, conn) {
+        Ok(key) => key,
+        Err(attempt) => return *attempt,
+    };
+    // Cloudflare: locked template + this connection's
+    // account id; a tampered node base or missing
+    // account fails this connection, never dials.
+    let base_url = match crate::providers::builtin::effective_base_url(job.node, conn) {
+        Ok(base_url) => base_url,
+        Err(message) => {
+            return Attempt::Failed(forward_error_for(job.model, 502, message));
         }
     };
     let client = match pinned_client(
-        &job.node.base_url,
+        &base_url,
         conn.allow_private_networking,
         job.auth_on,
         job.warp_port,
@@ -247,15 +390,26 @@ async fn attempt_connection(job: &Job<'_>, conn: &crate::providers::Connection) 
     };
     let anthropic = job.media_path.is_none() && job.node.node_type == "anthropic-compatible";
     let url = match job.media_path {
-        Some(path) => endpoint(&job.node.base_url, path),
-        None if anthropic => endpoint(&job.node.base_url, "messages"),
-        None => endpoint(&job.node.base_url, "chat/completions"),
+        Some(path) => endpoint(&base_url, path),
+        None if anthropic => endpoint(&base_url, "messages"),
+        None => endpoint(&base_url, "chat/completions"),
     };
     let mut request = client
         .post(&url)
         .timeout(std::time::Duration::from_secs(120))
         .header("content-type", job.content_type.clone())
-        .header("accept", "*/*")
+        // Ask for the wire the caller asked for: `*/*`
+        // let Gemini answer a stream request with plain
+        // JSON after a long buffered think (Harry omp +
+        // 46s slow log).
+        .header(
+            "accept",
+            if job.stream && job.media_path.is_none() {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
         .body(job.payload.clone());
     if anthropic {
         request = request.header("anthropic-version", "2023-06-01");
@@ -265,14 +419,10 @@ async fn attempt_connection(job: &Job<'_>, conn: &crate::providers::Connection) 
     } else if let Some(key) = &key {
         request = request.header("authorization", format!("Bearer {key}"));
     }
-    // Error strings name the prefix only: a wreq error would
-    // embed the base URL, which is operator-private.
-    let Ok(response) = request.send().await else {
-        return Attempt::Failed(forward_error_for(
-            job.model,
-            502,
-            format!("{} upstream request failed", job.node.prefix),
-        ));
+    let dial_started = tokio::time::Instant::now();
+    let response = match send_attempt(request, job).await {
+        Ok(response) => response,
+        Err(attempt) => return *attempt,
     };
     let status = response.status().as_u16();
     let headers: BTreeMap<String, String> = response
@@ -284,15 +434,147 @@ async fn attempt_connection(job: &Job<'_>, conn: &crate::providers::Connection) 
                 .map(|v| (k.as_str().to_lowercase(), v.to_string()))
         })
         .collect();
-    let body = match response.bytes().await {
-        Ok(bytes) => bytes.to_vec(),
-        Err(_) => {
-            return Attempt::Failed(forward_error_for(
+    finish_attempt(
+        job,
+        &conn.id,
+        anthropic,
+        status,
+        headers,
+        dial_started,
+        response,
+    )
+    .await
+}
+
+fn custom_reply(
+    job: &Job<'_>,
+    connection_id: &str,
+    status: u16,
+    content_type: Option<String>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+) -> UpstreamReply {
+    UpstreamReply {
+        status,
+        content_type,
+        headers,
+        body,
+        model_id: job.model.id.clone(),
+        source: job.model.source.clone(),
+        connection_id: connection_id.to_string(),
+        responses_wire: false,
+        extra_activity: Vec::new(),
+        guardrail_stream_block: false,
+        warp_429_terminal: false,
+    }
+}
+
+/// Media replies read under a per-lane cap (named 502,
+/// fail over); chat keeps whole-body buffering.
+async fn read_attempt_body(
+    job: &Job<'_>,
+    response: wreq::Response,
+) -> Result<Vec<u8>, Box<Attempt>> {
+    let failed = |message: String| {
+        Err(Box::new(Attempt::Failed(forward_error_for(
+            job.model, 502, message,
+        ))))
+    };
+    if let Some(path) = job.media_path {
+        let cap = media_reply_cap(path);
+        match read_capped(response, cap).await {
+            Ok(body) => Ok(body),
+            Err(CappedReadError::TooLarge) => failed(format!(
+                "{} {path} reply exceeds {cap} byte cap",
+                job.node.prefix
+            )),
+            Err(CappedReadError::Failed) => {
+                failed(format!("{} upstream response read failed", job.node.prefix))
+            }
+        }
+    } else {
+        match response.bytes().await {
+            Ok(bytes) => Ok(bytes.to_vec()),
+            Err(_) => failed(format!("{} upstream response read failed", job.node.prefix)),
+        }
+    }
+}
+
+/// Judge a dialed response: live peek/commit when the
+/// attempt may stream, else whole-body buffering with
+/// anthropic-to-chat conversion on success.
+async fn finish_attempt(
+    job: &Job<'_>,
+    connection_id: &str,
+    anthropic: bool,
+    status: u16,
+    headers: BTreeMap<String, String>,
+    dial_started: tokio::time::Instant,
+    response: wreq::Response,
+) -> Attempt {
+    let anthropic_sse = !anthropic
+        || headers
+            .get("content-type")
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+    if job.live && anthropic_sse && (200..300).contains(&status) {
+        // Pre-commit peek (see forward::stream): error
+        // frame fails over to the next connection,
+        // transport/first-frame failure parks like a
+        // network failure, non-SSE buffers whole.
+        let content_type = headers.get("content-type").cloned();
+        let deadline = dial_started + std::time::Duration::from_secs(FIRST_FRAME_SECONDS);
+        let reply = |body: Vec<u8>| {
+            custom_reply(
+                job,
+                connection_id,
+                status,
+                content_type.clone(),
+                headers.clone(),
+                body,
+            )
+        };
+        let raw = wreq_chunk_stream(response);
+        let normalized = if anthropic {
+            crate::forward::stream::transform_stream(
+                raw,
+                Box::new(crate::forward::reply::AnthropicUpstreamTransform::new(
+                    &job.model.id,
+                )),
+            )
+        } else {
+            raw
+        };
+        let peek_content_type = if anthropic {
+            Some("text/event-stream".to_string())
+        } else {
+            content_type.clone()
+        };
+        return match peek_first_frame(normalized, peek_content_type.as_deref(), deadline).await {
+            Peek::Live { prefix, body } => Attempt::Live(Box::new(LiveReply {
+                status,
+                content_type,
+                headers,
+                prefix,
+                prefix_out: Vec::new(),
+                prefix_pipelined: false,
+                model_id: job.model.id.clone(),
+                source: job.model.source.clone(),
+                connection_id: connection_id.to_string(),
+                body,
+                extra_activity: Vec::new(),
+            })),
+            Peek::Buffered(body) => Attempt::Reply(reply(body)),
+            Peek::ErrorFrame(body) => Attempt::ErrorFrame(reply(body)),
+            Peek::Failed(message) => Attempt::Failed(forward_error_for(
                 job.model,
                 502,
-                format!("{} upstream response read failed", job.node.prefix),
-            ));
-        }
+                format!("{} {message}", job.node.prefix),
+            )),
+        };
+    }
+    let body = match read_attempt_body(job, response).await {
+        Ok(body) => body,
+        Err(attempt) => return *attempt,
     };
     let mut content_type = headers.get("content-type").cloned();
     let mut body = body;
@@ -313,21 +595,16 @@ async fn attempt_connection(job: &Job<'_>, conn: &crate::providers::Connection) 
             content_type = Some("application/json".to_string());
         }
     }
-    Attempt::Reply(UpstreamReply {
+    // Activity/pricing identity: catalog id + prefix,
+    // matching requested_model and the /v1/models id.
+    Attempt::Reply(custom_reply(
+        job,
+        connection_id,
         status,
         content_type,
         headers,
         body,
-        // Activity/pricing identity: catalog id + prefix,
-        // matching requested_model and the /v1/models id.
-        // Unknown pricing estimates None -> $0 recorded.
-        model_id: job.model.id.clone(),
-        source: job.model.source.clone(),
-        responses_wire: false,
-        extra_activity: Vec::new(),
-        guardrail_stream_block: false,
-        warp_429_terminal: false,
-    })
+    ))
 }
 
 /// Node + active connections snapshot (priority order).
@@ -383,8 +660,9 @@ pub(crate) async fn send_custom(
     model: &ModelDef,
     parsed: &TtValue,
     budget: &super::send::WarpHopBudget,
-) -> Result<UpstreamReply, Box<ForwardError>> {
-    send_custom_path(state, model, parsed, None, budget).await
+    live_stream: bool,
+) -> Result<SendOutcome, Box<ForwardError>> {
+    send_custom_path_live(state, model, parsed, None, budget, live_stream).await
 }
 
 /// Media variant (M1): same connection walk, cooldown,
@@ -397,6 +675,21 @@ pub(crate) async fn send_custom_path(
     media_path: Option<&str>,
     budget: &super::send::WarpHopBudget,
 ) -> Result<UpstreamReply, Box<ForwardError>> {
+    // Media lanes always buffer whole-body.
+    match send_custom_path_live(state, model, parsed, media_path, budget, false).await {
+        Ok(outcome) => outcome.drain_buffered().await,
+        Err(error) => Err(error),
+    }
+}
+
+async fn send_custom_path_live(
+    state: &std::sync::Arc<AppState>,
+    model: &ModelDef,
+    parsed: &TtValue,
+    media_path: Option<&str>,
+    budget: &super::send::WarpHopBudget,
+    live_stream: bool,
+) -> Result<SendOutcome, Box<ForwardError>> {
     let bare = model
         .id
         .strip_prefix(&format!("{}/", model.source))
@@ -414,8 +707,22 @@ pub(crate) async fn send_custom_path(
         .get("stream")
         .and_then(TtValue::as_bool)
         .unwrap_or(false);
+    let mut parsed = parsed.clone();
+    crate::strip_reasoning_details_history(&mut parsed);
+    if node.prefix == "gemini"
+        || node.prefix == "google"
+        || node.base_url.contains("generativelanguage.googleapis.com")
+    {
+        crate::ensure_gemini_thought_signatures(&mut parsed);
+        // Compat-layer wire shape: effort ladder +
+        // output ceiling (see normalize_gemini_body);
+        // chat only, media bodies stay opaque.
+        if media_path.is_none() {
+            crate::normalize_gemini_body(&mut parsed, &bare);
+        }
+    }
     let payload = if media_path.is_none() && node.node_type == "anthropic-compatible" {
-        router_translator::anthropic::chat_request_to_anthropic(parsed, &bare)
+        router_translator::anthropic::chat_request_to_anthropic(&parsed, &bare)
             .to_json_string()
             .into_bytes()
     } else {
@@ -432,6 +739,10 @@ pub(crate) async fn send_custom_path(
         content_type: "application/json".to_string(),
         media_path,
         warp_port: None,
+        // Chat streams live on both node types
+        // (anthropic-compatible normalizes
+        // incrementally); media stays buffered.
+        live: live_stream && stream && media_path.is_none(),
     };
     walk_connections(state, model, &node, &connections, job, budget).await
 }
@@ -523,8 +834,12 @@ pub(crate) async fn send_custom_multipart(
         content_type: format!("multipart/form-data; boundary={boundary}"),
         media_path: Some(media_path),
         warp_port: None,
+        live: false,
     };
-    walk_connections(state, model, &node, &connections, job, budget).await
+    match walk_connections(state, model, &node, &connections, job, budget).await {
+        Ok(outcome) => outcome.drain_buffered().await,
+        Err(error) => Err(error),
+    }
 }
 
 /// Connection walk shared by chat/JSON-media/multipart:
@@ -537,7 +852,7 @@ async fn walk_connections(
     connections: &[crate::providers::Connection],
     mut job: Job<'_>,
     budget: &super::send::WarpHopBudget,
-) -> Result<UpstreamReply, Box<ForwardError>> {
+) -> Result<SendOutcome, Box<ForwardError>> {
     // Warp lane (W2): custom providers opt in by slug in
     // warp.lanes; reactive 429 rotates egress within the
     // per-request GLOBAL hop budget (W3), shared with
@@ -549,25 +864,36 @@ async fn walk_connections(
     loop {
         let reply = walk_once(state, model, node, connections, &job).await;
         match reply {
-            Ok(mut reply) if reply.status == 429 && reactive && budget.claim() => {
+            Ok(SendOutcome::Buffered(mut reply))
+                if reply.status == 429 && reactive && budget.claim() =>
+            {
                 let (_, config) = warp.as_ref().expect("warp hop implies warp");
-                if let Ok(port) =
-                    super::send::warp_rotate_reactive(state, config, true, "reactive", budget).await
+                if let Ok(port) = super::send::warp_rotate_reactive(
+                    state,
+                    config,
+                    true,
+                    "reactive",
+                    budget,
+                    &model.source,
+                )
+                .await
                 {
                     job.warp_port = Some(port);
                 } else {
                     // Rotation exhausted: verbatim terminal
                     // 429, not a synthetic 502.
                     reply.warp_429_terminal = true;
-                    return Ok(reply);
+                    return Ok(SendOutcome::Buffered(reply));
                 }
                 hop += 1;
                 tracing::info!(hop, "custom 429: warp egress rotated");
             }
-            Ok(mut reply) if reply.status == 429 && reactive && budget.active() => {
+            Ok(SendOutcome::Buffered(mut reply))
+                if reply.status == 429 && reactive && budget.active() =>
+            {
                 // Budget exhausted: verbatim terminal 429.
                 reply.warp_429_terminal = true;
-                return Ok(reply);
+                return Ok(SendOutcome::Buffered(reply));
             }
             other => return other,
         }
@@ -580,7 +906,7 @@ async fn walk_once(
     node: &crate::providers::Node,
     connections: &[crate::providers::Connection],
     job: &Job<'_>,
-) -> Result<UpstreamReply, Box<ForwardError>> {
+) -> Result<SendOutcome, Box<ForwardError>> {
     // Skip cooling connections unless every active one is
     // cooling or ignores rate limits (then try them all).
     let now = now_ms();
@@ -594,6 +920,14 @@ async fn walk_once(
             continue;
         }
         match attempt_connection(job, conn).await {
+            Attempt::Live(live) => return Ok(SendOutcome::Live(live)),
+            Attempt::ErrorFrame(reply) => {
+                tracing::warn!(
+                    model = %model.id,
+                    "custom connection error frame, trying next"
+                );
+                last_reply = Some(reply);
+            }
             Attempt::Reply(reply) => {
                 if reply.status == 429 || reply.status >= 500 {
                     if !conn.ignore_rate_limit {
@@ -608,7 +942,7 @@ async fn walk_once(
                     continue;
                 }
                 // Success and non-retryable 4xx return at once.
-                return Ok(reply);
+                return Ok(SendOutcome::Buffered(reply));
             }
             Attempt::Failed(error) => {
                 // Network/SSRF/key failure on this connection:
@@ -622,7 +956,7 @@ async fn walk_once(
         }
     }
     if let Some(reply) = last_reply {
-        return Ok(reply);
+        return Ok(SendOutcome::Buffered(reply));
     }
     Err(last_error.unwrap_or_else(|| {
         forward_error_for(
@@ -656,6 +990,16 @@ mod tests {
             assert!(classify_custom_ip(ip(private), true).is_ok(), "{private}");
         }
         assert!(classify_custom_ip(ip("8.8.8.8"), false).is_ok());
+        // Embedded loopback (compatible/NAT64/6to4) is
+        // gated like plain loopback; reserved v4 and
+        // embedded metadata stay blocked even allowed.
+        for private in ["::7f00:1", "64:ff9b::7f00:1", "2002:7f00:1::"] {
+            assert!(classify_custom_ip(ip(private), false).is_err(), "{private}");
+            assert!(classify_custom_ip(ip(private), true).is_ok(), "{private}");
+        }
+        for blocked in ["0.0.0.1", "192.0.0.1", "240.0.0.1", "64:ff9b::a9fe:a9fe"] {
+            assert!(classify_custom_ip(ip(blocked), true).is_err(), "{blocked}");
+        }
         // Authority parse: ports, v6, userinfo refused.
         assert_eq!(
             base_authority("http://127.0.0.1:11434/v1").expect("authority"),
@@ -666,5 +1010,28 @@ mod tests {
             ("example.com".to_string(), 443)
         );
         assert!(base_authority("https://user@example.com/v1").is_err());
+    }
+
+    #[test]
+    fn media_reply_caps_named_per_lane() {
+        assert_eq!(media_reply_cap("embeddings"), 64 * 1024 * 1024);
+        assert_eq!(media_reply_cap("rerank"), 16 * 1024 * 1024);
+        assert_eq!(media_reply_cap("moderations"), 8 * 1024 * 1024);
+        assert_eq!(media_reply_cap("images/generations"), 64 * 1024 * 1024);
+        assert_eq!(media_reply_cap("images/edits"), 64 * 1024 * 1024);
+        assert_eq!(media_reply_cap("audio/speech"), 32 * 1024 * 1024);
+        assert_eq!(media_reply_cap("audio/transcriptions"), 32 * 1024 * 1024);
+        assert_eq!(media_reply_cap("audio/translations"), 32 * 1024 * 1024);
+        assert_eq!(media_reply_cap("unknown"), MAX_MEDIA_REPLY_BYTES);
+        // Append boundary: exactly at cap ok, one byte
+        // over refused with nothing appended.
+        let mut body = Vec::new();
+        assert!(append_capped(&mut body, b"abcd", 4));
+        assert_eq!(body, b"abcd");
+        assert!(!append_capped(&mut body, b"e", 4));
+        assert_eq!(body, b"abcd", "oversize chunk not appended");
+        let mut body = Vec::new();
+        assert!(!append_capped(&mut body, b"abcde", 4));
+        assert_eq!(body, [] as [u8; 0]);
     }
 }

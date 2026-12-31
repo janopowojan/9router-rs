@@ -5,6 +5,8 @@
  * API key; the view owns search, category filtering and rendering.
  */
 
+import { buildOmpGuide } from '../../shared/lib/ompGuide'
+
 // What the guide cards paste. With no key on the instance the snippet still
 // has to be shaped like a real config, so it carries an explicit
 // placeholder rather than an empty string (an empty apiKey makes pi treat
@@ -149,7 +151,7 @@ export function buildToolsCatalog({
       id: 'antigravity',
       name: 'Antigravity MITM',
       category: 'mitm',
-      image: '/providers/antigravity.png',
+      image: '/providers/antigravity.svg',
       description: 'Google Antigravity IDE proxy & tool uncloaking',
       color: '#4285F4',
       configType: 'mitm',
@@ -193,7 +195,7 @@ export function buildToolsCatalog({
       id: 'copilot',
       name: 'GitHub Copilot',
       category: 'ide',
-      image: '/providers/copilot.png',
+      image: '/providers/copilot.svg',
       description: 'GitHub Copilot completions and chat forwarding',
       color: '#6366F1',
       configType: 'guide',
@@ -439,15 +441,7 @@ export function buildToolsCatalog({
       image: '/providers/omp.png',
       description: 'omp coding agent — register the gateway in ~/.omp/agent/models.yml',
       configType: 'guide',
-      instructions: [
-        `Add a 9router-rs provider to ~/.omp/agent/models.yml (profiles live in ~/.omp/profiles/<name>/agent/):`,
-        `providers:\n  9router:\n    baseUrl: ${localOrigin}/v1\n    api: openai-completions\n    authHeader: true\n    apiKey: 9ROUTER_API_KEY\n    models:\n      - id: kr/claude-sonnet-4.5\n        name: 9router kr/claude-sonnet-4.5\n        reasoning: true\n        contextWindow: 200000\n        maxTokens: 64000`,
-        noApiKey
-          ? `No API key exists yet — open API Keys, create one, then reopen this card; 9ROUTER_API_KEY has to be set to that key before 'omp' can authenticate.`
-          : `export 9ROUTER_API_KEY="${snippetApiKey}" before starting 'omp' — the key is read from the environment first, and an unset variable is sent as its literal name.`,
-        `Run 'omp', then /model to select the model. 'omp models' lists everything the gateway exposes.`,
-        `Use api: openai-responses instead if a model does not stream correctly over Chat Completions.`,
-      ],
+      instructions: [...buildOmpGuide({ origin: localOrigin, hasApiKey: !noApiKey }).instructions],
     },
     {
       id: 'crush',

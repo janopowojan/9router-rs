@@ -19,6 +19,8 @@
   import ProviderConnectionsCard from './ProviderConnectionsCard.svelte'
   import ProviderDetailHeader from './ProviderDetailHeader.svelte'
   import ProviderNoticeBanners from './ProviderNoticeBanners.svelte'
+  import ProviderTutorialPanel from './ProviderTutorialPanel.svelte'
+  import { resolveProviderTutorial } from './providerTutorial'
   import CompatibleNodeCard from './CompatibleNodeCard.svelte'
   import ProviderNoAuthProxyCard from './ProviderNoAuthProxyCard.svelte'
   import ProviderRiskNoticeModal from './ProviderRiskNoticeModal.svelte'
@@ -65,7 +67,9 @@
     selectedCatalogItem?.notice?.apiKeyUrl ||
       selectedCatalogItem?.notice?.signupUrl ||
       selectedCatalogItem?.website ||
-      (providerId === 'antigravity' ? 'https://antigravity.google' : '')
+      (providerId === 'antigravity-cli' || providerId === 'antigravity'
+        ? 'https://antigravity.google'
+        : '')
   )
   // Upstream parity: "Get API Key" when the notice links straight to a key
   // page, otherwise "Sign up / Learn more".
@@ -93,13 +97,15 @@
           : 'OAuth'
   )
   let apiKeyButtonLabel = $derived(
-    providerId === 'xai'
-      ? 'xAI API Key'
-      : providerId === 'kimi'
-        ? 'Kimi API Key'
-        : providerId === 'qoder'
-          ? 'PAT'
-          : 'API Key'
+    providerId === 'ollama-local'
+      ? 'Connect'
+      : providerId === 'xai'
+        ? 'xAI API Key'
+        : providerId === 'kimi'
+          ? 'Kimi API Key'
+          : providerId === 'qoder'
+            ? 'PAT'
+            : 'API Key'
   )
   // Upstream parity: only the explicit noAuth flag hides the Connections card
   // ([id]/page.js isFreeNoAuth = !!FREE_PROVIDERS[id]?.noAuth). Category "free"
@@ -110,7 +116,12 @@
   // Filtered connections for this provider, sorted by priority ASC
   let providerConnections = $derived(
     connections
-      .filter((c) => c.provider === providerId)
+      .filter(
+        (c) =>
+          c.provider === providerId ||
+          // Legacy AntigravityCLI rows list under canonical id.
+          (providerId === 'antigravity-cli' && c.provider === 'antigravity')
+      )
       .sort((a, b) => (a.priority ?? 999999) - (b.priority ?? 999999))
   )
   let isProviderAllDisabled = $derived(
@@ -386,17 +397,11 @@
   }
   function confirmRiskAndProceed() {
     if (typeof window !== 'undefined') {
-      localStorage.setItem(
-        providerId === 'agy-acp' ? 'agcpy_risk_confirmed' : 'ag_risk_confirmed',
-        'true'
-      )
+      localStorage.setItem('ag_risk_confirmed', 'true')
     }
     showRiskNoticeModal = false
     requestAuth('oauth')
   }
-
-  // antigravity and agy-acp share the Google consumer OAuth client; each
-  // exchanges into its own provider's connection rows.
 
   async function clearFreePiSession() {
     if (!freePiConn || freePiResetBusy) return
@@ -535,6 +540,24 @@
   {/if}
 
   <ProviderNoticeBanners {hasRiskNotice} {providerNoticeText} {providerNoticeApiKeyUrl} />
+
+  <!-- Beginner setup guide for this provider, collapsed by default;
+       keyed so switching providers resets it. -->
+  {#key providerId}
+    <ProviderTutorialPanel
+      tutorial={resolveProviderTutorial({
+        providerId,
+        providerName,
+        category: selectedCatalogItem?.category,
+        noAuth: isNoAuth,
+        isCustomNode: !!selectedNode,
+        authModes,
+        apiKeyUrl: selectedCatalogItem?.notice?.apiKeyUrl,
+        signupUrl: selectedCatalogItem?.notice?.signupUrl,
+        website: selectedCatalogItem?.website,
+      })}
+    />
+  {/key}
   {#if selectedNode}
     <CompatibleNodeCard
       node={selectedNode}

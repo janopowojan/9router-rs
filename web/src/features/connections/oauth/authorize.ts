@@ -1,6 +1,5 @@
 import { api } from '../../../api/client'
 import { CHATGPT_REDIRECT_URI, CODEX_REDIRECT_URI } from '../../../shared/lib/oauth-handoff'
-import { runAutoclawCaptcha, type AutoclawCaptchaConfig } from '../../../shared/lib/autoclawCaptcha'
 
 /** Session fields an authorize flow minted; the modal applies the patch. */
 export interface OAuthPatch {
@@ -11,7 +10,6 @@ export interface OAuthPatch {
   pkceState?: string
   pkceRedirectUri?: string
   pkceNonce?: string
-  autoclawDeviceId?: string
   customState?: string
   customVerifier?: string
   customSystemId?: string
@@ -36,11 +34,12 @@ export interface PendingOAuth {
 export type RememberPending = (pending: PendingOAuth) => void
 
 export async function authorizeGoogle(
-  providerId: string,
+  _providerId: string,
   redirectUri: string,
   remember: RememberPending,
   clientId = '',
-  clientSecret = ''
+  clientSecret = '',
+  projectId = ''
 ): Promise<OAuthPatch> {
   // Behind a reverse proxy the dashboard origin carries no listener port,
   // so the browser would send the code to localhost:80/443 where nothing
@@ -48,10 +47,13 @@ export async function authorizeGoogle(
   // its /callback page records the code and the modal polls it back
   // cross-origin through /api/oauth/callback-result.
   const behindProxy = !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
-  const res =
-    providerId === 'agy-acp'
-      ? await api.getAGYACPAuthorizeUrl(redirectUri, behindProxy)
-      : await api.getAntigravityAuthorizeUrl(redirectUri, behindProxy, clientId, clientSecret)
+  const res = await api.getAntigravityAuthorizeUrl(
+    redirectUri,
+    behindProxy,
+    clientId,
+    clientSecret,
+    projectId
+  )
   const authUrl = res.authUrl || res.url || res.redirectUrl
   if (res.state) {
     remember({
@@ -145,44 +147,16 @@ export async function authorizeAuthCode(input: {
   reconnectConnectionId: string | null
   dashboardCallback: () => string
   remember: RememberPending
-  onCaptchaStart: () => Promise<HTMLElement | null>
-  onCaptchaDone: () => void
 }): Promise<OAuthPatch> {
-  const {
+  const { providerId, reconnectConnectionId, dashboardCallback, remember } = input
+  const res = await api.authcodeAuthorize(
     providerId,
-    reconnectConnectionId,
-    dashboardCallback,
-    remember,
-    onCaptchaStart,
-    onCaptchaDone,
-  } = input
-  let captchaProof: string | undefined
-  if (providerId === 'autoclaw') {
-    const captchaHost = await onCaptchaStart()
-    try {
-      const config = await api.autoclawCaptchaConfig()
-      if (config.enabled && config.region && config.prefix && config.sceneId && captchaHost) {
-        captchaProof = await runAutoclawCaptcha(config as AutoclawCaptchaConfig, captchaHost)
-      }
-    } finally {
-      onCaptchaDone()
-    }
-  }
-  const res =
-    providerId === 'autoclaw'
-      ? await api.autoclawAuthorize(dashboardCallback(), captchaProof)
-      : await api.authcodeAuthorize(
-          providerId,
-          dashboardCallback(),
-          reconnectConnectionId || undefined
-        )
+    dashboardCallback(),
+    reconnectConnectionId || undefined
+  )
   const authUrl = res.url || res.authUrl
   const state = res.state || ''
   const redirectUri = res.redirectUri || ''
-  const deviceId =
-    typeof (res as unknown as { deviceId?: unknown }).deviceId === 'string'
-      ? (res as unknown as { deviceId: string }).deviceId
-      : ''
   remember({ state, redirectUri, extra: { state } })
   if (typeof window !== 'undefined' && authUrl) {
     window.open(authUrl, '_blank', 'width=600,height=700')
@@ -191,7 +165,6 @@ export async function authorizeAuthCode(input: {
     oauthAuthUrl: authUrl,
     pkceState: state,
     pkceRedirectUri: redirectUri,
-    autoclawDeviceId: deviceId,
     pkceCodeVerifier: '',
   }
 }

@@ -1,6 +1,6 @@
 //! Provider-direct model sync wiring and version check.
 
-use crate::routes::models::fetch_custom_models;
+use crate::routes::models::fetch_custom_models_all;
 use crate::{
     AppState, Json, ModelDef, Response, State, Uri, Value, dashboard, fetch_kilo_models,
     fetch_zen_models, fresh_raw, json, keys, model_sync_view, now_ms, persist_raw,
@@ -39,7 +39,7 @@ fn target_enabled(state: &AppState, raw: &serde_json::Map<String, Value>, target
     if target == "kiro" {
         return crate::kiro::has_active(state);
     }
-    if target == "antigravity" {
+    if crate::antigravity::is_provider_id(target) {
         return crate::antigravity::has_active(state);
     }
     if router_providers::models_sync::LANES.contains(&target) {
@@ -69,8 +69,8 @@ fn sync_targets(state: &AppState, provider: &str) -> Option<Vec<String>> {
     if matches!(provider.trim(), "kiro" | "kr") {
         return Some(vec!["kiro".to_string()]);
     }
-    if matches!(provider.trim(), "antigravity" | "ag") {
-        return Some(vec!["antigravity".to_string()]);
+    if crate::antigravity::is_provider_id(provider.trim()) {
+        return Some(vec![crate::antigravity::PROVIDER_ID.to_string()]);
     }
     if let Some(lanes) = crate::dashboard::stub::sync_lanes(provider) {
         return Some(lanes.into_iter().map(str::to_string).collect());
@@ -152,7 +152,16 @@ pub(crate) async fn sync_lane_mode(
     lane: &str,
     free_only: Option<bool>,
 ) -> Result<Vec<ModelDef>, String> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    // OAuth lanes: a stuck in-flight sync must not make
+    // the next manual sync queue 30s behind it (client
+    // cancel does not stop the server job) — fail fast
+    // named, last-good kept. Other lanes keep 30s.
+    let wait_secs = if matches!(lane, "kiro" | "antigravity-cli" | "antigravity") {
+        10
+    } else {
+        30
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
     loop {
         {
             let mut syncing = state
@@ -164,7 +173,9 @@ pub(crate) async fn sync_lane_mode(
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!("{lane} model sync already in flight"));
+            return Err(format!(
+                "{lane} model sync already in flight; last-good list kept"
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -172,7 +183,7 @@ pub(crate) async fn sync_lane_mode(
     // sync (success or failure) persists under its node id;
     // an unknown provider gets no entry at all.
     let known = lane == "kiro"
-        || lane == "antigravity"
+        || crate::antigravity::is_provider_id(lane)
         || router_providers::models_sync::LANES.contains(&lane)
         || crate::routes::custom::custom_nodes(state)
             .iter()
@@ -185,8 +196,10 @@ pub(crate) async fn sync_lane_mode(
         .lock()
         .is_ok_and(|store| store.lane(lane).free_only);
     let free_only = free_only.unwrap_or(stored_free_only);
-    if matches!(lane, "kiro" | "antigravity") {
-        let result = sync_oauth_lane(state, lane, free_only).await;
+    if matches!(lane, "kiro" | "antigravity-cli" | "antigravity")
+        || known && !router_providers::models_sync::LANES.contains(&lane)
+    {
+        let result = sync_union_lane(state, lane, free_only).await;
         if let Ok(mut syncing) = state.syncing_lanes.lock() {
             syncing.remove(lane);
         }
@@ -195,7 +208,6 @@ pub(crate) async fn sync_lane_mode(
     let fetched = match lane {
         "opencode" => fetch_zen_models(state).await,
         "kilocode" => fetch_kilo_models(state).await,
-        node_id if known => fetch_custom_models(state, node_id).await,
         other => Err(format!("unknown provider: {other}")),
     }
     .and_then(|mut models| {
@@ -220,7 +232,7 @@ pub(crate) async fn sync_lane_mode(
                     tracing::warn!(%error, lane, "provider-models cache save failed");
                 }
             }
-            tracing::info!(lane, count = models.len(), "provider models synced");
+            tracing::debug!(lane, count = models.len(), "provider models synced");
             Ok(models)
         }
         Err(error) => {
@@ -244,7 +256,8 @@ pub(crate) async fn sync_lane_mode(
     result
 }
 
-/// `OAuth` lane sync (Kiro/Antigravity): listings are
+/// Per-connection union sync (`OAuth` + builtin/custom):
+/// listings are
 /// plan-scoped per account, so every active connection
 /// syncs into its own `provider:<id>` state and the lane
 /// aggregate is the union — a free account can no longer
@@ -252,15 +265,15 @@ pub(crate) async fn sync_lane_mode(
 /// connected (Harry 2026-12-30). A failed connection keeps
 /// its last-good models in the union, named in the lane
 /// error; all-failed keeps the aggregate last-good.
-async fn sync_oauth_lane(
+async fn sync_union_lane(
     state: &std::sync::Arc<AppState>,
     lane: &str,
     free_only: bool,
 ) -> Result<Vec<ModelDef>, String> {
-    let results = if lane == "kiro" {
-        crate::kiro::fetch_models_all(state).await
-    } else {
-        crate::antigravity::fetch_models_all(state).await
+    let results = match lane {
+        "kiro" => crate::kiro::fetch_models_all(state).await,
+        "antigravity-cli" | "antigravity" => crate::antigravity::fetch_models_all(state).await,
+        node_id => fetch_custom_models_all(state, node_id).await,
     };
     if results.is_empty() {
         return Err(format!("no active {lane} connection; connect first"));
@@ -315,7 +328,7 @@ async fn sync_oauth_lane(
             tracing::warn!(%error, lane, "provider-models cache save failed");
         }
         if successes > 0 {
-            tracing::info!(lane, count = union.len(), "provider models synced (union)");
+            tracing::debug!(lane, count = union.len(), "provider models synced (union)");
             return Ok(union);
         }
     }

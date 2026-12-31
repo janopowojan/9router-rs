@@ -263,6 +263,8 @@ fn governance_create_update_models_budget_reset() {
     assert!(identity.governance.model_allowed("big-pickle"));
     assert!(identity.governance.model_allowed("fast"));
     assert!(identity.governance.model_allowed("combo/fast"));
+    // /v1/models oc/ spelling of an allowlisted bare id.
+    assert!(identity.governance.model_allowed("oc/big-pickle"));
     assert!(!identity.governance.model_allowed("other"));
     // List view computed usage via the usage seam.
     let usage = |_: &str, since: i64, _: i64, _: i64| {
@@ -748,6 +750,16 @@ fn backoff_bounds_and_no_lockout() {
         "{}",
         backoff.tracked()
     );
+    // Per-IP stamp queue is capped: 500 failures 100ms
+    // apart keep only the newest 64, so Retry-After is
+    // computed from a recent oldest stamp (~54s), not
+    // the first failure (~11s uncapped).
+    let flood = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+    let mut last = None;
+    for i in 0..500_i64 {
+        last = backoff.record_failure(flood, 300_000 + i * 100);
+    }
+    assert!(last.is_some_and(|retry| retry > 50), "{last:?}");
 }
 
 #[test]

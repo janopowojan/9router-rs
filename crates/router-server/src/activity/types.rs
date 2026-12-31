@@ -23,6 +23,13 @@ pub struct Event {
     pub model: String,
     pub requested_model: String,
     pub upstream: String,
+    /// Serving connection/account id (`antigravity-<hash>`
+    /// etc.) when the lane picked one; empty for keyless
+    /// lanes / older rows. Detailed-log account surface:
+    /// without it an AG 401 row cannot name the credential
+    /// that was selected vs the one playground used.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub connection_id: String,
     pub input_tokens: i64,
     pub output_tokens: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +95,53 @@ pub struct Event {
     /// and read as main rows (stated).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leg: bool,
+    /// Model caps snapshot at serve time (Gemini/Kiro etc.):
+    /// context window / max output tokens when the forward
+    /// path knew them; absent on older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<i64>,
+    /// Requested reasoning effort (`low`..`max`) / thinking
+    /// mode label, empty when not requested/known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
+    /// Upstream error text (bounded, secret-masked), empty on
+    /// success. `finish_reason` stays the short reason code.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_error: String,
+    /// Redacted, bounded request/response headers (sensitive
+    /// values replaced, never stored verbatim). Empty when the
+    /// forward path did not supply them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_headers: BTreeMap<String, String>,
+    /// Caller `x-request-id`/`x-correlation-id`, else a
+    /// generated short id; combo/fusion legs of one turn
+    /// share it. Empty on rows recorded before it landed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub correlation_id: String,
+    /// Time to first token/frame in ms when the lane
+    /// measured it (live stream commit); `None` buffered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<i64>,
+    /// Live-stream chunks delivered to the client;
+    /// `None` on buffered lanes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_chunks: Option<i64>,
+    /// Redacted, bounded (32 Ki chars) client request /
+    /// buffered response payload text for the detailed
+    /// log. Diagnostic only: stored on the retention-
+    /// pruned detail row, empty when not captured or
+    /// after detail pruning. Never a credential: secret
+    /// fields and inline image data are masked on record.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_payload: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub response_payload: String,
 }
 
 /// A completed request to record; the store owns id and timestamp
@@ -98,6 +152,7 @@ pub struct Input {
     pub model: String,
     pub requested_model: String,
     pub upstream: String,
+    pub connection_id: String,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: Option<i64>,
@@ -119,6 +174,18 @@ pub struct Input {
     pub api_key_name: String,
     pub api_key_display: String,
     pub leg: bool,
+    pub context_window: Option<i64>,
+    pub max_output_tokens: Option<i64>,
+    pub effort: String,
+    pub thinking: String,
+    pub upstream_error: String,
+    pub request_headers: BTreeMap<String, String>,
+    pub response_headers: BTreeMap<String, String>,
+    pub correlation_id: String,
+    pub ttft_ms: Option<i64>,
+    pub stream_chunks: Option<i64>,
+    pub request_payload: String,
+    pub response_payload: String,
 }
 
 /// A live in-flight request (`activity.InFlight`).

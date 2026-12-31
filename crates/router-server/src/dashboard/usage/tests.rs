@@ -259,7 +259,11 @@ fn details_paging_and_id_roundtrip() {
     assert_eq!(status, 200);
     assert_eq!(detail["detail"]["id"], json!(id));
     assert_eq!(detail["detail"]["status"], json!("success"));
-    assert_eq!(detail["detail"]["request"], json!({"messages": []}));
+    assert_eq!(
+        detail["detail"]["request"],
+        json!({"messages": [], "headers": {}})
+    );
+    assert_eq!(detail["detail"]["caps"]["contextWindow"], Value::Null);
     assert_eq!(detail["detail"]["response"], json!({"content": ""}));
     assert_eq!(
         detail["detail"]["cacheSource"],
@@ -347,16 +351,30 @@ fn stream_payload_active_recent_pending() {
 #[test]
 fn connection_usage_and_empty_analytics() {
     let tz = Tz::fixed(0);
+    let (status, zen) = connection_usage_view("opencode");
+    assert_eq!(status, 200);
+    assert_eq!(zen["provider"], json!("zen"));
+    assert_eq!(zen["quotaWindow"]["windowSeconds"], json!(86_400));
+    assert_eq!(zen["quotaWindow"]["scope"], json!("per-ip-utc-day"));
     assert_eq!(
-        connection_usage_view("opencode"),
-        (200, json!({"plan": "opencode", "quotas": {}}))
+        zen["quotas"]["per_ip_utc_day"]["name"],
+        json!("Per-IP cooldown (UTC day)")
     );
-    assert_eq!(
-        connection_usage_view("kilocode"),
-        (200, json!({"plan": "kilocode", "quotas": {}}))
-    );
+    let (status, kilo) = connection_usage_view("kilocode");
+    assert_eq!(status, 200);
+    assert_eq!(kilo["provider"], json!("kilo"));
+    assert_eq!(kilo["quotaWindow"]["windowSeconds"], json!(86_400));
     assert_eq!(connection_usage_view("").0, 400);
-    assert_eq!(connection_usage_view("codex-1").0, 404);
+    // Unknown/non-quota provider: 200 empty named, no 404 spam.
+    let (status, view) = connection_usage_view("b0b0-gemini");
+    assert_eq!(status, 200);
+    assert_eq!(view["quotas"], json!({}));
+    assert!(
+        view["message"]
+            .as_str()
+            .unwrap()
+            .contains("no quota tracker")
+    );
 
     let keys = usage_api_keys_view(&[], &[], "7d", now(), &tz);
     assert_eq!(keys["period"], json!("7d"));
@@ -523,4 +541,132 @@ fn usage_by_key_buckets_live_deleted_and_local() {
         by_key["local-no-key|big-pickle|opencode"]["apiKeyMasked"],
         json!("local-no-key")
     );
+}
+
+#[test]
+fn detail_caps_headers_and_upstream_error_fields() {
+    use std::collections::BTreeMap;
+    let tz = Tz::fixed(0);
+    let mut failed = event(11, now(), "antigravity", "gemini-3-flash", "error");
+    failed.status_code = Some(429);
+    failed.context_window = Some(1_048_576);
+    failed.max_output_tokens = Some(65_536);
+    failed.effort = "high".to_string();
+    failed.thinking = "on".to_string();
+    failed.upstream_error = "quota exceeded".to_string();
+    failed.connection_id = "antigravity-abc123".to_string();
+    // Even an unredacted legacy row must not serve credentials.
+    failed.request_headers = BTreeMap::from([
+        ("authorization".to_string(), "Bearer nope".to_string()),
+        ("content-type".to_string(), "application/json".to_string()),
+    ]);
+    failed.response_headers = BTreeMap::from([("x-request-id".to_string(), "req-1".to_string())]);
+    let page = request_details_view(std::slice::from_ref(&failed), None, None, "", now(), &tz);
+    let row = &page["details"][0];
+    assert_eq!(row["provider"], json!("antigravity"));
+    assert_eq!(row["caps"]["contextWindow"], json!(1_048_576));
+    assert_eq!(row["caps"]["maxOutputTokens"], json!(65_536));
+    assert_eq!(row["caps"]["effort"], json!("high"));
+    assert_eq!(row["statusCode"], json!(429));
+    assert_eq!(row["upstreamError"], json!("quota exceeded"));
+    // Detailed log names the selected account (was
+    // anonymous "Default" for OAuth lanes).
+    assert_eq!(row["connectionId"], json!("antigravity-abc123"));
+    assert_eq!(row["account"], json!("antigravity-abc123"));
+    let (status, body) = request_detail_view(&[failed], &format!("{}-gemini-3-flash", now()));
+    assert_eq!(status, 200);
+    let detail = &body["detail"];
+    assert_eq!(detail["caps"]["thinking"], json!("on"));
+    assert_eq!(
+        detail["request"]["headers"]["authorization"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        detail["request"]["headers"]["content-type"],
+        json!("application/json")
+    );
+    assert_eq!(detail["responseHeaders"]["x-request-id"], json!("req-1"));
+    assert_eq!(detail["response"]["error"], json!("quota exceeded"));
+    assert_eq!(detail["connectionId"], json!("antigravity-abc123"));
+    assert_eq!(detail["account"], json!("antigravity-abc123"));
+    assert!(!body.to_string().contains("Bearer nope"));
+}
+
+#[test]
+fn observability_status_view_shape() {
+    let mut report = crate::activity::DbReport {
+        size_bytes: 4096,
+        wal_bytes: 1024,
+        detail_rows: 7,
+        history_rows: 9,
+        used_bytes: 3000,
+        oldest_ms: Some(now() - DAY_MS),
+        last_retention_ms: now(),
+        last_pruned: 2,
+        ..Default::default()
+    };
+    report.retention.max_storage_mb = 64;
+    let view = super::observability_status_view(&report);
+    assert_eq!(view["databaseSizeBytes"], json!(4096));
+    assert_eq!(view["walSizeBytes"], json!(1024));
+    assert_eq!(view["requestDetailsCount"], json!(7));
+    assert_eq!(view["usageHistoryCount"], json!(9));
+    assert_eq!(view["maxStorageMb"], json!(64));
+    assert_eq!(view["retentionDays"], json!(30));
+    assert_eq!(view["maxRequestRecords"], json!(1000));
+    assert_eq!(view["observabilityMode"], json!("full"));
+    assert_eq!(view["lastPruned"], json!(2));
+    assert!(view["usageHistoryOldestTimestamp"].is_string());
+    assert!(view["lastRetentionAt"].is_string());
+}
+
+#[test]
+fn detail_payloads_ttft_tps_columns() {
+    let tz = Tz::fixed(0);
+    let mut row = event(7, now(), "zen", "big-pickle", "ok");
+    row.correlation_id = "req-xyz".to_string();
+    row.ttft_ms = Some(250);
+    row.stream_chunks = Some(4);
+    row.client = "omp".to_string();
+    row.api_key_name = "main".to_string();
+    row.request_payload =
+        r#"{"model":"big-pickle","api_key":"sk-live-1234567890","messages":[{"role":"user","content":"hi"}]}"#
+            .to_string();
+    row.response_payload =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n"
+            .to_string();
+    let page = request_details_view(std::slice::from_ref(&row), None, None, "", now(), &tz);
+    let item = &page["details"][0];
+    assert_eq!(item["correlationId"], json!("req-xyz"));
+    assert_eq!(item["ttftMs"], json!(250));
+    assert_eq!(item["latency"]["ttft"], json!(250));
+    assert_eq!(item["tps"], json!(50.0));
+    assert_eq!(item["streamChunks"], json!(4));
+    assert_eq!(item["cacheSource"], json!("Upstream (Provider)"));
+    assert_eq!(item["client"], json!("omp"));
+    assert_eq!(item["apiKeyName"], json!("main"));
+    let (status, detail) = request_detail_view(&[row], &format!("{}-big-pickle", now()));
+    assert_eq!(status, 200);
+    let detail = &detail["detail"];
+    assert_eq!(detail["correlationId"], json!("req-xyz"));
+    assert_eq!(detail["ttftMs"], json!(250));
+    assert_eq!(detail["tps"], json!(50.0));
+    assert_eq!(detail["streamChunks"], json!(4));
+    assert_eq!(
+        detail["pipelinePayloads"]["clientRequest"]["messages"][0]["content"],
+        json!("hi")
+    );
+    // Re-redacted on exposure even for an unredacted row.
+    assert_eq!(
+        detail["pipelinePayloads"]["clientRequest"]["api_key"],
+        json!("[REDACTED]")
+    );
+    assert!(
+        detail["pipelinePayloads"]["clientResponse"]
+            .as_str()
+            .unwrap()
+            .contains("[DONE]")
+    );
+    assert_eq!(detail["request"]["messages"][0]["content"], json!("hi"));
+    assert_eq!(detail["response"]["content"], json!("hello"));
 }

@@ -84,10 +84,12 @@ fn kiro_catalog_entry() -> Value {
 /// ToS-risk ack; operator-supplied `OAuth` client pair.
 fn antigravity_catalog_entry() -> Value {
     json!({
-        "id": "antigravity",
-        "name": "Antigravity",
-        "alias": "ag",
-        "modelPrefix": "ag",
+        "id": "antigravity-cli",
+        "name": "AntigravityCLI",
+        "aliases": ["antigravity", "ag", "agy"],
+        "signInMethods": ["google-oauth", "manual-enterprise-project", "import-refresh", "gemini-api-key"],
+        "alias": "agy",
+        "modelPrefix": "agy",
         "category": "oauth",
         "color": "#4285F4",
         "icon": "rocket_launch",
@@ -96,7 +98,7 @@ fn antigravity_catalog_entry() -> Value {
         "authType": "oauth",
         "notice": {
             "signupUrl": "https://antigravity.google",
-            "text": "RISK_NOTICE: Antigravity is a proprietary Google product. \
+            "text": "RISK_NOTICE: AntigravityCLI is a proprietary Google product. \
                      Routing it through a third-party proxy may violate \
                      Google terms and risk account action. Connect only \
                      if you accept the risk."
@@ -104,37 +106,74 @@ fn antigravity_catalog_entry() -> Value {
     })
 }
 
-/// One built-in API-key provider catalog entry, from the
-/// registry row. No `modelsFetcher`: both listings need
-/// the connection key, so models arrive via the
-/// connection-key sync, not the public suggested fetch.
+fn oauth_device_entry(id: &str, name: &str, alias: &str, website: &str) -> Value {
+    json!({"id": id, "name": name, "alias": alias, "modelPrefix": alias,
+        "category": "oauth", "icon": "key", "serviceKinds": ["llm"],
+        "website": website, "authType": "oauth-device",
+        "signInMethods": ["device-code", "import-token"],
+        "notice": {"signupUrl": website, "text": "RISK_NOTICE: routing through a third-party proxy may violate provider terms; connect only if you accept the risk. Device connect stores sealed tokens; inference lane pending."}})
+}
+
+/// One built-in provider catalog entry, from the
+/// registry row. No `modelsFetcher`: the listings need
+/// the connection key (or, Ollama Local, the loopback
+/// opt-in), so models arrive via the connection sync,
+/// not the public suggested fetch. The keyless-local
+/// row is category `free` with no `noAuth` flag: it
+/// still needs a connect step (opt-in + login), so the
+/// connections card must show, unlike the noAuth
+/// free lanes.
 fn builtin_catalog_entry(row: crate::providers::builtin::Builtin) -> Value {
+    let mut notice = json!({ "signupUrl": row.signup_url });
+    if !row.notice.is_empty() {
+        notice["text"] = json!(row.notice);
+    }
     json!({
         "id": row.id,
         "name": row.name,
         "alias": row.id,
         "modelPrefix": row.id,
-        "category": "apikey",
+        "category": row.category,
         "color": row.color,
         "icon": row.icon,
         "serviceKinds": ["llm"],
+        "authType": if row.keyless_local { "none" } else { "apikey" },
+        "apiKeyUrl": row.signup_url,
         "website": row.website,
-        "notice": { "signupUrl": row.signup_url },
+        "notice": notice,
     })
 }
 
-/// `GET /api/providers/catalog`: the two free lanes under one
-/// Free Tier section (Go folds `free` into that label),
-/// both in `noAuth`, the built-in API-key providers
-/// (gemini, tokenharbor) under API Key, plus the kind
-/// vocabulary, category order and reserved-prefix set
-/// from the Go constants.
+/// `GET /api/providers/catalog`: the two noAuth free
+/// lanes plus keyless Ollama Local (category `free`,
+/// no `noAuth` — connect card shows) under one Free
+/// Tier section (Go folds `free` into that label), the
+/// built-in API-key providers under API Key, plus the
+/// kind vocabulary, category order and
+/// reserved-prefix set from the Go constants.
 #[must_use]
 pub fn catalog_view() -> Value {
-    let providers = vec![opencode_catalog_entry(), kilocode_catalog_entry()];
-    let auth = vec![kiro_catalog_entry(), antigravity_catalog_entry()];
+    let mut providers = vec![opencode_catalog_entry(), kilocode_catalog_entry()];
+    providers.extend(
+        crate::providers::builtin::BUILTINS
+            .into_iter()
+            .filter(|row| row.category == "free")
+            .map(builtin_catalog_entry),
+    );
+    let auth = vec![
+        kiro_catalog_entry(),
+        antigravity_catalog_entry(),
+        oauth_device_entry("qoder", "Qoder", "qd", "https://qoder.com"),
+        oauth_device_entry(
+            "copilot",
+            "GitHub Copilot",
+            "gh",
+            "https://github.com/features/copilot",
+        ),
+    ];
     let apikey: Vec<Value> = crate::providers::builtin::BUILTINS
         .into_iter()
+        .filter(|row| row.category == "apikey")
         .map(builtin_catalog_entry)
         .collect();
     json!({
@@ -188,10 +227,8 @@ pub fn parse_positive_int_query(value: &str, fallback: i64) -> i64 {
 
 /// Usage-supported provider order (`sortProviderConnections`
 /// groups by it; unlisted providers sort after, by name).
-const USAGE_SUPPORTED_PROVIDERS: [&str; 43] = [
-    "agy-acp",
-    "antigravity",
-    "autoclaw",
+const USAGE_SUPPORTED_PROVIDERS: [&str; 41] = [
+    "antigravity-cli",
     "claude",
     "clinepass",
     "cloudflare-ai",
@@ -247,7 +284,27 @@ pub struct ClientQuery<'a> {
 /// `OAuth` providers whose per-connection usage route is implemented
 /// (`GET /api/usage/{id}`); only these rows join the quota tracker's
 /// eligible list, so the page never renders a card it cannot read.
-const QUOTA_TRACKER_OAUTH_PROVIDERS: [&str; 2] = ["kiro", "antigravity"];
+const QUOTA_TRACKER_OAUTH_PROVIDERS: [&str; 3] = ["kiro", "antigravity-cli", "antigravity"];
+
+/// Quota-tracker eligible: `OAuth` with usage route, plus
+/// built-in API-key connections (row shows connection;
+/// usage read answers named no-fetcher view, never a
+/// fabricated balance).
+fn quota_eligible(provider: &str) -> bool {
+    QUOTA_TRACKER_OAUTH_PROVIDERS.contains(&provider)
+        || crate::providers::builtin::builtin(provider).is_some_and(|row| row.category == "apikey")
+}
+
+/// Heal legacy stored provider to canonical so
+/// options/sort/quota card key one spelling.
+fn heal_quota_row_provider(mut row: Value) -> Value {
+    if row.get("provider").and_then(Value::as_str) == Some("antigravity")
+        && let Some(obj) = row.as_object_mut()
+    {
+        obj.insert("provider".to_string(), json!("antigravity-cli"));
+    }
+    row
+}
 
 /// `GET /api/providers/client` over the synthetic connections.
 #[must_use]
@@ -287,10 +344,11 @@ pub fn providers_client_view_extra(
     query: &ClientQuery<'_>,
     now_ms: i64,
 ) -> Value {
-    let provider_filter = if query.provider.is_empty() {
-        "all"
-    } else {
-        query.provider
+    let provider_filter = match query.provider {
+        "" => "all",
+        // Legacy AntigravityCLI spelling filters canonical rows.
+        "antigravity" | "ag" | "agy" => "antigravity-cli",
+        other => other,
     };
     let account_status = if query.account_status.is_empty() {
         "all"
@@ -304,11 +362,16 @@ pub fn providers_client_view_extra(
         .iter()
         .map(|conn| sanitize_connection(conn, now_ms))
         .collect();
-    eligible.extend(extra_rows.into_iter().filter(|row| {
-        row.get("provider")
-            .and_then(Value::as_str)
-            .is_some_and(|provider| QUOTA_TRACKER_OAUTH_PROVIDERS.contains(&provider))
-    }));
+    eligible.extend(
+        extra_rows
+            .into_iter()
+            .filter(|row| {
+                row.get("provider")
+                    .and_then(Value::as_str)
+                    .is_some_and(quota_eligible)
+            })
+            .map(heal_quota_row_provider),
+    );
     let field = |row: &Value, key: &str| {
         row.get(key)
             .and_then(Value::as_str)

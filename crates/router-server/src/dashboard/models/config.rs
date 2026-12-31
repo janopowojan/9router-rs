@@ -18,7 +18,7 @@ pub(super) const KNOWN_FOREIGN: [&str; 2] = ["claude", "deepseek"];
 
 pub(super) const DEFAULT_CONTEXT_WINDOW: i64 = 128_000;
 pub(super) const DEFAULT_MAX_OUTPUT: i64 = 4_096;
-pub(super) const REASONING_LEVELS: [&str; 4] = ["none", "low", "medium", "high"];
+pub(super) const REASONING_LEVELS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 // ---------- raw config helpers ----------
 
@@ -109,7 +109,23 @@ pub(super) fn lane_models<'a>(catalog: &'a [ModelDef], source: &str) -> Vec<&'a 
     let mut seen = BTreeSet::new();
     catalog
         .iter()
-        .filter(|model| model.source == source && seen.insert(model.id.as_str()))
+        .filter(|model| {
+            // Legacy AntigravityCLI source heals to canonical;
+            // dedupe on the healed `agy/` id.
+            let healed;
+            let key = if source == "antigravity-cli" {
+                healed = ["agy/", "ag/", "antigravity-cli/", "antigravity/"]
+                    .iter()
+                    .find_map(|prefix| model.id.strip_prefix(prefix))
+                    .map_or_else(|| model.id.clone(), |bare| format!("agy/{bare}"));
+                healed.as_str()
+            } else {
+                model.id.as_str()
+            };
+            (model.source == source
+                || (source == "antigravity-cli" && model.source == "antigravity"))
+                && seen.insert(key.to_string())
+        })
         .collect()
 }
 

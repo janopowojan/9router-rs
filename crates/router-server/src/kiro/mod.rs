@@ -131,11 +131,31 @@ pub(super) fn identity_headers(seed: &str, api: &str) -> Vec<(String, String)> {
 }
 
 fn client() -> Result<wreq::Client, String> {
-    wreq::Client::builder()
+    client_with_port(None)
+}
+
+/// Inference-only Warp variant: `Some(port)` dials
+/// through the loopback `SOCKS5h` front (custom-lane
+/// shape: `.no_proxy()` first, then explicit proxy).
+/// Auth/sync/usage/refresh callers stay direct
+/// (`None`); a loopback stub base skips the proxy.
+fn client_with_port(warp_port: Option<u16>) -> Result<wreq::Client, String> {
+    let warp_port = if stub_base().is_some() {
+        None
+    } else {
+        warp_port
+    };
+    let mut builder = wreq::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(wreq::redirect::Policy::none())
-        .no_proxy()
+        .no_proxy();
+    if let Some(port) = warp_port {
+        let proxy = wreq::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
+            .map_err(|_| "kiro warp proxy build failed".to_string())?;
+        builder = builder.proxy(proxy);
+    }
+    builder
         .build()
         .map_err(|_| "kiro client unavailable".to_string())
 }
@@ -146,7 +166,24 @@ pub(super) async fn call(
     headers: &[(String, String)],
     body: Option<Vec<u8>>,
 ) -> Result<(u16, Vec<u8>), String> {
-    let http = client()?;
+    let (status, bytes, _) = call_with_port(method, target, headers, body, None).await?;
+    Ok((status, bytes))
+}
+
+/// [`call`] through an optional Warp SOCKS port
+/// (inference POST only), also surfacing Retry-After
+/// so a terminal 429 can preserve it verbatim.
+pub(super) async fn call_with_port(
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    warp_port: Option<u16>,
+) -> Result<(u16, Vec<u8>, Option<u64>), String> {
+    let http = match warp_port {
+        Some(port) => client_with_port(Some(port))?,
+        None => client()?,
+    };
     let mut request = if method == "GET" {
         http.get(target)
     } else {
@@ -163,6 +200,11 @@ pub(super) async fn call(
         .await
         .map_err(|_| "kiro upstream request failed".to_string())?;
     let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
     if response
         .content_length()
         .is_some_and(|length| length > MAX_BODY as u64)
@@ -176,7 +218,42 @@ pub(super) async fn call(
     if bytes.len() > MAX_BODY {
         return Err("kiro upstream response too large".into());
     }
-    Ok((status, bytes.to_vec()))
+    Ok((status, bytes.to_vec(), retry_after))
+}
+
+/// Streaming variant of [`call_with_port`]: returns
+/// the response body as a chunk stream (caller peeks
+/// / drains; error bodies drain bounded there).
+pub(super) async fn stream_call_with_port(
+    target: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    warp_port: Option<u16>,
+) -> Result<(u16, crate::forward::stream::ChunkStream, Option<u64>), String> {
+    let http = match warp_port {
+        Some(port) => client_with_port(Some(port))?,
+        None => client()?,
+    };
+    let mut request = http.post(target);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = request
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| "kiro upstream request failed".to_string())?;
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    Ok((
+        status,
+        crate::forward::stream::wreq_chunk_stream(response),
+        retry_after,
+    ))
 }
 
 pub(super) async fn call_json(
@@ -283,9 +360,16 @@ pub fn parse_models(body: &Value) -> Vec<ModelDef> {
             id: id.clone(),
             name,
             source: "kiro".into(),
-            reasoning: id.contains("claude") || id.contains("deepseek"),
+            reasoning: id.contains("claude")
+                || id.contains("deepseek")
+                || id.starts_with("glm-5")
+                || id.starts_with("minimax-m2")
+                || id == "auto",
             context_window: context,
-            max_tokens: 0,
+            max_tokens: entry
+                .pointer("/tokenLimits/maxOutputTokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
             input: vec!["text".into(), "image".into()],
             paid: !is_free_model(&id),
             ..ModelDef::default()
@@ -317,7 +401,19 @@ pub fn static_free_models() -> Vec<ModelDef> {
             name.into()
         },
         source: "kiro".into(),
-        reasoning: id.contains("claude") || id.contains("deepseek"),
+        reasoning: id.contains("claude")
+            || id.contains("deepseek")
+            || id.starts_with("glm-5")
+            || id.starts_with("minimax-m2")
+            || id == "auto",
+        // Static caps until first sync replaces them with
+        // tokenLimits truth (Claude 200k ctx / 64k out).
+        context_window: if id.contains("claude") || id == "auto" {
+            200_000
+        } else {
+            0
+        },
+        max_tokens: if id.contains("claude") { 64_000 } else { 0 },
         input: vec!["text".into(), "image".into()],
         paid: false,
         ..ModelDef::default()
@@ -401,66 +497,227 @@ pub async fn usage(state: &AppState) -> Result<Value, String> {
 ///
 /// # Errors
 /// Named failure; never a fabricated quota.
+type UsageAttempt = (&'static str, String, Vec<(String, String)>, Option<Value>);
+
+async fn discover_and_persist_profile(
+    state: &AppState,
+    creds: &crate::providers::oauth::OAuthCredentials,
+    data: &mut KiroData,
+) {
+    let stored_region = data.region().to_string();
+    for region in ["us-east-1", "eu-central-1", stored_region.as_str()] {
+        let arn = auth::resolve_profile(&creds.access, region, &creds.access).await;
+        if !arn.is_empty() {
+            data.profile_arn = arn;
+            break;
+        }
+    }
+    if !data.profile_arn.is_empty() {
+        let data_json = serde_json::to_string(data).unwrap_or_default();
+        if let Ok(mut guard) = state.providers.lock()
+            && let Some(store) = guard.as_mut()
+        {
+            let _ = store.oauth_update_data(&creds.id, &data_json, now_ms());
+        }
+    }
+}
+
+fn runtime_region(data: &KiroData) -> String {
+    arn_region(&data.profile_arn)
+        .filter(|r| valid_region(r))
+        .unwrap_or_else(|| {
+            if matches!(data.region(), "us-east-1" | "eu-central-1") {
+                data.region().to_string()
+            } else {
+                "us-east-1".to_string()
+            }
+        })
+}
+
 pub async fn usage_for(state: &AppState, id: Option<&str>) -> Result<Value, String> {
     let creds = ensure_fresh(state, load_credentials_for(state, id)?, false).await?;
-    let data = KiroData::parse(&creds.data);
+    let mut data = KiroData::parse(&creds.data);
     let api_key = data.auth_method == "api-key";
-    let target = format!(
-        "{}?isEmailRequired=true&origin=AI_EDITOR&resourceType=AGENTIC_REQUEST",
-        url("codewhisperer", data.region(), "/getUsageLimits")
-    );
+    // Social/IdC connections may lack a persisted profileArn;
+    // GetUsageLimits without it 400/403s (Harry device).
+    // Discover across Q profile regions and persist.
+    if data.profile_arn.is_empty() && !api_key {
+        discover_and_persist_profile(state, &creds, &mut data).await;
+    }
+    // Runtime region = profileArn region (OmniRoute
+    // kiroRegion), else stored profile region.
+    let runtime_region = runtime_region(&data);
     let mut headers = identity_headers(&creds.access, "codewhispererruntime");
     headers.push(("authorization".into(), format!("Bearer {}", creds.access)));
     if api_key {
         headers.push(("tokentype".into(), "API_KEY".into()));
     }
-    let (status, body) = call_json("GET", &target, &headers, None).await?;
-    if status >= 400 {
-        return Err(format!("kiro getUsageLimits failed ({status})"));
+    let mut payload = json!({ "origin": "AI_EDITOR", "resourceType": "AGENTIC_REQUEST" });
+    if !data.profile_arn.is_empty() {
+        payload["profileArn"] = json!(data.profile_arn);
     }
-    Ok(parse_usage(&body))
+    // OmniRoute attempt order: POST JSON-RPC on runtime
+    // host, GET codewhisperer.us-east-1, GET q.{region}
+    // with profileArn. First success wins; errors bounded.
+    let runtime_host = if runtime_region == "us-east-1" {
+        url("codewhisperer", "us-east-1", "")
+    } else {
+        url("q", &runtime_region, "")
+    };
+    let mut post_headers = headers.clone();
+    post_headers.push((
+        "x-amz-target".into(),
+        "AmazonCodeWhispererService.GetUsageLimits".into(),
+    ));
+    let profile_q = if data.profile_arn.is_empty() {
+        String::new()
+    } else {
+        format!("&profileArn={}", url_encode(&data.profile_arn))
+    };
+    let attempts: Vec<UsageAttempt> = vec![
+        (
+            "codewhisperer-post",
+            runtime_host,
+            post_headers,
+            Some(payload),
+        ),
+        (
+            "codewhisperer-get",
+            format!(
+                "{}?isEmailRequired=true&origin=AI_EDITOR&resourceType=AGENTIC_REQUEST",
+                url("codewhisperer", "us-east-1", "/getUsageLimits")
+            ),
+            headers.clone(),
+            None,
+        ),
+        (
+            "q-get",
+            format!(
+                "{}?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST{profile_q}",
+                url("q", &runtime_region, "/getUsageLimits")
+            ),
+            headers,
+            None,
+        ),
+    ];
+    let mut errors: Vec<String> = Vec::new();
+    for (name, target, attempt_headers, body) in attempts {
+        let method = if body.is_some() { "POST" } else { "GET" };
+        // JSON-RPC POST needs amz-json content type, not
+        // call_json's application/json.
+        let result = if body.is_some() {
+            let mut h = attempt_headers.clone();
+            h.push(("content-type".into(), "application/x-amz-json-1.0".into()));
+            h.push(("accept".into(), "application/json".into()));
+            call(
+                method,
+                &target,
+                &h,
+                body.as_ref().map(|v| v.to_string().into_bytes()),
+            )
+            .await
+            .map(|(status, bytes)| {
+                (
+                    status,
+                    serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                )
+            })
+        } else {
+            call_json(method, &target, &attempt_headers, None).await
+        };
+        match result {
+            Ok((status, body)) if status < 400 => {
+                if creds.email.is_empty() && !api_key {
+                    auth::backfill_email(state, &creds, &data.profile_arn, &body).await;
+                }
+                return Ok(parse_usage(&body));
+            }
+            Ok((status, body)) => errors.push(format!("{name}: {}", usage_error(status, &body))),
+            Err(error) => errors.push(format!("{name}: {error}")),
+        }
+    }
+    Err(format!("kiro getUsageLimits failed: {}", errors.join("; ")))
+}
+
+fn arn_region(arn: &str) -> Option<String> {
+    let mut parts = arn.split(':');
+    // arn:aws:codewhisperer:{region}:...
+    let region = parts.nth(3)?;
+    (!region.is_empty()).then(|| region.to_string())
+}
+
+/// Bounded upstream error: status + AWS __type/message.
+fn usage_error(status: u16, body: &Value) -> String {
+    let clip = |v: &str| v.chars().take(200).collect::<String>();
+    let kind = clip(&text(body, "__type"));
+    let message = clip(&text(body, "message"));
+    let message = if message.is_empty() {
+        clip(&text(body, "Message"))
+    } else {
+        message
+    };
+    let detail = match (kind.is_empty(), message.is_empty()) {
+        (false, false) => format!(": {kind}: {message}"),
+        (false, true) => format!(": {kind}"),
+        (true, false) => format!(": {message}"),
+        (true, true) => String::new(),
+    };
+    format!("({status}){detail}")
+}
+
+fn usage_reset_at(body: &Value) -> Option<String> {
+    match body.get("nextDateReset").or_else(|| body.get("resetDate")) {
+        Some(Value::Number(n)) => n.as_i64().map(|secs| {
+            // Epoch seconds upstream; accept millis too.
+            let ms = if secs < 1_000_000_000_000 {
+                secs * 1000
+            } else {
+                secs
+            };
+            crate::dashboard::api::format_rfc3339(ms)
+        }),
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
 }
 
 #[must_use]
 pub fn parse_usage(body: &Value) -> Value {
-    let breakdown = body
-        .get("usageBreakdownList")
-        .and_then(Value::as_array)
-        .and_then(|list| list.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let used = breakdown
-        .get("currentUsageWithPrecision")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let limit = breakdown
-        .get("usageLimitWithPrecision")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
     let plan = body
         .pointer("/subscriptionInfo/subscriptionTitle")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    // nextDateReset is epoch seconds upstream; the quota
-    // card parses resetAt as a date string.
-    let reset_at = match body.get("nextDateReset") {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .map(|secs| crate::dashboard::api::format_rfc3339(secs * 1000)),
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    };
-    json!({
-        "provider": "kiro",
-        "plan": if plan.is_empty() { "Kiro" } else { plan },
-        "used": used,
-        "limit": limit,
-        "unit": "credits",
-        "resetAt": reset_at,
-        // Quota-card shape (`GET /api/usage/{connectionId}`):
-        // parseQuotaData('kiro') reads quotas map entries.
-        "quotas": {
-            "credits": {
+    let reset_at = usage_reset_at(body);
+    let mut quotas = serde_json::Map::new();
+    let mut first_used = 0.0;
+    let mut first_limit = 0.0;
+    for breakdown in body
+        .get("usageBreakdownList")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let used = breakdown
+            .get("currentUsageWithPrecision")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let limit = breakdown
+            .get("usageLimitWithPrecision")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if quotas.is_empty() {
+            first_used = used;
+            first_limit = limit;
+        }
+        let resource = text(&breakdown, "resourceType").to_ascii_lowercase();
+        let key = if resource.is_empty() {
+            "credits".to_string()
+        } else {
+            resource
+        };
+        quotas.insert(
+            key,
+            json!({
                 "displayName": "Credits",
                 "used": used,
                 "total": limit,
@@ -469,13 +726,65 @@ pub fn parse_usage(body: &Value) -> Value {
                     ((limit - used).max(0.0) / limit) * 100.0
                 } else { 0.0 },
                 "resetAt": reset_at,
-            }
-        },
-    })
+            }),
+        );
+        if let Some(trial) = breakdown.get("freeTrialInfo").filter(|v| v.is_object()) {
+            let t_used = trial
+                .get("currentUsageWithPrecision")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let t_limit = trial
+                .get("usageLimitWithPrecision")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            quotas.insert(
+                "credits_freetrial".into(),
+                json!({
+                    "displayName": "Credits (free trial)",
+                    "used": t_used, "total": t_limit,
+                    "remaining": (t_limit - t_used).max(0.0),
+                    "remainingPercentage": if t_limit > 0.0 {
+                        ((t_limit - t_used).max(0.0) / t_limit) * 100.0
+                    } else { 0.0 },
+                    "resetAt": reset_at,
+                }),
+            );
+        }
+    }
+    let email = auth::email_from_value(body);
+    let mut out = json!({
+        "provider": "kiro",
+        "plan": if plan.is_empty() { "Kiro" } else { plan },
+        "used": first_used,
+        "limit": first_limit,
+        "unit": "credits",
+        "resetAt": reset_at,
+        "quotas": quotas,
+    });
+    if !email.is_empty() {
+        out["email"] = json!(email);
+    }
+    if out["quotas"]
+        .as_object()
+        .is_some_and(serde_json::Map::is_empty)
+    {
+        out["message"] = json!(
+            "Kiro connected, but the account returned no usage \
+             breakdown; per-resource quota is not exposed for \
+             this account (not zero usage)"
+        );
+    }
+    out
 }
 
 mod chat;
-pub use chat::send_chat;
+mod schema;
+pub use chat::{send_chat, send_chat_live};
+
+#[cfg(test)]
+pub(crate) fn chat_transform_for_test(model_id: &str) -> chat::KiroStreamTransform {
+    chat::KiroStreamTransform::new(model_id)
+}
 
 pub(crate) fn sha256_bytes(input: &[u8]) -> Vec<u8> {
     let hex = router_core::sha256::hex_digest(input);
@@ -525,6 +834,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn warp_client_builder_with_and_without_port() {
+        assert!(client_with_port(None).is_ok());
+        assert!(client_with_port(Some(10_880)).is_ok());
+        assert!(client().is_ok());
+    }
+
+    #[test]
     fn free_truth_and_variants() {
         assert!(is_free_model("auto"));
         assert!(is_free_model("claude-sonnet-4.5-thinking"));
@@ -559,11 +875,46 @@ mod tests {
         assert_eq!(usage["used"], 12.5);
         assert_eq!(usage["limit"], 50.0);
         assert_eq!(usage["plan"], "Kiro Free");
+        // isEmailRequired usage shape carries the account
+        // email; token/social shapes put it top-level.
+        let with_email = parse_usage(&json!({
+            "usageBreakdownList": [],
+            "userInfo": { "email": "harry@example.com", "userId": "u1" }
+        }));
+        assert_eq!(with_email["email"], "harry@example.com");
+        assert_eq!(
+            auth::email_from_value(&json!({ "email": "a@b.c" })),
+            "a@b.c"
+        );
+        assert_eq!(auth::email_from_value(&json!({ "email": "nope" })), "");
+        assert_eq!(auth::email_from_value(&Value::Null), "");
         assert_eq!(usage["quotas"]["credits"]["used"], 12.5);
         assert_eq!(usage["quotas"]["credits"]["total"], 50.0);
         assert_eq!(usage["quotas"]["credits"]["remaining"], 37.5);
         assert_eq!(usage["quotas"]["credits"]["remainingPercentage"], 75.0);
         assert!(usage["quotas"]["credits"]["resetAt"].as_str().is_some());
+        let typed = parse_usage(&json!({
+            "usageBreakdownList": [{"resourceType": "AGENTIC_REQUEST",
+                "currentUsageWithPrecision": 3.0,
+                "usageLimitWithPrecision": 50.0,
+                "freeTrialInfo": {"currentUsageWithPrecision": 1.0,
+                    "usageLimitWithPrecision": 10.0}}]
+        }));
+        assert_eq!(typed["quotas"]["agentic_request"]["used"], 3.0);
+        assert_eq!(typed["quotas"]["credits_freetrial"]["total"], 10.0);
+        let empty = parse_usage(&json!({ "usageBreakdownList": [] }));
+        assert!(empty["message"].as_str().unwrap().contains("no usage"));
+        assert_eq!(
+            arn_region("arn:aws:codewhisperer:eu-central-1:123:profile/X").as_deref(),
+            Some("eu-central-1")
+        );
+        let err = usage_error(
+            400,
+            &json!({
+            "__type": "ValidationException", "message": "Invalid ARN" }),
+        );
+        assert!(err.contains("(400)"), "{err}");
+        assert!(err.contains("Invalid ARN"), "{err}");
     }
 
     #[test]

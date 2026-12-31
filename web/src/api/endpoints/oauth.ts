@@ -32,7 +32,13 @@ const oauthEndpoints = {
       method: 'POST',
       body: JSON.stringify({ connectionId, model }),
     }),
-  getAntigravityAuthorizeUrl: (redirectUri: string, proxy = false, clientId = '', clientSecret = '') =>
+  getAntigravityAuthorizeUrl: (
+    redirectUri: string,
+    proxy = false,
+    clientId = '',
+    clientSecret = '',
+    projectId = ''
+  ) =>
     request<{
       url: string
       redirectUrl: string
@@ -40,40 +46,35 @@ const oauthEndpoints = {
       state: string
       redirectUri: string
     }>(
-      clientId
-        ? '/api/oauth/antigravity/authorize'
-        : `/api/oauth/antigravity/authorize?redirect_uri=${encodeURIComponent(redirectUri)}&ack=1${proxy ? '&proxy=1' : ''}`,
-      clientId
+      clientId || projectId
+        ? '/api/oauth/antigravity-cli/authorize'
+        : `/api/oauth/antigravity-cli/authorize?redirect_uri=${encodeURIComponent(redirectUri)}&ack=1${proxy ? '&proxy=1' : ''}`,
+      clientId || projectId
         ? {
             method: 'POST',
-            body: JSON.stringify({ redirectUri, clientId, clientSecret, tosAck: true }),
+            body: JSON.stringify({ redirectUri, clientId, clientSecret, projectId, tosAck: true }),
           }
         : undefined
     ),
-  antigravityImport: (refreshToken: string, clientId: string, clientSecret: string) =>
-    request<{ success: boolean; id?: string; error?: string }>('/api/oauth/antigravity/import', {
+  antigravityImport: (
+    refreshToken: string,
+    clientId: string,
+    clientSecret: string,
+    projectId = ''
+  ) =>
+    request<{ success: boolean; id?: string; error?: string }>('/api/oauth/antigravity-cli/import', {
       method: 'POST',
-      body: JSON.stringify({ refreshToken, clientId, clientSecret, tosAck: true }),
+      body: JSON.stringify({ refreshToken, clientId, clientSecret, projectId, tosAck: true }),
+    }),
+  antigravitySetProject: (connectionId: string, projectId: string) =>
+    request<{ success: boolean; error?: string }>('/api/oauth/antigravity-cli/project', {
+      method: 'POST',
+      body: JSON.stringify({ connectionId, projectId, tosAck: true }),
     }),
   antigravityExchange: (code: string, redirectUri: string, state?: string) =>
-    request<{ success: boolean; error?: string }>('/api/oauth/antigravity/exchange', {
+    request<{ success: boolean; error?: string }>('/api/oauth/antigravity-cli/exchange', {
       method: 'POST',
       body: JSON.stringify({ code, redirectUri, state, tosAck: true }),
-    }),
-  getAGYACPAuthorizeUrl: (redirectUri: string, proxy = false) =>
-    request<{
-      url: string
-      redirectUrl: string
-      authUrl: string
-      state: string
-      redirectUri: string
-    }>(
-      `/api/oauth/agy-acp/authorize?redirect_uri=${encodeURIComponent(redirectUri)}${proxy ? '&proxy=1' : ''}`
-    ),
-  agyACPExchange: (code: string, redirectUri: string, state?: string) =>
-    request<{ success: boolean; error?: string }>('/api/oauth/agy-acp/exchange', {
-      method: 'POST',
-      body: JSON.stringify({ code, redirectUri, state }),
     }),
   getClineAuthorizeUrl: (provider: string, redirectUri?: string) =>
     request<{
@@ -121,14 +122,14 @@ const oauthEndpoints = {
       `/api/oauth/${encodeURIComponent(provider)}/import`,
       {
         method: 'POST',
-        body: JSON.stringify({ accessToken, refreshToken, name }),
+        body: JSON.stringify({ accessToken, refreshToken, name, tosAck: true }),
       }
     ),
   pkceAuthorize: (
     provider: string,
     opts?: { redirectUri?: string; baseUrl?: string; clientId?: string }
   ) => {
-    const q = new URLSearchParams({ provider })
+    const q = new URLSearchParams({ provider, ack: '1' })
     if (opts?.redirectUri) q.set('redirect_uri', opts.redirectUri)
     if (opts?.baseUrl) q.set('baseUrl', opts.baseUrl)
     if (opts?.clientId) q.set('clientId', opts.clientId)
@@ -156,7 +157,7 @@ const oauthEndpoints = {
   }) =>
     request<{ status: string; connectionId: string; error?: string }>('/api/oauth/pkce/exchange', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, tosAck: true }),
     }),
   // Codex's OAuth client has exactly one registered loopback redirect URI, so
   // the callback lands on a fixed-port listener the server owns rather than on
@@ -218,43 +219,13 @@ const oauthEndpoints = {
     ),
   chatgptStopProxy: () => request<{ success: boolean }>('/api/oauth/chatgpt/stop-proxy'),
   authcodeAuthorize: (provider: string, redirectUri?: string, reconnectConnectionId?: string) => {
-    const q = new URLSearchParams({ provider })
+    const q = new URLSearchParams({ provider, ack: '1' })
     if (redirectUri) q.set('redirect_uri', redirectUri)
     if (reconnectConnectionId) q.set('reconnectConnectionId', reconnectConnectionId)
     return request<{ url: string; authUrl: string; state: string; redirectUri: string }>(
       `/api/oauth/authcode/authorize?${q.toString()}`
     )
   },
-  autoclawCaptchaConfig: () =>
-    request<{ enabled: boolean; region?: string; prefix?: string; sceneId?: string }>(
-      '/api/oauth/autoclaw/captcha-config'
-    ),
-  autoclawAuthorize: (redirectUri?: string, captchaProof?: string) => {
-    const q = new URLSearchParams()
-    if (redirectUri) q.set('redirect_uri', redirectUri)
-    if (captchaProof) q.set('captcha_proof', captchaProof)
-    return request<{
-      url: string
-      authUrl: string
-      state: string
-      redirectUri: string
-      deviceId: string
-    }>(`/api/oauth/autoclaw/authorize?${q.toString()}`)
-  },
-  autoclawExchange: (payload: {
-    code: string
-    state?: string
-    redirectUri?: string
-    deviceId?: string
-    name?: string
-  }) =>
-    request<{ status: string; connectionId: string; error?: string }>(
-      '/api/oauth/autoclaw/exchange',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
   authcodeExchange: (payload: {
     provider: string
     code: string
@@ -425,14 +396,30 @@ const oauthEndpoints = {
       body: JSON.stringify({ apiKey, region, tosAck: true }),
     }),
   kiroSocialAuthorize: (provider: 'google' | 'github') =>
-    request<{ authUrl: string; url: string; state: string; codeVerifier: string; deviceCode?: string; userCode?: string; interval?: number; flow?: string }>(
-      `/api/oauth/kiro/social-authorize?provider=${provider}`
+    request<{
+      authUrl: string
+      url: string
+      state: string
+      codeVerifier: string
+      deviceCode?: string
+      userCode?: string
+      interval?: number
+      flow?: string
+    }>(`/api/oauth/kiro/social-authorize?provider=${provider}`),
+  kiroSocialExchange: (
+    code: string,
+    codeVerifier: string,
+    provider?: 'google' | 'github',
+    state?: string,
+    deviceCode?: string
+  ) =>
+    request<{ success: boolean; id?: string; error?: string; status?: string; pending?: boolean }>(
+      '/api/oauth/kiro/social-exchange',
+      {
+        method: 'POST',
+        body: JSON.stringify({ code, codeVerifier, provider, state, deviceCode, tosAck: true }),
+      }
     ),
-  kiroSocialExchange: (code: string, codeVerifier: string, provider?: 'google' | 'github', state?: string, deviceCode?: string) =>
-    request<{ success: boolean; id?: string; error?: string; status?: string; pending?: boolean }>('/api/oauth/kiro/social-exchange', {
-      method: 'POST',
-      body: JSON.stringify({ code, codeVerifier, provider, state, deviceCode, tosAck: true }),
-    }),
   cursorImport: (accessToken: string, machineId: string) =>
     request<{ success: boolean; id: string; error?: string }>('/api/oauth/cursor/import', {
       method: 'POST',

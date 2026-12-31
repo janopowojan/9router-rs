@@ -17,6 +17,7 @@
   import type { ProviderModelsState } from './modelSection.svelte'
   import { handleImportLiveCatalogModels } from './compatibleModelActions'
   import { syncMetaLine } from './syncMode'
+  import { capsLabel, effortLabel } from './capsLabel'
   import {
     toggleModelSelected,
     handleToolbarToggleAll,
@@ -188,7 +189,12 @@
       {/if}
       {#if s.isCheckingLatest}Checking for new models.{/if}
       {#if s.isImportingLiveCatalogModels}Fetching the model catalog.{/if}
-      {#if s.isSyncingModels}Syncing models.{/if}
+      {#if s.isSyncingModels}
+        Syncing models… (bounded, max 60s; last good list kept on failure)
+        <button type="button" class="ml-2 underline" onclick={() => s.cancelSyncModels()}>
+          Cancel sync
+        </button>
+      {/if}
     </p>
   {/if}
 
@@ -384,6 +390,17 @@
                         Reasoning — Supports reasoning / thinking
                       </div>
                     </div>
+                  {/if}
+                  {#if capsLabel(rowCaps)}
+                    <span
+                      class="inline-flex items-center text-[9px] font-medium px-1 py-px rounded bg-sidebar text-text-muted border border-border"
+                      title="Context window · max output tokens"
+                    >
+                      {capsLabel(rowCaps)}
+                    </span>
+                  {/if}
+                  {#if effortLabel(rowCaps)}
+                    <span class="text-[9px] text-text-muted/70">{effortLabel(rowCaps)}</span>
                   {/if}
                   {#if rowCaps?.jailbreak}
                     <div class="relative inline-flex group/tt">

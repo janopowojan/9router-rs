@@ -1,8 +1,9 @@
 //! Per-attempt forward driver.
 
+use super::stream::SendOutcome;
 use crate::{
-    AppState, AttemptOpts, BTreeMap, BTreeSet, CallerHeaders, ForwardError, HookRun, ModelDef,
-    Mutex, RtkSavings, UpstreamReply, Value, clear_smart_pin, failover, fetch_catalog,
+    ActivityLeg, AppState, AttemptOpts, BTreeMap, BTreeSet, CallerHeaders, ForwardError, HookRun,
+    ModelDef, Mutex, RtkSavings, UpstreamReply, Value, clear_smart_pin, failover, fetch_catalog,
     forward_error, forward_error_for, fusion_driver, keys, now_ms, parse_combo_exec_cfg,
     raw_config_map, send_once, smart_order, stored_snapshot, tokensaver, upstream_error_parts,
 };
@@ -26,7 +27,8 @@ pub(crate) async fn forward_chat_inner(
     parsed: &router_translator::value::Value,
     identity: Option<&keys::AuthIdentity>,
     hook_run: &HookRun,
-) -> (Result<UpstreamReply, Box<ForwardError>>, RtkSavings) {
+    live_allowed: bool,
+) -> (Result<SendOutcome, Box<ForwardError>>, RtkSavings) {
     let requested = parsed
         .get("model")
         .and_then(|m| m.as_str())
@@ -57,11 +59,15 @@ pub(crate) async fn forward_chat_inner(
         warp_budget: crate::forward::send::WarpHopBudget::for_request(state),
     };
     let Some(combo) = &combo else {
-        let result =
-            attempt_driver(ctx, &body, Vec::new(), &requested, &AttemptOpts::default()).await;
+        // Single-model attempt may commit live.
+        let opts = AttemptOpts {
+            live_stream: live_allowed,
+            ..AttemptOpts::default()
+        };
+        let result = attempt_driver(ctx, &body, Vec::new(), &requested, &opts).await;
         return (result, savings);
     };
-    let plan = combo_plan(state, combo);
+    let plan = combo_plan(state, combo, live_allowed);
     if !plan.cfg.custom_prompt.is_empty() {
         let (next, _) =
             crate::forward::executor::inject_prefix_system(&body, &plan.cfg.custom_prompt, false);
@@ -193,10 +199,9 @@ async fn apply_tokensavers(
         // is the live one; the Claude-slot injector is recorded
         // for the native shape.
         *body = tokensaver::apply_style_savers(body, &cfg, false);
-        // S5 headroom external, last (Go order persona ->
-        // headroom), default off; builtin is a named 501
-        // gap and compresses nothing. Fail-open: any
-        // proxy/guard failure routes the body unchanged.
+        // S5 headroom, last (Go order persona ->
+        // headroom), default off; builtin compresses
+        // in-process, external via proxy. Fail-open.
         apply_headroom(&raw, requested, body, &mut savings).await;
     }
     savings
@@ -210,8 +215,11 @@ async fn apply_headroom(
     savings: &mut RtkSavings,
 ) {
     let headroom = tokensaver::headroom::Config::from_raw(raw);
-    if let Some(outcome) = tokensaver::headroom::compress_external(body, requested, &headroom).await
-    {
+    let outcome = match tokensaver::headroom::compress_builtin(body, &headroom) {
+        Some(outcome) => Some(outcome),
+        None => tokensaver::headroom::compress_external(body, requested, &headroom).await,
+    };
+    if let Some(outcome) = outcome {
         *body = outcome.body;
         savings.tokens_saved += outcome.tokens_saved;
         savings.original_tokens += outcome.original_tokens;
@@ -229,11 +237,13 @@ struct ComboPlan {
     sticky_limit: u64,
     raw: serde_json::Map<String, Value>,
     cfg: crate::forward::combo::ComboExecCfg,
+    live_allowed: bool,
 }
 
 fn combo_plan(
     state: &std::sync::Arc<AppState>,
     combo: &router_core::config_store::Combo,
+    live_allowed: bool,
 ) -> ComboPlan {
     // Strategy honouring (F1): per-combo raw strategy over
     // global, round-robin rotates start member per request.
@@ -290,7 +300,7 @@ fn combo_plan(
             *entry += 1;
             (*entry == 1, *entry)
         });
-        if first {
+        if first || count % 100 == 0 {
             tracing::warn!(
                 combo = %combo.name,
                 strategy = %strategy,
@@ -306,6 +316,7 @@ fn combo_plan(
         sticky_limit,
         raw,
         cfg,
+        live_allowed,
     }
 }
 
@@ -317,14 +328,16 @@ async fn dispatch_combo(
     catalog: &[ModelDef],
     requested: &str,
     plan: &ComboPlan,
-) -> Result<UpstreamReply, Box<ForwardError>> {
+) -> Result<SendOutcome, Box<ForwardError>> {
     let ComboPlan {
         strategy,
         rotation,
         sticky_limit,
         raw,
         cfg,
+        live_allowed,
     } = plan;
+    let live_allowed = *live_allowed;
     if strategy == "fusion" {
         let result = fusion_driver(
             ctx,
@@ -335,6 +348,7 @@ async fn dispatch_combo(
                 cfg,
                 raw,
                 requested,
+                live_stream: live_allowed,
             },
         )
         .await;
@@ -348,6 +362,11 @@ async fn dispatch_combo(
         trigger_override: cfg.fallback_codes.clone(),
         sticky_precedence: strategy == "sticky",
         smart_pin: None,
+        live_stream: live_allowed,
+        disable_fallback: raw
+            .get("disableFallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     let queue = if strategy == "smart" {
         let (ordered, pin) = smart_order(ctx.clone(), body, combo, queue, cfg).await;
@@ -360,6 +379,11 @@ async fn dispatch_combo(
             *rotation,
             usize::try_from(*sticky_limit).unwrap_or(1),
         )
+    };
+    let queue = if opts.disable_fallback {
+        queue.into_iter().take(1).collect()
+    } else {
+        queue
     };
     attempt_driver(ctx, body, queue, requested, &opts).await
 }
@@ -388,6 +412,15 @@ struct AttemptRun<'a> {
     needs_tools: bool,
     needs_vision: bool,
     warp_budget: crate::forward::send::WarpHopBudget,
+    /// Failed attempts that fell over to a fallback, in
+    /// attempt order. Recorded as detailed-log legs
+    /// (`extra_activity`) on the final reply/error:
+    /// previously only the winning/final attempt reached
+    /// activity, so a 401 head + fallback success left no
+    /// trace of the failed request in request logs. The
+    /// final attempt itself is the main row, never a leg.
+    legs: Vec<ActivityLeg>,
+    attempt_started: std::time::Instant,
 }
 
 impl<'a> AttemptRun<'a> {
@@ -483,6 +516,8 @@ impl<'a> AttemptRun<'a> {
             needs_tools,
             needs_vision,
             warp_budget,
+            legs: Vec::new(),
+            attempt_started: std::time::Instant::now(),
         };
         Ok(run)
     }
@@ -497,6 +532,90 @@ impl<'a> AttemptRun<'a> {
     fn advance(&mut self, next: ModelDef) {
         self.tried.insert(failover::model_key(&next));
         self.current = next;
+    }
+
+    fn attempt_ms(&self) -> i64 {
+        i64::try_from(self.attempt_started.elapsed().as_millis()).unwrap_or(i64::MAX)
+    }
+
+    /// Detailed-log leg for one failed buffered attempt
+    /// (identity from the reply, caps from the catalog row).
+    fn leg_reply(&self, reply: &UpstreamReply, message: &str) -> ActivityLeg {
+        ActivityLeg {
+            model: if reply.model_id.is_empty() {
+                self.current.id.clone()
+            } else {
+                reply.model_id.clone()
+            },
+            upstream: if reply.source.is_empty() {
+                self.current.source.clone()
+            } else {
+                reply.source.clone()
+            },
+            connection_id: reply.connection_id.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cost: 0.0,
+            duration_ms: self.attempt_ms(),
+            status: "error".to_string(),
+            status_code: Some(i64::from(reply.status)),
+            context_window: (self.current.context_window > 0)
+                .then_some(self.current.context_window),
+            max_output_tokens: (self.current.max_tokens > 0).then_some(self.current.max_tokens),
+            upstream_error: message.chars().take(512).collect(),
+            response_headers: reply.headers.clone(),
+        }
+    }
+
+    /// Detailed-log leg for one failed lane attempt
+    /// (`Err` shape: Antigravity/Kiro/custom dials).
+    fn leg_error(&self, error: &ForwardError) -> ActivityLeg {
+        ActivityLeg {
+            model: if error.model.is_empty() {
+                self.current.id.clone()
+            } else {
+                error.model.clone()
+            },
+            upstream: if error.source.is_empty() {
+                self.current.source.clone()
+            } else {
+                error.source.clone()
+            },
+            connection_id: error.connection_id.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cost: 0.0,
+            duration_ms: self.attempt_ms(),
+            status: "error".to_string(),
+            status_code: Some(error.status),
+            context_window: (self.current.context_window > 0)
+                .then_some(self.current.context_window),
+            max_output_tokens: (self.current.max_tokens > 0).then_some(self.current.max_tokens),
+            upstream_error: error.message.chars().take(512).collect(),
+            response_headers: BTreeMap::new(),
+        }
+    }
+
+    /// Prepend recorded failed-attempt legs to a final
+    /// buffered reply (its own legs, e.g. fusion, follow).
+    fn attach_legs_reply(&mut self, reply: &mut UpstreamReply) {
+        if self.legs.is_empty() {
+            return;
+        }
+        let mut legs = std::mem::take(&mut self.legs);
+        legs.extend(std::mem::take(&mut reply.extra_activity));
+        reply.extra_activity = legs;
+    }
+
+    fn attach_legs_error(&mut self, error: &mut ForwardError) {
+        if self.legs.is_empty() {
+            return;
+        }
+        let mut legs = std::mem::take(&mut self.legs);
+        legs.extend(std::mem::take(&mut error.extra_activity).into_vec());
+        error.extra_activity = legs.into_boxed_slice();
     }
 
     fn security(&self) -> &router_core::config_store::SecurityConfig {
@@ -559,11 +678,18 @@ impl<'a> AttemptRun<'a> {
     }
 
     async fn retry_same_model(
-        &self,
-        mut reply: UpstreamReply,
-    ) -> Result<UpstreamReply, Box<ForwardError>> {
+        &mut self,
+        outcome: SendOutcome,
+    ) -> Result<SendOutcome, Box<ForwardError>> {
+        // A committed live reply already passed the
+        // first-frame peek; same-model retry judges only
+        // buffered 429/5xx replies.
+        let mut reply = match outcome {
+            SendOutcome::Live(_) => return Ok(outcome),
+            SendOutcome::Buffered(reply) => reply,
+        };
         if reply.warp_429_terminal {
-            return Ok(reply);
+            return Ok(SendOutcome::Buffered(reply));
         }
         // Same-model retry on 429/5xx within the total wait budget.
         let mut waited_ms: i64 = 0;
@@ -584,6 +710,17 @@ impl<'a> AttemptRun<'a> {
             let Some((retry_ms, wait_ms)) = decision else {
                 break;
             };
+            // The reply being retried is a failed attempt:
+            // log it as a leg instead of discarding it.
+            let (message, _) = upstream_error_parts(&reply.body, self.security().strict());
+            let message = if message.is_empty() {
+                format!("upstream returned HTTP {}", reply.status)
+            } else {
+                message
+            };
+            let leg = self.leg_reply(&reply, &message);
+            self.legs.push(leg);
+            self.attempt_started = std::time::Instant::now();
             tracing::warn!(
                 model = %self.current.id,
                 status = reply.status,
@@ -603,21 +740,24 @@ impl<'a> AttemptRun<'a> {
                 self.parsed.clone(),
                 self.hook_run,
                 &self.warp_budget,
+                self.opts.live_stream,
             )
             .await
             {
-                Ok(next_reply) => {
+                Ok(SendOutcome::Live(live)) => return Ok(SendOutcome::Live(live)),
+                Ok(SendOutcome::Buffered(next_reply)) => {
                     reply = next_reply;
                 }
                 Err(error) if error.hook.is_some() => return Err(error),
-                Err(_) => {
+                Err(error) => {
                     reply = UpstreamReply {
                         status: 502,
                         content_type: None,
                         headers: BTreeMap::new(),
-                        body: Vec::new(),
+                        body: error.message.clone().into_bytes(),
                         model_id: self.current.id.clone(),
                         source: self.current.source.clone(),
+                        connection_id: error.connection_id.clone(),
                         responses_wire: false,
                         extra_activity: Vec::new(),
                         guardrail_stream_block: false,
@@ -628,7 +768,7 @@ impl<'a> AttemptRun<'a> {
             }
         }
 
-        Ok(reply)
+        Ok(SendOutcome::Buffered(reply))
     }
 
     fn classify_error(&mut self, reply: &UpstreamReply) -> Flow {
@@ -646,16 +786,15 @@ impl<'a> AttemptRun<'a> {
                 ),
             );
             error.typ = "authentication_error".to_string();
+            error.connection_id.clone_from(&reply.connection_id);
             return Flow::Return(error);
         }
         if let Some(triggers) = &self.opts.trigger_override
             && !crate::forward::executor::trigger_advances(i64::from(reply.status), triggers)
         {
-            return Flow::Return(forward_error_for(
-                &self.current,
-                i64::from(reply.status),
-                err_msg,
-            ));
+            let mut error = forward_error_for(&self.current, i64::from(reply.status), err_msg);
+            error.connection_id.clone_from(&reply.connection_id);
+            return Flow::Return(error);
         }
         let classified = failover::transient_classify(
             i64::from(reply.status),
@@ -679,11 +818,9 @@ impl<'a> AttemptRun<'a> {
                 })
         });
         let Some(classified) = classified else {
-            return Flow::Return(forward_error_for(
-                &self.current,
-                i64::from(reply.status),
-                err_msg,
-            ));
+            let mut error = forward_error_for(&self.current, i64::from(reply.status), err_msg);
+            error.connection_id.clone_from(&reply.connection_id);
+            return Flow::Return(error);
         };
         clear_smart_pin(self.state, self.opts, &self.current);
         let wait_ms = self
@@ -693,9 +830,11 @@ impl<'a> AttemptRun<'a> {
             .map_or(classified.wait_ms.max(0), |mut c| {
                 c.apply_mark(&failover::model_key(&self.current), classified, now_ms())
             });
-        let mut error = forward_error_for(&self.current, i64::from(reply.status), err_msg);
+        let mut error = forward_error_for(&self.current, i64::from(reply.status), err_msg.clone());
         error.retry_after_ms = wait_ms;
+        error.connection_id.clone_from(&reply.connection_id);
         self.transient = Some(error);
+        let leg = self.leg_reply(reply, &err_msg);
         match failover::select_failover(
             &self.current,
             self.catalog,
@@ -706,6 +845,58 @@ impl<'a> AttemptRun<'a> {
             &self.cooling(),
         ) {
             Some(next) => {
+                self.legs.push(leg);
+                self.advance(next);
+                Flow::Advance
+            }
+            None => Flow::Break,
+        }
+    }
+
+    /// Lane `Err` flow: Antigravity/Kiro/custom dial
+    /// failures arrive as `Err`, not as a >=400 reply,
+    /// so they never reached `classify_error` and never
+    /// parked — a dead combo head was retried in full
+    /// on every request (Harry 2026-12-30, ag 502 ->
+    /// particle fallback repeated for 15+ minutes).
+    /// Classify + park exactly like a transient reply,
+    /// and keep the lane's real status instead of
+    /// masking everything as 502.
+    fn lane_error_flow(&mut self, error: &ForwardError) -> Flow {
+        let mut transient = forward_error_for(&self.current, error.status, error.message.clone());
+        // Serving account identity: without it the main
+        // log row for a terminal lane 401 was anonymous.
+        transient.connection_id.clone_from(&error.connection_id);
+        if !error.source.is_empty() {
+            transient.source.clone_from(&error.source);
+        }
+        if let Some(classified) = failover::transient_classify(
+            error.status,
+            "",
+            &error.message,
+            self.needs_tools,
+            self.needs_vision,
+            "",
+            "",
+        ) {
+            transient.retry_after_ms = self.state.cooldowns.lock().map_or(0, |mut c| {
+                c.apply_mark(&failover::model_key(&self.current), classified, now_ms())
+            });
+        }
+        self.transient = Some(transient);
+        clear_smart_pin(self.state, self.opts, &self.current);
+        let leg = self.leg_error(error);
+        match failover::select_failover(
+            &self.current,
+            self.catalog,
+            &self.tried,
+            self.security(),
+            self.allowed,
+            &self.queue,
+            &self.cooling(),
+        ) {
+            Some(next) => {
+                self.legs.push(leg);
                 self.advance(next);
                 Flow::Advance
             }
@@ -714,47 +905,76 @@ impl<'a> AttemptRun<'a> {
     }
 
     fn stream_error_flow(&mut self, reply: &UpstreamReply) -> Flow {
-        if let Some(message) = failover::envelope_error(&reply.body, reply.content_type.as_deref())
-        {
-            self.transient = Some(forward_error_for(&self.current, 502, message));
-            clear_smart_pin(self.state, self.opts, &self.current);
-            return match failover::select_failover(
-                &self.current,
-                self.catalog,
-                &self.tried,
-                self.security(),
-                self.allowed,
-                &self.queue,
-                &self.cooling(),
-            ) {
-                Some(next) => {
-                    self.advance(next);
-                    Flow::Advance
-                }
-                None => Flow::Break,
-            };
+        let message =
+            failover::envelope_error(&reply.body, reply.content_type.as_deref()).or_else(|| {
+                let peeked =
+                    failover::peek_stream_error(&reply.body, reply.content_type.as_deref());
+                (!peeked.is_empty()).then_some(peeked)
+            });
+        let Some(message) = message else {
+            return Flow::Ok;
+        };
+        let mut transient = forward_error_for(&self.current, 502, message.clone());
+        transient.connection_id.clone_from(&reply.connection_id);
+        self.transient = Some(transient);
+        clear_smart_pin(self.state, self.opts, &self.current);
+        let mut leg = self.leg_reply(reply, &message);
+        leg.status_code = Some(502);
+        match failover::select_failover(
+            &self.current,
+            self.catalog,
+            &self.tried,
+            self.security(),
+            self.allowed,
+            &self.queue,
+            &self.cooling(),
+        ) {
+            Some(next) => {
+                self.legs.push(leg);
+                self.advance(next);
+                Flow::Advance
+            }
+            None => Flow::Break,
         }
-        let peeked = failover::peek_stream_error(&reply.body, reply.content_type.as_deref());
-        if !peeked.is_empty() {
-            self.transient = Some(forward_error_for(&self.current, 502, peeked));
-            clear_smart_pin(self.state, self.opts, &self.current);
-            return match failover::select_failover(
-                &self.current,
-                self.catalog,
-                &self.tried,
-                self.security(),
-                self.allowed,
-                &self.queue,
-                &self.cooling(),
-            ) {
-                Some(next) => {
-                    self.advance(next);
-                    Flow::Advance
-                }
-                None => Flow::Break,
-            };
-        }
-        Flow::Ok
+    }
+}
+
+/// Fallback log: attempt 0 with a different current is a
+/// preflight skip (cooling/capability), not an upstream
+/// rejection in this request — Harry's Gemini log showed
+/// it as a repeated WARN on every request while the
+/// model cooled. Debug for preflight, warn only for a
+/// real rejection.
+fn log_fallback(run: &AttemptRun<'_>, attempt: i64) {
+    if run.current.id == run.model.id && attempt == 0 {
+        return;
+    }
+    let status = run.transient.as_ref().map_or(0, |e| e.status);
+    if attempt == 0 {
+        tracing::debug!(from = %run.model.id, to = %run.current.id, attempt, status,
+            "preflight skip - fallback used");
+    } else {
+        // Name the reason (bounded): status alone hid why
+        // `ag/gemini-helium-high` kept 502ing on device —
+        // the upstream message (`antigravity failed
+        // (5xx): ...` / empty response / transport) is
+        // what distinguishes quota, model, and network.
+        let error: String = run
+            .transient
+            .as_ref()
+            .map_or("", |e| e.message.as_str())
+            .chars()
+            .take(256)
+            .collect();
+        // Canonical agy/ in logs; stored combo leaves may
+        // still spell legacy ag/.
+        let from = run
+            .model
+            .id
+            .strip_prefix("ag/")
+            .map_or_else(|| run.model.id.clone(), |bare| format!("agy/{bare}"));
+        tracing::warn!(from = %from, to = %run.current.id, attempt, status, error = %error,
+            "upstream rejected - fallback used");
     }
 }
 
@@ -766,11 +986,11 @@ pub(crate) async fn attempt_driver(
     queue: Vec<ModelDef>,
     requested: &str,
     opts: &AttemptOpts,
-) -> Result<UpstreamReply, Box<ForwardError>> {
+) -> Result<SendOutcome, Box<ForwardError>> {
     let ForwardCtx {
         state,
         caller_headers,
-        catalog,
+        catalog: _,
         hook_run,
         warp_budget: _,
     } = ctx;
@@ -778,15 +998,7 @@ pub(crate) async fn attempt_driver(
     run.preflight();
     let attempts = failover::max_attempts(run.queue.len());
     for attempt in 0..=attempts {
-        if run.current.id != run.model.id || attempt > 0 {
-            tracing::warn!(
-                from = %run.model.id,
-                to = %run.current.id,
-                attempt,
-                status = run.transient.as_ref().map_or(0, |e| e.status),
-                "upstream rejected - fallback used"
-            );
-        }
+        log_fallback(&run, attempt);
         if !failover::upstream_allowed(run.security(), &run.current.source) {
             let message = if run.security().allowed_upstreams.is_empty() {
                 "strict security mode blocks external LLM requests until security.allowedUpstreams explicitly permits a provider"
@@ -799,67 +1011,84 @@ pub(crate) async fn attempt_driver(
             };
             let mut error = forward_error_for(&run.current, 403, message);
             error.typ = "security_policy_error".to_string();
+            run.attach_legs_error(&mut error);
             return Err(error);
         }
-        let reply = match send_once(
+        run.attempt_started = std::time::Instant::now();
+        let outcome = match send_once(
             state,
             caller_headers,
             &run.current,
             parsed.clone(),
             hook_run,
             &run.warp_budget,
+            opts.live_stream,
         )
         .await
         {
-            Ok(reply) => reply,
-            Err(error) if error.hook.is_some() => return Err(error),
-            Err(error) => {
-                run.transient = Some(forward_error_for(&run.current, 502, error.message));
-                clear_smart_pin(state, opts, &run.current);
-                match failover::select_failover(
-                    &run.current,
-                    catalog,
-                    &run.tried,
-                    run.security(),
-                    run.allowed,
-                    &run.queue,
-                    &run.cooling(),
-                ) {
-                    Some(next) => {
-                        run.advance(next);
-                        continue;
-                    }
-                    None => break,
-                };
+            Ok(outcome) => outcome,
+            Err(mut error) if error.hook.is_some() => {
+                run.attach_legs_error(&mut error);
+                return Err(error);
+            }
+            Err(error) => match run.lane_error_flow(&error) {
+                Flow::Advance => continue,
+                _ => break,
+            },
+        };
+        let mut reply = match run.retry_same_model(outcome).await {
+            Ok(SendOutcome::Live(mut live)) => {
+                // Committed live: first frame already judged
+                // usable pre-commit, no further failover.
+                // Earlier failed attempts ride as legs.
+                if !run.legs.is_empty() {
+                    let mut legs = std::mem::take(&mut run.legs);
+                    legs.extend(std::mem::take(&mut live.extra_activity));
+                    live.extra_activity = legs;
+                }
+                return Ok(SendOutcome::Live(live));
+            }
+            Ok(SendOutcome::Buffered(reply)) => reply,
+            Err(mut error) => {
+                run.attach_legs_error(&mut error);
+                return Err(error);
             }
         };
-        let reply = run.retry_same_model(reply).await?;
         if reply.warp_429_terminal {
             // Global warp budget exhausted: verbatim 429,
             // no failover to another model/lane.
-            return Ok(reply);
+            run.attach_legs_reply(&mut reply);
+            return Ok(SendOutcome::Buffered(reply));
         }
         if reply.status >= 400 {
             match run.classify_error(&reply) {
                 Flow::Ok => {}
                 Flow::Advance => continue,
                 Flow::Break => break,
-                Flow::Return(error) => return Err(error),
+                Flow::Return(mut error) => {
+                    run.attach_legs_error(&mut error);
+                    return Err(error);
+                }
             }
         }
         match run.stream_error_flow(&reply) {
             Flow::Ok => {}
             Flow::Advance => continue,
             Flow::Break => break,
-            Flow::Return(error) => return Err(error),
+            Flow::Return(mut error) => {
+                run.attach_legs_error(&mut error);
+                return Err(error);
+            }
         }
-        return Ok(reply);
+        run.attach_legs_reply(&mut reply);
+        return Ok(SendOutcome::Buffered(reply));
     }
-    match run.transient {
-        Some(error) => Err(error),
-        None => Err(forward_error(
-            502,
-            "no upstream candidates left".to_string(),
-        )),
-    }
+    // Final failure is the main log row; earlier failed
+    // attempts ride as legs on it.
+    let mut error = match run.transient.take() {
+        Some(error) => error,
+        None => forward_error(502, "no upstream candidates left".to_string()),
+    };
+    run.attach_legs_error(&mut error);
+    Err(error)
 }

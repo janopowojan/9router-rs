@@ -16,11 +16,19 @@ pub(crate) fn models_inputs(
     serde_json::Map<String, Value>,
 ) {
     let stored = fresh_stored(state);
-    (
-        catalog_snapshot(state),
-        stored.combos.clone(),
-        raw_config_map(&stored),
-    )
+    let mut raw = raw_config_map(&stored);
+    // Custom caps rows key providerAlias=node id while
+    // catalog source=prefix; resolver needs node map.
+    raw.insert(
+        "providerNodes".into(),
+        Value::Array(
+            crate::routes::custom::custom_nodes(state)
+                .iter()
+                .map(|(node, _)| json!({ "id": node.id, "prefix": node.prefix }))
+                .collect(),
+        ),
+    );
+    (catalog_snapshot(state), stored.combos.clone(), raw)
 }
 
 pub(crate) async fn api_models_inventory(State(state): State) -> Json<Value> {
@@ -79,15 +87,15 @@ pub(crate) async fn api_models_list(State(state): State) -> Json<Value> {
         if custom_disabled(&raw, model) {
             continue;
         }
-        let (caps, context, output) =
-            crate::dashboard::models::model_capabilities_value(model, &synced);
+        let resolved = crate::dashboard::models::resolve_caps(model, &raw, &synced);
         let mut entry = json!({
             "id": model.id,
             "object": "model",
             "owned_by": model.source,
-            "capabilities": caps,
-            "context_length": context,
-            "max_completion_tokens": output,
+            "capabilities": crate::dashboard::models::resolved_capabilities_value(&resolved),
+            "context_length": resolved.context,
+            "max_completion_tokens": resolved.output,
+            "thinking_levels": resolved.efforts,
         });
         // Pricing unknown = omitted ($0 existing behavior);
         // a user overlay row keyed prefix/bare still prices.
@@ -125,16 +133,21 @@ pub(crate) async fn api_models_meta(State(state): State) -> Json<Value> {
     if let Some(meta) = view.get_mut("meta").and_then(Value::as_object_mut) {
         for (node, _) in crate::routes::custom::custom_nodes(&state) {
             for model in catalog.iter().filter(|m| m.source == node.prefix) {
+                let resolved =
+                    crate::dashboard::models::resolve_caps(model, &raw, &synced_snapshot(&state));
                 let entry = json!({
                     "provider": node.prefix,
                     "model": model.id,
                     "ttftMs": 0,
                     "totalMs": 0,
                     "samples": 0,
-                    "contextWindow": model.context_window,
+                    "contextWindow": resolved.context,
+                    "maxOutput": resolved.output,
                     "kind": model.kind,
-                    "vision": model.input.iter().any(|input| input == "image"),
-                    "reasoning": model.reasoning,
+                    "vision": resolved.vision(),
+                    "reasoning": resolved.reasoning(),
+                    "tools": resolved.tools(),
+                    "thinkingLevels": resolved.efforts,
                     "audioInput": model.input.iter().any(|input| input == "audio"),
                 });
                 meta.insert(format!("{}|{}", node.prefix, model.id), entry.clone());
@@ -178,23 +191,21 @@ pub(crate) async fn api_models_caps(State(state): State, uri: Uri) -> Response {
     // keyed by the published prefixed id (bare alias too).
     if let Some((node, _)) = crate::routes::custom::resolve_custom_node(&state, &provider) {
         let mut caps = serde_json::Map::new();
+        let synced = synced_snapshot(&state);
         for model in catalog.iter().filter(|m| m.source == node.prefix) {
-            let entry = json!({
-                "vision": model.input.iter().any(|input| input == "image"),
-                "search": false,
-                "reasoning": model.reasoning,
-                "jailbreak": false,
-                "contextWindow": if model.context_window > 0 { model.context_window } else { 128_000 },
-                "maxOutput": if model.max_tokens > 0 { model.max_tokens } else { 4_096 },
-                "thinkingLevels": if model.reasoning { json!(["none", "low", "medium", "high"]) } else { json!([]) },
-                "free": !model.paid,
-            });
+            // Shared synced overlay — same caps source as
+            // every other surface.
+            let entry = crate::dashboard::models::caps_entry_resolved(model, &raw, &synced);
             caps.insert(model.id.clone(), entry.clone());
             if let Some(bare) = model.id.strip_prefix(&format!("{}/", node.prefix)) {
                 caps.entry(bare.to_string()).or_insert(entry);
             }
         }
-        return Json(json!({ "provider": node.id, "caps": caps })).into_response();
+        // Same canonical identity as provider-models:
+        // built-in nodes report the catalog id, not the
+        // internal node id, once seeded.
+        let provider = crate::providers::builtin::provider_id_for_node(&node);
+        return Json(json!({ "provider": provider, "caps": caps })).into_response();
     }
     let (status, view) =
         crate::dashboard::models::caps_view(&catalog, &raw, &provider, &synced_snapshot(&state));
@@ -216,10 +227,11 @@ pub(crate) async fn api_models_route_check(State(state): State, uri: Uri) -> Res
         && node.prefix == prefix
     {
         let routable = catalog.iter().any(|model| model.id == id.trim());
+        let provider = crate::providers::builtin::provider_id_for_node(&node);
         let view = if routable {
-            json!({ "routable": true, "provider": node.id })
+            json!({ "routable": true, "provider": provider })
         } else {
-            json!({ "routable": false, "provider": node.id, "reason": "unresolved" })
+            json!({ "routable": false, "provider": provider, "reason": "unresolved" })
         };
         return Json(view).into_response();
     }
@@ -497,10 +509,19 @@ fn append_custom_inventory(
     for (node, enabled) in crate::routes::custom::custom_nodes(state) {
         let mut entries: BTreeMap<String, Value> = BTreeMap::new();
         for model in catalog.iter().filter(|m| m.source == node.prefix) {
+            let resolved =
+                crate::dashboard::models::resolve_caps(model, raw, &synced_snapshot(state));
             let mut entry = json!({
                 "id": model.id,
                 "custom": true,
                 "disabled": custom_disabled(raw, model),
+                "contextWindow": resolved.context,
+                "maxOutput": resolved.output,
+                "vision": resolved.vision(),
+                "reasoning": resolved.reasoning(),
+                "tools": resolved.tools(),
+                "thinkingLevels": resolved.efforts,
+                "free": resolved.free(),
             });
             if !model.name.is_empty() {
                 entry["name"] = json!(model.name);
@@ -518,66 +539,113 @@ fn append_custom_inventory(
     }
 }
 
-/// Fetch one custom node's own `/models` listing (C2a): the
-/// first active connection by priority supplies the key
+/// Fetch every active connection's own `/models` listing
 /// (keyless = no auth header), SSRF static + DNS recheck
 /// gate the dial, plain client (never the Zen identity),
 /// redirects refused. No free filter here (the sync mode
 /// decides): every listed model is cached bare with
 /// `source = prefix` and the listing's own paid flag
 /// (`:free` / zero-pricing rows are not paid).
-pub(crate) async fn fetch_custom_models(
+pub(crate) async fn fetch_custom_models_all(
     state: &AppState,
     node_id: &str,
-) -> Result<Vec<ModelDef>, String> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        fetch_custom_models_inner(state, node_id),
-    )
-    .await
-    .map_err(|_| "custom models listing timed out".to_string())?
+) -> Vec<(String, Result<Vec<ModelDef>, String>)> {
+    // Every active connection syncs its own listing
+    // (entitlements differ per account/key); caller
+    // unions with per-connection last-good.
+    let resolved = {
+        let Ok(guard) = state.providers.lock() else {
+            return vec![(
+                node_id.to_string(),
+                Err("providers store unavailable".into()),
+            )];
+        };
+        let Some(store) = guard.as_ref() else {
+            return vec![(
+                node_id.to_string(),
+                Err("providers store unavailable".into()),
+            )];
+        };
+        let node = match store.node(node_id) {
+            Ok(Some(node)) => node,
+            Ok(None) => {
+                return vec![(
+                    node_id.to_string(),
+                    Err(format!("unknown custom provider: {node_id}")),
+                )];
+            }
+            Err(error) => return vec![(node_id.to_string(), Err(op_error_message(&error)))],
+        };
+        let conns: Vec<_> = match store.connections() {
+            Ok(conns) => conns
+                .into_iter()
+                .filter(|c| c.node_id == node.id && c.is_active)
+                .collect(),
+            Err(error) => return vec![(node_id.to_string(), Err(op_error_message(&error)))],
+        };
+        if conns.is_empty() {
+            return vec![(
+                node_id.to_string(),
+                Err(format!("{}: no active connection", node.prefix)),
+            )];
+        }
+        let mut out = Vec::new();
+        for conn in conns {
+            match store.connection_key(&conn.id) {
+                Ok(key) => out.push((node.clone(), conn, Ok(key))),
+                Err(error) => out.push((node.clone(), conn, Err(op_error_message(&error)))),
+            }
+        }
+        out
+    };
+    let mut results = Vec::new();
+    for (node, conn, key) in resolved {
+        let id = conn.id.clone();
+        let result = match key {
+            Ok(key) => tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                fetch_custom_connection_models(state, &node, &conn, key),
+            )
+            .await
+            .map_err(|_| "custom models listing timed out".to_string())
+            .and_then(|r| r),
+            Err(error) => Err(error),
+        };
+        results.push((id, result));
+    }
+    results
 }
 
-async fn fetch_custom_models_inner(
+async fn fetch_custom_connection_models(
     state: &AppState,
-    node_id: &str,
+    node: &crate::providers::Node,
+    conn: &crate::providers::Connection,
+    key: Option<String>,
 ) -> Result<Vec<ModelDef>, String> {
-    // Resolve node + first active connection + key under the
-    // store lock; no lock is held across the fetch.
-    let (node, allow_private, key) = {
-        let guard = state
-            .providers
-            .lock()
-            .map_err(|_| "providers store unavailable".to_string())?;
-        let store = guard
-            .as_ref()
-            .ok_or_else(|| "providers store unavailable".to_string())?;
-        let node = store
-            .node(node_id)
-            .map_err(|error| op_error_message(&error))?
-            .ok_or_else(|| format!("unknown custom provider: {node_id}"))?;
-        // connections() is priority-ordered.
-        let conn = store
-            .connections()
-            .map_err(|error| op_error_message(&error))?
-            .into_iter()
-            .find(|conn| conn.node_id == node.id && conn.is_active)
-            .ok_or_else(|| format!("{}: no active connection", node.prefix))?;
-        let key = store
-            .connection_key(&conn.id)
-            .map_err(|error| op_error_message(&error))?;
-        (node, conn.allow_private_networking, key)
-    };
+    let node = node.clone();
+    let conn = conn.clone();
+    let allow_private = conn.allow_private_networking;
+    // Cloudflare: the locked template + this
+    // connection's account id; everyone else the node
+    // base as stored.
+    let base_url = crate::providers::builtin::effective_base_url(&node, &conn)?;
     let auth_on =
         crate::auth_snapshot(state).is_ok_and(crate::auth::Snapshot::gate_requires_session);
-    crate::providers::check_base_url(&node.base_url, allow_private, auth_on)?;
-    crate::providers::check_base_url_dns(&node.base_url, allow_private, auth_on).await?;
+    crate::providers::check_base_url(&base_url, allow_private, auth_on)?;
+    crate::providers::check_base_url_dns(&base_url, allow_private, auth_on).await?;
     let client = wreq::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(wreq::redirect::Policy::none())
         .build()
         .map_err(|_| format!("{} models client build failed", node.prefix))?;
-    let url = router_providers::endpoint(&node.base_url, "models");
+    // Cloudflare Workers AI: official models/search
+    // listing (OpenAI-compat /v1/models answers 405),
+    // bounded pagination; parser flags
+    // allowlist rows free, others paid (free/all toggle).
+    if node.prefix == "cf" && crate::providers::builtin::row_for_node(&node).is_some() {
+        return fetch_cloudflare_models(&client, &base_url, key.as_deref()).await;
+    }
+    let url = router_providers::endpoint(&base_url, "models");
     let mut request = client.get(&url).timeout(std::time::Duration::from_secs(15));
     if node.node_type == "anthropic-compatible" {
         request = request.header("anthropic-version", "2023-06-01");
@@ -589,21 +657,26 @@ async fn fetch_custom_models_inner(
     }
     // Error strings name the prefix only: a wreq error would
     // embed the base URL, which is operator-private.
-    let response = request
-        .send()
-        .await
-        .map_err(|_| format!("{} models listing fetch failed", node.prefix))?;
+    let Ok(response) = request.send().await else {
+        // GLM static fallback covers a listing that
+        // never answers, not just a bad body.
+        if let Some(models) = static_fallback_models(&node) {
+            return Ok(models);
+        }
+        return Err(format!("{} models listing fetch failed", node.prefix));
+    };
     let status = i64::from(response.status().as_u16());
     let body = response
         .text()
         .await
         .map_err(|_| format!("{} models listing body failed", node.prefix))?;
     let prefix = node.prefix.clone();
-    let mut models = tokio::task::spawn_blocking(move || {
+    let parsed = tokio::task::spawn_blocking(move || {
         router_providers::models_sync::parse_generic_listing(status, &body, &prefix)
     })
     .await
-    .map_err(|_| format!("{} models listing parse task failed", node.prefix))??;
+    .map_err(|_| format!("{} models listing parse task failed", node.prefix))?;
+    let mut models = glm_intersect(&node, parsed)?;
     // Built-in id normalization (Google lists
     // `models/gemini-…`, chat takes the bare id), then
     // dedupe on the normalized spelling.
@@ -613,18 +686,152 @@ async fn fetch_custom_models_inner(
             model.name.clone_from(&model.id);
         }
     }
+    merge_gemini_details(&client, &node, key.as_deref(), &mut models).await;
     let mut seen = std::collections::BTreeSet::new();
     models.retain(|model| seen.insert(model.id.clone()));
+    let builtin_row = crate::providers::builtin::row_for_node(&node);
     for model in &mut models {
         // Id normalization can expose a `:free` suffix the
-        // raw listing id hid; never mark those paid. Other
-        // rows keep the parser's listing-evidence flag.
-        if model.id.ends_with(":free") {
-            model.paid = false;
-        }
+        // raw listing id hid; never mark those paid, and
+        // the keyless-local lane is never paid (colon ids
+        // stay byte-exact). Other rows keep the parser's
+        // listing-evidence flag.
+        model.paid =
+            crate::providers::builtin::synced_model_paid(builtin_row, &model.id, model.paid);
         if node.node_type == "custom-embedding" {
             model.kind = "embedding".to_string();
         }
+    }
+    Ok(models)
+}
+
+/// Gemini details: the OpenAI-compat listing carries
+/// ids only; native `/v1beta/models` carries token
+/// limits + display names. Best-effort merge, compat
+/// list wins on failure.
+async fn merge_gemini_details(
+    client: &wreq::Client,
+    node: &crate::providers::Node,
+    key: Option<&str>,
+    models: &mut [ModelDef],
+) {
+    if node.prefix != "gemini" || !node.base_url.contains("generativelanguage.googleapis.com") {
+        return;
+    }
+    let Some(key) = key else { return };
+    let native_url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
+    if let Ok(response) = client
+        .get(native_url)
+        .header("x-goog-api-key", key)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        && response.status().is_success()
+        && let Ok(native_body) = response.text().await
+    {
+        router_providers::models_sync::merge_gemini_native_details(models, &native_body);
+    }
+}
+
+/// Static fallback rows for a built-in node with a
+/// static set (GLM plan models), else `None`.
+fn static_fallback_models(node: &crate::providers::Node) -> Option<Vec<ModelDef>> {
+    crate::providers::builtin::row_for_node(node)
+        .filter(|row| !row.static_models.is_empty())
+        .map(crate::providers::builtin::static_model_defs)
+}
+
+/// GLM Coding Plan: only the three plan-callable
+/// models may publish. A listing that answers is
+/// intersected with the static set (plan caps win); a
+/// listing that fails, or intersects empty, falls
+/// back to the static set instead of erroring sync.
+/// Other nodes pass the parse result through.
+fn glm_intersect(
+    node: &crate::providers::Node,
+    parsed: Result<Vec<ModelDef>, String>,
+) -> Result<Vec<ModelDef>, String> {
+    let Some(row) =
+        crate::providers::builtin::row_for_node(node).filter(|row| !row.static_models.is_empty())
+    else {
+        return parsed;
+    };
+    let Ok(mut models) = parsed else {
+        return Ok(crate::providers::builtin::static_model_defs(row));
+    };
+    models.retain(|model| {
+        row.static_models
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&model.id))
+    });
+    if models.is_empty() {
+        return Ok(crate::providers::builtin::static_model_defs(row));
+    }
+    for model in &mut models {
+        if let Some(static_row) = crate::providers::builtin::static_model_defs(row)
+            .into_iter()
+            .find(|candidate| candidate.id.eq_ignore_ascii_case(&model.id))
+        {
+            model.id = static_row.id;
+            model.reasoning = true;
+            model.paid = true;
+            model.context_window = static_row.context_window;
+            model.input = static_row.input;
+        }
+    }
+    Ok(models)
+}
+
+/// Cloudflare Workers AI model sync: the official
+/// `GET …/ai/models/search` listing, task-filtered,
+/// at most 5 pages of 100 (bounded even if the
+/// listing claims more), intersected with the
+/// curated free-allocation allowlist by the parser.
+/// Error strings name the prefix only — the URL
+/// carries the account id.
+async fn fetch_cloudflare_models(
+    client: &wreq::Client,
+    base_url: &str,
+    key: Option<&str>,
+) -> Result<Vec<ModelDef>, String> {
+    const MAX_PAGES: i64 = 5;
+    let ai_base = base_url.strip_suffix("/v1").unwrap_or(base_url);
+    let mut models: Vec<ModelDef> = Vec::new();
+    let mut page = 1i64;
+    loop {
+        let url =
+            format!("{ai_base}/models/search?task=Text%20Generation&per_page=100&page={page}");
+        let mut request = client.get(&url).timeout(std::time::Duration::from_secs(15));
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| "cf models listing fetch failed".to_string())?;
+        let status = i64::from(response.status().as_u16());
+        let body = response
+            .text()
+            .await
+            .map_err(|_| "cf models listing body failed".to_string())?;
+        let (page_models, total_pages) = tokio::task::spawn_blocking(move || {
+            router_providers::models_sync::parse_cloudflare_search(status, &body)
+        })
+        .await
+        .map_err(|_| "cf models listing parse task failed".to_string())??;
+        for model in page_models {
+            if !models.iter().any(|seen| seen.id == model.id) {
+                models.push(model);
+            }
+        }
+        let last = total_pages.map_or(page, |total| total.min(MAX_PAGES));
+        if page >= last {
+            break;
+        }
+        page += 1;
+    }
+    if models.is_empty() {
+        return Err("cf models listing has no text-generation models".to_string());
     }
     Ok(models)
 }

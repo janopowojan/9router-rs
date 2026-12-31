@@ -170,6 +170,104 @@ pub(crate) fn body_stream_flag(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `/v1/models` published id: Zen/Kilo carry their
+/// provider prefix (`oc/<bare>`, `kc/<bare>`, Harry
+/// 2026-12-30 — omp showed `9router/hy4-flash`, exact
+/// spelling is `9router/oc/hy4-flash`); every other
+/// source already publishes prefixed (`kr/`, `ag/`,
+/// custom `{prefix}/`) or bare, unchanged. Routing
+/// already resolves `oc/`/`kc/` lane-scoped
+/// (`resolve_entry`), bare spellings still resolve.
+fn published_model_id(model: &ModelDef) -> String {
+    let prefix = match model.source.as_str() {
+        "zen" => Some("oc"),
+        "kilo" => Some("kc"),
+        _ => None,
+    };
+    match prefix {
+        Some(prefix) if !model.id.starts_with(&format!("{prefix}/")) => {
+            format!("{prefix}/{}", model.id)
+        }
+        _ => model.id.clone(),
+    }
+}
+
+/// One combo's `/v1/models` row: same omp discovery
+/// shape as model rows (Harry 2026-12-30: combos not
+/// recognized in omp — the combo row lacked
+/// reasoning/architecture/limits/`top_provider`/
+/// thinking ladder model rows carry, and an
+/// unresolvable combo lacked even context/output).
+/// Caps/limits aggregate narrowest leaf; floor
+/// 128k/4k when no leaf resolves. Pricing inherits
+/// from the first leaf, as in Go.
+fn combo_model_row(
+    models: &[ModelDef],
+    combos: &[router_core::config_store::Combo],
+    combo: &router_core::config_store::Combo,
+    user: &router_core::pricing::UserPricing,
+    synced: &router_core::pricing::SyncedPricing,
+) -> Value {
+    // Same omp discovery shape as model rows (Harry
+    // 2026-12-30: combos not recognized in omp — the
+    // combo row lacked reasoning/architecture/limits/
+    // top_provider/thinking ladder model rows carry,
+    // and an unresolvable/empty combo lacked even
+    // context/output). Caps/limits aggregate narrowest
+    // leaf; floor 128k/4k when no leaf resolves.
+    let (caps, context, output) =
+        crate::dashboard::models::combo_capabilities_value(models, combos, combo, synced)
+            .unwrap_or_else(|| {
+                (
+                    crate::dashboard::models::detected_caps_value(None, synced),
+                    128_000,
+                    4_096,
+                )
+            });
+    let reasoning = caps["reasoning"].as_bool().unwrap_or(false);
+    let mut input_modalities = vec!["text"];
+    if caps["vision"].as_bool().unwrap_or(false) {
+        input_modalities.push("image");
+    }
+    if caps["audioInput"].as_bool().unwrap_or(false) {
+        input_modalities.push("audio");
+    }
+    let mut object = json!({
+        "id": router_core::config_store::combo_id(&combo.name),
+        "object": "model",
+        "created": 0,
+        "owned_by": "combo",
+        "name": combo.name,
+        "display_name": combo.name,
+        "supported_endpoint_types": ["openai", "anthropic"],
+        "reasoning": reasoning,
+        "architecture": {
+            "input_modalities": input_modalities,
+            "output_modalities": ["text"],
+        },
+        "capabilities": caps,
+        "context_length": context,
+        "max_completion_tokens": output,
+        "limits": {
+            "max_input_tokens": context.saturating_sub(output),
+            "max_output_tokens": output,
+        },
+        "top_provider": { "max_completion_tokens": output },
+    });
+    if reasoning {
+        object["thinking_levels"] = json!(["none", "low", "medium", "high", "xhigh", "max"]);
+        object["supported_reasoning_levels"] =
+            json!(["none", "low", "medium", "high", "xhigh", "max"]);
+        object["default_reasoning_level"] = json!("medium");
+    }
+    if let Some(pricing) =
+        crate::dashboard::models::combo_pricing_value(models, combos, combo, user, synced)
+    {
+        object["pricing"] = pricing;
+    }
+    object
+}
+
 pub(crate) async fn models(req: HttpRequest, State(state): State) -> Response {
     let identity = match authenticate(&state, &req, AuthLane::OpenAi, false) {
         Ok(identity) => identity,
@@ -192,23 +290,51 @@ pub(crate) async fn models(req: HttpRequest, State(state): State) -> Response {
     let synced = synced_snapshot(&state);
     let mut data: Vec<Value> = models
         .iter()
-        .filter(|m| m.kind != "systemone" && allowed(&m.id) && !model_disabled(&raw, m))
+        .filter(|m| {
+            m.kind != "systemone"
+                && (allowed(&m.id) || allowed(&published_model_id(m)))
+                && !model_disabled(&raw, m)
+        })
         .map(|m| {
             // Go /v1/models entry: capabilities +
             // context_length/max_completion_tokens mirrors,
             // synced snapshot overlaid fill-only.
             let (caps, context, output) =
                 crate::dashboard::models::model_capabilities_value(m, &synced);
+            // omp (oh-my-pi) discovery fields: name/
+            // display_name, supported_endpoint_types for
+            // `discovery.type: proxy`, reasoning ladder,
+            // architecture modalities, limits pair. Both
+            // wires are served for every published model.
+            let name = if m.name.is_empty() { &m.id } else { &m.name };
             let mut object = json!({
-                "id": m.id,
+                "id": published_model_id(m),
                 "object": "model",
+                "created": 0,
                 "owned_by": m.source,
+                "name": name,
+                "display_name": name,
+                "supported_endpoint_types": ["openai", "anthropic"],
+                "reasoning": m.reasoning,
+                "architecture": {
+                    "input_modalities": m.input,
+                    "output_modalities": ["text"],
+                },
                 "capabilities": caps,
                 "context_length": context,
                 "max_completion_tokens": output,
+                "limits": {
+                    "max_input_tokens": context.saturating_sub(output),
+                    "max_output_tokens": output,
+                },
+                "top_provider": { "max_completion_tokens": output },
             });
             if m.reasoning {
-                object["thinking_levels"] = json!(["none", "low", "medium", "high"]);
+                object["thinking_levels"] =
+                    json!(["none", "low", "medium", "high", "xhigh", "max"]);
+                object["supported_reasoning_levels"] =
+                    json!(["none", "low", "medium", "high", "xhigh", "max"]);
+                object["default_reasoning_level"] = json!("medium");
             }
             if let Some(pricing) = crate::dashboard::models::model_pricing_value(
                 &router_core::pricing::canonical_provider(&m.source),
@@ -229,23 +355,7 @@ pub(crate) async fn models(req: HttpRequest, State(state): State) -> Response {
         allowed(&router_core::config_store::combo_id(&combo.name))
             && !disabled_combos.contains(&combo.name)
     }) {
-        let mut object = json!({
-            "id": router_core::config_store::combo_id(&combo.name),
-            "object": "model",
-            "owned_by": "combo",
-        });
-        if let Some((caps, context, output)) =
-            crate::dashboard::models::combo_capabilities_value(&models, &combos, combo, &synced)
-        {
-            object["capabilities"] = caps;
-            object["context_length"] = json!(context);
-            object["max_completion_tokens"] = json!(output);
-        }
-        if let Some(pricing) =
-            crate::dashboard::models::combo_pricing_value(&models, &combos, combo, &user, &synced)
-        {
-            object["pricing"] = pricing;
-        }
+        let object = combo_model_row(&models, &combos, combo, &user, &synced);
         data.push(object);
     }
     Json(json!({ "object": "list", "data": data })).into_response()
@@ -298,6 +408,7 @@ pub(crate) struct RtkSavings {
 pub(crate) struct ActivityLeg {
     pub(crate) model: String,
     pub(crate) upstream: String,
+    pub(crate) connection_id: String,
     pub(crate) input_tokens: i64,
     pub(crate) output_tokens: i64,
     pub(crate) cached_tokens: i64,
@@ -305,6 +416,12 @@ pub(crate) struct ActivityLeg {
     pub(crate) duration_ms: i64,
     pub(crate) status: String,
     pub(crate) status_code: Option<i64>,
+    /// Detailed-log snapshot for this leg: model caps,
+    /// upstream error text, redacted-on-record headers.
+    pub(crate) context_window: Option<i64>,
+    pub(crate) max_output_tokens: Option<i64>,
+    pub(crate) upstream_error: String,
+    pub(crate) response_headers: BTreeMap<String, String>,
 }
 
 /// A buffered upstream reply, before wire translation.
@@ -317,6 +434,9 @@ pub(crate) struct UpstreamReply {
     pub(crate) model_id: String,
     /// Serving upstream id (`zen`/`kilo`), for activity.
     pub(crate) source: String,
+    /// Serving connection/account id when the lane picked
+    /// one (Antigravity/Kiro), for the detailed log.
+    pub(crate) connection_id: String,
     pub(crate) responses_wire: bool,
     pub(crate) extra_activity: Vec<ActivityLeg>,
     /// Post-commit streaming guardrail block: body is the
@@ -338,6 +458,7 @@ pub(crate) struct ForwardError {
     /// empty when resolution never got that far.
     pub(crate) model: String,
     pub(crate) source: String,
+    pub(crate) connection_id: String,
     pub(crate) extra_activity: Box<[ActivityLeg]>,
     /// Outbound guardrail block (451): lanes answer the exact
     /// Go envelope instead of their lane error shape, and the
@@ -371,6 +492,7 @@ pub(crate) fn governance_error(denial: governance::Denial, requested: &str) -> B
             .map_or(0, |secs| i64::try_from(secs).unwrap_or(0) * 1000),
         model: requested.to_string(),
         source: String::new(),
+        connection_id: String::new(),
         extra_activity: Box::default(),
         guardrail_blocked: false,
         guardrail_stream_precommit: false,
@@ -439,6 +561,7 @@ pub(crate) fn forward_error(status: i64, message: String) -> Box<ForwardError> {
         retry_after_ms: 0,
         model: String::new(),
         source: String::new(),
+        connection_id: String::new(),
         extra_activity: Box::default(),
         guardrail_blocked: false,
         guardrail_stream_precommit: false,
@@ -471,6 +594,7 @@ pub(crate) fn guardrail_block_error(
     error.typ = "guardrail_error".to_string();
     error.model.clone_from(&reply.model_id);
     error.source.clone_from(&reply.source);
+    error.connection_id.clone_from(&reply.connection_id);
     error.extra_activity = std::mem::take(&mut reply.extra_activity).into_boxed_slice();
     error.guardrail_blocked = true;
     error.guardrail_stream_precommit = stream_precommit;

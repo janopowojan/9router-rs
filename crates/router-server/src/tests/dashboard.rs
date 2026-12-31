@@ -33,8 +33,8 @@ async fn reads_settings_connections(config: &Config) {
     let (status, view) = reads_get(config, "/api/providers/catalog").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view["sections"][0]["key"], json!("free")); // Free/API/OAuth order
-    assert_eq!(view["sections"][2]["key"], json!("oauth")); // kiro+antigravity
-    assert_eq!(view["sections"][2]["count"], json!(2));
+    assert_eq!(view["sections"][2]["key"], json!("oauth")); // kiro+antigravity+qoder+copilot
+    assert_eq!(view["sections"][2]["count"], json!(4));
 
     let (status, view) = reads_get(config, "/api/providers/client?pageSize=1&page=5").await;
     assert_eq!(status, StatusCode::OK);
@@ -458,6 +458,15 @@ async fn enforcement_header_keys(config: &Config, secret: &str) {
             .to_request();
         let response = actix_web::test::call_service(&app, request).await;
         assert_eq!(response.status(), StatusCode::OK, "{name}");
+        // omp discovery shape: data[].id + endpoint types.
+        let text =
+            String::from_utf8(actix_web::test::read_body(response).await.to_vec()).expect("utf8");
+        assert!(text.contains(r#""object":"list""#), "{text}");
+        assert!(
+            text.contains(r#""supported_endpoint_types":["openai","anthropic"]"#),
+            "{text}"
+        );
+        assert!(text.contains(r#""owned_by":"#), "{text}");
     }
 }
 
@@ -568,5 +577,74 @@ async fn corrupt_keys_db_fails_closed() {
     }
     let (status, _) = call(&config, "GET", "/health", None).await;
     assert_eq!(status, StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Harry 2026-12-30: omp combos not recognized and
+/// `/v1/models` bare Zen/Kilo ids (`9router/hy4-flash`
+/// instead of exact `9router/oc/hy4-flash`). Zen/Kilo
+/// publish `oc/`/`kc/` only; combo rows carry the full
+/// omp discovery shape (reasoning/architecture/limits/
+/// `top_provider`/thinking ladder, caps narrowest leaf).
+#[tokio::test]
+async fn v1_models_oc_kc_prefix_and_combo_omp_shape() {
+    let dir = std::env::temp_dir().join(format!("v1-models-omp-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config_text = br#"{"combos":[{"name":"fast","models":["oc/big-pickle"]},
+                      {"name":"empty","models":["no-such-model"]}]}"#;
+    std::fs::write(dir.join("config.json"), config_text).expect("seed config");
+    let (stored, invalid) = router_core::config_store::load_from_bytes(Some(config_text));
+    assert!(!invalid);
+    let config = Config {
+        data_dir: dir.clone(),
+        stored,
+        ..Config::default()
+    };
+    let (status, text) = call(&config, "GET", "/v1/models", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let view: Value = serde_json::from_str(&text).expect("json body");
+    let data = view["data"].as_array().expect("data array");
+    let ids: Vec<&str> = data.iter().filter_map(|row| row["id"].as_str()).collect();
+    // Zen prefixed, bare spelling gone.
+    assert!(ids.contains(&"oc/big-pickle"), "{ids:?}");
+    assert!(!ids.contains(&"big-pickle"), "{ids:?}");
+    // Kilo static fallback prefixed kc/ when present;
+    // no bare kilo-auto/free, no double prefix anywhere.
+    assert!(!ids.contains(&"kilo-auto/free"), "{ids:?}");
+    assert!(
+        ids.iter()
+            .all(|id| !id.starts_with("oc/oc/") && !id.starts_with("kc/kc/")),
+        "{ids:?}"
+    );
+    // Combo row: full omp discovery shape.
+    let combo = data
+        .iter()
+        .find(|row| row["id"] == "combo/fast")
+        .expect("combo/fast row");
+    assert_eq!(combo["owned_by"], json!("combo"));
+    assert!(combo["reasoning"].is_boolean(), "{combo}");
+    assert_eq!(combo["architecture"]["output_modalities"], json!(["text"]));
+    assert!(combo["context_length"].as_i64().unwrap_or(0) > 0, "{combo}");
+    assert!(
+        combo["max_completion_tokens"].as_i64().unwrap_or(0) > 0,
+        "{combo}"
+    );
+    assert_eq!(
+        combo["limits"]["max_output_tokens"],
+        combo["max_completion_tokens"]
+    );
+    assert_eq!(
+        combo["top_provider"]["max_completion_tokens"],
+        combo["max_completion_tokens"]
+    );
+    assert!(combo["capabilities"].is_object(), "{combo}");
+    // Empty combo still recognized: floor caps/limits.
+    let empty = data
+        .iter()
+        .find(|row| row["id"] == "combo/empty")
+        .expect("combo/empty row");
+    assert_eq!(empty["context_length"], json!(128_000));
+    assert_eq!(empty["max_completion_tokens"], json!(4_096));
     let _ = std::fs::remove_dir_all(&dir);
 }

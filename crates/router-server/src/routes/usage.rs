@@ -31,6 +31,13 @@ pub(crate) fn activity_snapshot(
     )
 }
 
+fn detail_snapshot(state: &AppState) -> Vec<activity::Event> {
+    state
+        .activity
+        .lock()
+        .map_or_else(|_| Vec::new(), |store| store.get_detail_events())
+}
+
 pub(crate) async fn api_usage_stats(State(state): State, uri: Uri) -> Json<Value> {
     let now = now_ms();
     let (events, in_flight) = activity_snapshot(&state, now);
@@ -88,15 +95,24 @@ pub(crate) async fn api_usage_api_keys(State(state): State, uri: Uri) -> Json<Va
 
 pub(crate) async fn api_request_details(State(state): State, uri: Uri) -> Json<Value> {
     let now = now_ms();
-    let (events, _) = activity_snapshot(&state, now);
+    // Retained detail rows only: the ledger is never
+    // auto-pruned, so listing it kept the total above the
+    // maxRequestRecords cap forever.
+    let events = detail_snapshot(&state);
     let limit = query_opt(uri.query(), "limit");
     let offset = query_opt(uri.query(), "offset");
     let period = dashboard::query_get(uri.query(), "period");
-    Json(crate::dashboard::usage::request_details_view(
+    let q = dashboard::query_get(uri.query(), "q");
+    let status = dashboard::query_get(uri.query(), "status");
+    Json(crate::dashboard::usage::request_details_filtered(
         &events,
-        limit.as_deref(),
-        offset.as_deref(),
-        &period,
+        &crate::dashboard::usage::DetailsQuery {
+            limit: limit.as_deref(),
+            offset: offset.as_deref(),
+            period: &period,
+            q: &q,
+            status: &status,
+        },
         now,
         &activity::Tz::local(),
     ))
@@ -104,7 +120,7 @@ pub(crate) async fn api_request_details(State(state): State, uri: Uri) -> Json<V
 
 pub(crate) async fn api_request_detail(State(state): State, path: web::Path<String>) -> Response {
     let id = path.into_inner();
-    let (events, _) = activity_snapshot(&state, now_ms());
+    let events = detail_snapshot(&state);
     let (status, view) = crate::dashboard::usage::request_detail_view(&events, &id);
     reply_response(
         status,
@@ -126,7 +142,7 @@ pub(crate) async fn api_connection_usage(State(state): State, path: web::Path<St
     });
     let live = match provider.as_deref() {
         Some("kiro") => Some(crate::kiro::usage_for(&state, Some(&connection_id)).await),
-        Some("antigravity") => {
+        Some("antigravity-cli" | "antigravity") => {
             Some(crate::antigravity::usage_for(&state, Some(&connection_id)).await)
         }
         _ => None,
@@ -145,7 +161,42 @@ pub(crate) async fn api_connection_usage(State(state): State, path: web::Path<St
             view.to_string().into_bytes(),
         );
     }
-    let (status, view) = crate::dashboard::usage::connection_usage_view(&connection_id);
+    // PKCE connections (claude/codex/xai/gitlab) have no
+    // quota fetcher yet, but a usage read is their live
+    // caller pre-inference-lanes: refresh when due and
+    // backfill email, both best-effort (cooldown/throttle
+    // inside keep polls from hammering upstreams) and
+    // never failing the usage view.
+    if provider.as_deref().is_some_and(crate::oauth::ack_required) {
+        let creds = state.providers.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|store| store.oauth_credentials(&connection_id).ok().flatten())
+        });
+        if let Some(creds) = creds {
+            // On refresh failure/cooldown the stored
+            // token stands; backfill still tries it.
+            let fallback = creds.clone();
+            let creds = crate::oauth::ensure_fresh(&state, creds, false)
+                .await
+                .unwrap_or(fallback);
+            let _ = crate::oauth::backfill_email(&state, &creds).await;
+        }
+    }
+    let window = match connection_id.as_str() {
+        "opencode" | "kilocode" => {
+            let lane = if connection_id == "opencode" {
+                "zen"
+            } else {
+                "kilo"
+            };
+            let burnt_minutes = crate::fresh_stored(&state).warp.burnt_minutes;
+            Some(state.warp.quota_window(lane, burnt_minutes).await)
+        }
+        _ => None,
+    };
+    let (status, view) =
+        crate::dashboard::usage::connection_usage_view_with_window(&connection_id, window.as_ref());
     reply_response(
         status,
         Some("application/json"),
@@ -244,4 +295,19 @@ pub(crate) async fn api_usage_stream(State(state): State) -> Response {
         }
     });
     sse_response(rx)
+}
+
+/// `MiniMax` check-in ledger: no background loop in this build, so the
+/// quota UI poll answers 200 empty instead of 404 spam (Harry logs).
+pub(crate) async fn api_minimax_checkins() -> Json<Value> {
+    Json(serde_json::json!({"checkins": {}}))
+}
+
+pub(crate) async fn api_minimax_checkin_now(path: web::Path<String>) -> Json<Value> {
+    Json(serde_json::json!({
+        "outcome": "ineligible", "credit": 0, "streak": 0,
+        "message": "MiniMax check-in is not available in this build",
+        "provider": "minimax", "account": path.as_str(), "accountId": path.as_str(),
+        "checkedAt": crate::keys::rfc3339_utc(crate::now_ms()),
+    }))
 }

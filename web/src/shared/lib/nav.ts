@@ -36,8 +36,15 @@ export interface NavGroup {
   entries: NavEntry[]
 }
 
-/** Sidebar entries the panel must never hide: the panel lives behind Settings. */
-export const ALWAYS_VISIBLE_NAV_IDS: readonly string[] = ['settings']
+/**
+ * Sidebar entries the panel must never hide: Settings (the panel lives
+ * behind it) and Quota Tracker. Quota shipped force-hidden, so stored
+ * hide lists from that era kept it invisible after the tracker landed
+ * (Harry device 2026-12-30: "Quota track still not shows" with real
+ * Kiro/Antigravity connections); stripping it from every stored list
+ * is the migration, and the panel cannot re-hide a core surface.
+ */
+export const ALWAYS_VISIBLE_NAV_IDS: readonly string[] = ['settings', 'quota', 'usage-details']
 
 /** The Plans entry, shared with NAV_GROUPS and the Settings toggle. */
 const PLANS_LINK: NavLink = { kind: 'link', id: 'plans', label: 'Plans', icon: 'workspace_premium' }
@@ -149,6 +156,7 @@ export const NAV_GROUPS: NavGroup[] = [
       // an operator reaches for after everything else, and Settings is the one
       // entry that must never disappear — so it is the final row, out of the
       // way of the delete/arrange gestures above it.
+      { kind: 'link', id: 'usage-details', label: 'Request Logs', icon: 'receipt_long' },
       { kind: 'link', id: 'console-log', label: 'Console Log', icon: 'terminal' },
       { kind: 'link', id: 'settings', label: 'Settings', icon: 'settings' },
     ],
@@ -229,8 +237,17 @@ export const NAV_PRESETS: NavPresetDef[] = [
   {
     id: 'super-lite',
     label: 'Super Lite',
-    hint: 'Endpoint & Key, Providers, Combos, Usage, Settings, Security',
-    visible: ['endpoint', 'connections', 'combos', 'analytics', 'settings', 'security'],
+    hint: 'Endpoint & Key, Providers, Combos, Usage, Request Logs, Quota Tracker, Settings, Security',
+    visible: [
+      'endpoint',
+      'connections',
+      'combos',
+      'analytics',
+      'usage-details',
+      'quota',
+      'settings',
+      'security',
+    ],
   },
 ]
 

@@ -15,9 +15,6 @@ export interface WarpOptions {
   registrationCooldownMinutes: number
   transport: string
   endpoint: string
-  region: string
-  regionStrict: boolean
-  countries: string[]
   idleMinutes: number
   maxConcurrent: number
   forceRegistration: boolean
@@ -36,12 +33,6 @@ export interface WarpStatus {
     region: string
     coloRegion: string
     coloCountry: string
-    preferredRegion: string
-    regionMatch: boolean
-    preferredCountry: string
-    nextCountry: string
-    countryMatch: boolean
-    countryReason: string
     warpOn: boolean
     transport: string
     endpoint: string
@@ -52,10 +43,47 @@ export interface WarpStatus {
   } | null
   sparesReady: number
   poolReady: number
-  currentCountry: string
-  nextCountry: string
+  benchReady?: number
+  bench?: Array<{
+    rank: number
+    score: number
+    colo: string
+    coloRegion: string
+    transport: string
+    poolIndex: number
+    handshakeMs: number
+    ageSeconds: number
+  }>
+  keypoolReady?: number
+  keypool?: Array<{
+    rank: number
+    poolIndex: number
+    score: number
+    successes: number
+    failures: number
+    latencyEwmaMs: number
+    cooldownSeconds: number
+  }>
+  autoHops?: {
+    maxHops: number
+    deadlineSeconds: number
+    benchReady: number
+    keypoolReady: number
+  }
   bestColo: string
   bestRegion: string
+  bestRegionSource?: string
+  quotaWindows?: Record<
+    string,
+    {
+      provider: string
+      scope: string
+      windowSeconds: number
+      burntCount: number
+      nextResetUnix: number
+      resetInSeconds: number
+    }
+  >
   quotaResetUnix: number
   quotaResetInSeconds: number
   lastEgress: { ip: string; country: string; colo: string; transport: string }
@@ -67,8 +95,18 @@ export interface WarpStatus {
     burntEgresses: number
   }
   registrationCooldownUntilUnix: number
+  cooldownQueue?: Array<{
+    rank: number
+    score: number
+    provider?: string
+    kind: string
+    value: string
+    expiresUnix: number
+    expiresInSeconds: number
+  }>
   burnt?: Array<{
     key: string
+    provider?: string
     kind: string
     value: string
     burntAtUnix: number
@@ -87,24 +125,148 @@ export function burntCountdown(expiresUnix: number, nowSeconds: number): string 
 }
 
 /** Full warp object for settings PATCH (server replaces warp whole, then normalizes/clamps). */
+/** Broken manual override (Harry SIN cert loop) heals to automatic. */
+export function clearBrokenWarpEndpoint(endpoint: string): string {
+  const text = endpoint.trim()
+  return text === '162.159.198.2' || text === '162.159.198.2:443' ? '' : text
+}
+
+/** Zero-config headline state for the automatic panel. */
+export function automaticWarpState(status: WarpStatus | null): string {
+  if (!status) return 'Automatic · checking'
+  if (!status.enabled) return 'Automatic · off'
+  if (status.building) return 'Automatic · building tunnel'
+  if (status.active) return 'Automatic · connected'
+  if (status.lastError) return 'Automatic · recovering'
+  return 'Automatic · idle (starts on first Zen/Kilo request)'
+}
+
+export interface CooldownRow {
+  rank: number
+  provider: string
+  kind: string
+  value: string
+  expiresUnix: number
+}
+
+/** Cooldown queue rows, shortest countdown first, bounded for render. */
+export function cooldownQueueRows(status: WarpStatus | null, limit = 8): CooldownRow[] {
+  const source = status?.cooldownQueue?.length ? status.cooldownQueue : (status?.burnt ?? [])
+  return [...source]
+    .sort((a, b) => a.expiresUnix - b.expiresUnix)
+    .slice(0, limit)
+    .map((entry, index) => ({
+      rank: index + 1,
+      provider: entry.provider ?? '',
+      kind: entry.kind,
+      value: entry.value,
+      expiresUnix: entry.expiresUnix,
+    }))
+}
+
+/** One selectable Warp provider lane (combo-picker style). */
+export interface WarpLaneOption {
+  /** Lane slug stored in warp.lanes (= model source). */
+  id: string
+  label: string
+  group: string
+  hint: string
+}
+
+/**
+ * Providers whose send path actually dials through Warp
+ * today: zen/kilo lanes, custom-node prefixes
+ * (gemini/tokenharbor materialize as custom nodes), and
+ * Kiro/Antigravity inference only (auth/sync/usage stay
+ * direct; their 429 is account quota, never rotated).
+ */
+export const BUILTIN_WARP_LANES: WarpLaneOption[] = [
+  { id: 'zen', label: 'OpenCode Zen', group: 'Free', hint: 'oc/ free lane · UTC-day/IP' },
+  { id: 'kilo', label: 'Kilo Code', group: 'Free', hint: 'kc/ free lane · UTC-day/IP' },
+  { id: 'gemini', label: 'Google Gemini API', group: 'API Key', hint: 'gemini/ models' },
+  { id: 'tokenharbor', label: 'TokenHarbor', group: 'API Key', hint: 'tokenharbor/ models' },
+  { id: 'kiro', label: 'Kiro', group: 'Auth', hint: 'kr/ models · inference only' },
+  {
+    id: 'antigravity-cli',
+    label: 'Antigravity',
+    group: 'Auth',
+    hint: 'agy/ models · inference only',
+  },
+]
+
+/**
+ * Selector options: built-ins, then custom provider
+ * nodes by prefix, then any saved lane with no matching
+ * provider (preserved, never silently dropped).
+ */
+export function warpLaneOptions(
+  nodes: Array<{ name?: string; prefix?: string }>,
+  selected: string[]
+): WarpLaneOption[] {
+  const options = [...BUILTIN_WARP_LANES]
+  const seen = new Set(options.map((option) => option.id))
+  for (const node of nodes) {
+    const prefix = (node.prefix ?? '').trim().toLowerCase()
+    if (!prefix || seen.has(prefix)) continue
+    seen.add(prefix)
+    options.push({
+      id: prefix,
+      label: node.name?.trim() || prefix,
+      group: 'Custom providers',
+      hint: `${prefix}/ models`,
+    })
+  }
+  for (const lane of selected) {
+    const raw = lane.trim().toLowerCase()
+    const id =
+      raw === 'ag' || raw === 'agy' || raw === 'antigravity'
+        ? 'antigravity-cli'
+        : raw === 'kr'
+          ? 'kiro'
+          : raw
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    options.push({ id, label: id, group: 'Saved lanes', hint: 'no matching provider found' })
+  }
+  return options
+}
+
+/** Combo-picker style search over label/id/group/hint. */
+export function filterWarpLaneOptions(options: WarpLaneOption[], query: string): WarpLaneOption[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return options
+  return options.filter((option) =>
+    `${option.label} ${option.id} ${option.group} ${option.hint}`.toLowerCase().includes(needle)
+  )
+}
+
+/** Toggle one lane, preserving selection order. */
+export function toggleWarpLane(selected: string[], lane: string): string[] {
+  const id = lane.trim().toLowerCase()
+  return selected.includes(id) ? selected.filter((entry) => entry !== id) : [...selected, id]
+}
+
 export function warpSettingsPayload(
   enabled: boolean,
   options: WarpOptions,
-  lanesText: string,
-  countriesText = ''
+  lanes: string | string[]
 ) {
+  const laneList = (Array.isArray(lanes) ? lanes : lanes.split(','))
+    .map((lane) => lane.trim().toLowerCase())
+    .map((lane) =>
+      lane === 'kr'
+        ? 'kiro'
+        : lane === 'ag' || lane === 'agy' || lane === 'antigravity'
+          ? 'antigravity-cli'
+          : lane
+    )
+    .filter(Boolean)
   return {
     warp: {
       ...options,
+      endpoint: clearBrokenWarpEndpoint(options.endpoint),
       enabled,
-      lanes: lanesText
-        .split(',')
-        .map((lane) => lane.trim().toLowerCase())
-        .filter(Boolean),
-      countries: countriesText
-        .split(',')
-        .map((code) => code.trim().toUpperCase())
-        .filter(Boolean),
+      lanes: [...new Set(laneList)],
     },
   }
 }
@@ -115,4 +277,26 @@ export function warpHeadline(status: WarpStatus | null): string {
   if (!status.active) return 'enabled · idle (starts on first lane request)'
   const a = status.active
   return `${a.egressIp} · ${a.region || a.country || '—'} · ${a.transport}${a.warpOn ? ' · warp=on' : ''}`
+}
+
+/** Automatic bench/keypool/auto-hops headline (no stored IPs). */
+export function benchKeypoolLabel(status: WarpStatus | null): string {
+  const bench = status?.benchReady ?? status?.sparesReady ?? 0
+  const keypool = status?.keypoolReady ?? status?.poolReady ?? 0
+  const hops = status?.autoHops?.maxHops ?? status?.options.maxHops ?? 3
+  const deadline = status?.autoHops?.deadlineSeconds ?? 75
+  return `bench ${bench} ready · keypool ${keypool} registrations · auto-hops up to ${hops} in ${deadline}s until 200`
+}
+
+/** Per-provider UTC-day per-IP cooldown label (zen/kilo separate). */
+export function quotaWindowLabel(
+  status: WarpStatus | null,
+  provider: 'zen' | 'kilo',
+  nowSeconds: number
+): string {
+  const window = status?.quotaWindows?.[provider]
+  if (!window || window.burntCount === 0 || window.nextResetUnix <= nowSeconds) {
+    return `${provider} UTC-day/IP · no cooldown`
+  }
+  return `${provider} UTC-day/IP · ${window.burntCount} burnt · resets in ${burntCountdown(window.nextResetUnix, nowSeconds)}`
 }

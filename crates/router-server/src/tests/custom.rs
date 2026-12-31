@@ -264,6 +264,171 @@ async fn custom_synced_models_listing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression (Harry device probe PASS=56 FAIL=1,
+/// harbor-models-provider): the provider-models envelope
+/// reported `tokenharbor` before a connection existed
+/// but flipped to the internal node id
+/// `openai-compatible-chat-tokenharbor` once the first
+/// connection seeded the built-in node. Public provider
+/// identity must stay the catalog id across seeding —
+/// provider-models, caps, and route-check alike — while
+/// custom nodes keep their node id (asserted above).
+#[tokio::test]
+async fn builtin_provider_envelope_canonical_after_connect() {
+    let dir = std::env::temp_dir().join(format!(
+        "builtin-envelope-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    // Seeded config: fresh dir would seed dashboard login.
+    std::fs::write(dir.join("config.json"), "{}").expect("seed config");
+    let config = Config {
+        data_dir: dir.clone(),
+        vault: router_core::vault::Vault::new([7u8; 32]),
+        ..Config::default()
+    };
+    let state = build_state(&config);
+    let get = |uri: &'static str| {
+        let state = state.clone();
+        async move { call_state(&state, TestCall::get(uri, None, LO)).await }
+    };
+    // Before seeding: catalog id, empty list.
+    let (status, text, _) = get("/api/providers/tokenharbor/models").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(parse(&text)["provider"], "tokenharbor", "{text}");
+    // Seed both built-ins straight through the store (the
+    // HTTP create path would spawn a background sync).
+    {
+        let mut guard = state.providers.lock().expect("providers lock");
+        let store = guard.as_mut().expect("providers store");
+        for (provider, key) in [
+            ("tokenharbor", "thk_live_probe_fake"),
+            ("google", "AIza-probe-fake"),
+        ] {
+            let payload = json!({"provider": provider, "name": "probe", "apiKey": key});
+            store
+                .create_connection(payload.as_object().expect("object"), false, now_ms())
+                .expect("create builtin connection");
+        }
+    }
+    // After seeding: same catalog id, never the node id.
+    for (uri, provider) in [
+        ("/api/providers/tokenharbor/models", "tokenharbor"),
+        ("/api/providers/gemini/models", "gemini"),
+        ("/api/providers/google/models", "gemini"),
+        ("/api/models/caps?provider=tokenharbor", "tokenharbor"),
+        ("/api/models/caps?provider=gemini", "gemini"),
+    ] {
+        let (status, text, _) = get(uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri} {text}");
+        assert_eq!(parse(&text)["provider"], provider, "{uri} {text}");
+        assert!(
+            !text.contains("openai-compatible-chat-"),
+            "{uri} leaks internal node id: {text}"
+        );
+    }
+    let (_, text, _) = get("/api/models/route-check?id=tokenharbor/nope").await;
+    assert_eq!(parse(&text)["provider"], "tokenharbor", "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (Harry device log): provider-models keyed
+/// by an `OAuth` connection id (`kiro-<hash>` /
+/// `antigravity-<hash>`, the picker/import shape) 501'd
+/// into the Zen/Kilo-free gap for every account, and
+/// connection create 501'd for prefix / builtin node-id
+/// provider spellings and `apiKey` authType casing.
+#[tokio::test]
+async fn oauth_connection_models_and_create_spellings() {
+    let dir = std::env::temp_dir().join(format!(
+        "oauth-conn-models-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join("config.json"), "{}").expect("seed config");
+    let config = Config {
+        data_dir: dir.clone(),
+        vault: router_core::vault::Vault::new([7u8; 32]),
+        ..Config::default()
+    };
+    let state = build_state(&config);
+    let mut conn_ids = Vec::new();
+    {
+        let mut guard = state.providers.lock().expect("providers lock");
+        let store = guard.as_mut().expect("providers store");
+        // Legacy `antigravity` seed row heals to the
+        // canonical `antigravity-cli` provider id.
+        for (provider, prefix, expected) in [
+            ("kiro", "kiro-", "kiro"),
+            ("antigravity", "antigravity-", "antigravity-cli"),
+        ] {
+            let id = store
+                .import_oauth(
+                    &crate::providers::oauth::OAuthImport {
+                        id_prefix: prefix,
+                        provider,
+                        auth_type: "oauth",
+                        name: "probe",
+                        access: "access-probe-fake-123456",
+                        refresh: "",
+                        email: "probe@example.com",
+                        machine_id: "",
+                        expires_at_ms: 0,
+                        data: "",
+                    },
+                    now_ms(),
+                )
+                .expect("seed oauth row");
+            assert!(id.starts_with(prefix), "{id}");
+            conn_ids.push((expected, id));
+        }
+        // Custom node for the prefix-spelling create leg.
+        let node = json!({
+            "name": "Mine", "prefix": "mine",
+            "baseUrl": "https://example.com/v1", "urlSuffix": "mine1"
+        });
+        store
+            .create_node(node.as_object().expect("object"), false, now_ms())
+            .expect("seed node");
+    }
+    for (provider, conn_id) in &conn_ids {
+        let uri = format!("/api/providers/{conn_id}/models");
+        let (status, text, _) = call_state(&state, TestCall::get(&uri, None, LO)).await;
+        assert_eq!(status, StatusCode::OK, "{uri} {text}");
+        let view = parse(&text);
+        assert_eq!(view["provider"], *provider, "{text}");
+        assert_eq!(view["connectionId"], conn_id.as_str(), "{text}");
+        assert!(view["models"].is_array(), "{text}");
+        assert!(view["sync"].is_object(), "{text}");
+    }
+    // Stale OAuth connection id: named 404, never 501.
+    let (status, text, _) = call_state(
+        &state,
+        TestCall::get("/api/providers/kiro-000000000000/models", None, LO),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+    // Create spellings that used to 501: custom prefix,
+    // builtin internal node id (unseeded), apiKey casing.
+    for body in [
+        r#"{"provider":"mine","authType":"apiKey","name":"by-prefix","apiKey":"sk-probe-1"}"#,
+        r#"{"provider":"openai-compatible-chat-tokenharbor","authType":"apikey","name":"by-node-id","apiKey":"thk_live_probe_fake"}"#,
+        r#"{"provider":"CF","authType":"API-KEY","name":"by-case","apiKey":"cf-probe-fake","accountId":"abcd1234efgh"}"#,
+    ] {
+        let (status, text, _) = call_state(
+            &state,
+            TestCall::new("POST", "/api/connections", Some(body), None, &[], LO),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body} {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn custom_synced_settings_prune_and_delete() {
     let (dir, state, node_id, _conn_id) = seed_custom_synced("prune");
@@ -674,5 +839,623 @@ async fn sync_lane_waits_for_in_flight_sync() {
         .expect_err("unknown lane still errors after waiting");
     assert_eq!(error, "unknown provider: nope");
     assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Drip stub upstream: chunked SSE, one frame every
+/// 400ms, recording when each frame left and when the
+/// upstream completed. Slice-1 timing proof: the
+/// client must see frame 1 long before upstream
+/// completion, chunks spaced, `[DONE]` last.
+type StubMarks = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>>;
+
+fn stub_drip_upstream() -> (String, StubMarks) {
+    stub_drip_frames(vec![
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"one\"},\"finish_reason\":null}]}\n\n".to_string(),
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" two\"},\"finish_reason\":null}]}\n\n".to_string(),
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n".to_string(),
+    ])
+}
+
+fn stub_drip_frames(frames: Vec<String>) -> (String, StubMarks) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("stub bind");
+    let addr = listener.local_addr().expect("stub addr");
+    let marks: StubMarks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = marks.clone();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw);
+            if let Some(split) = text.find("\r\n\r\n") {
+                let length: usize = text[..split]
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                if raw.len() >= split + 4 + length {
+                    break;
+                }
+            }
+        }
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+        );
+        for (index, frame) in frames.iter().enumerate() {
+            let _ = write!(stream, "{:x}\r\n{frame}\r\n", frame.len());
+            let _ = stream.flush();
+            seen.lock().expect("marks lock").push((
+                Box::leak(format!("frame{}", index + 1).into_boxed_str()),
+                std::time::Instant::now(),
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        let _ = write!(stream, "0\r\n\r\n");
+        let _ = stream.flush();
+        seen.lock()
+            .expect("marks lock")
+            .push(("upstream_complete", std::time::Instant::now()));
+    });
+    (format!("http://{addr}/v1"), marks)
+}
+
+/// Collect a response body chunk by chunk, stamping
+/// each chunk's arrival relative to `started`.
+async fn collect_timed_chunks(
+    mut body: actix_web::body::BoxBody,
+    started: std::time::Instant,
+) -> Vec<(std::time::Duration, String)> {
+    let mut chunks: Vec<(std::time::Duration, String)> = Vec::new();
+    loop {
+        let item = std::future::poll_fn(|cx| {
+            actix_web::body::MessageBody::poll_next(std::pin::Pin::new(&mut body), cx)
+        })
+        .await;
+        match item {
+            Some(Ok(bytes)) => chunks.push((
+                started.elapsed(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )),
+            Some(Err(error)) => panic!("body error: {error}"),
+            None => break,
+        }
+    }
+    chunks
+}
+
+/// Activity is recorded at stream end (producer): poll
+/// briefly for the event to land.
+async fn wait_activity_events(state: &AppState) -> Vec<crate::activity::Event> {
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        events = state
+            .activity
+            .lock()
+            .expect("activity lock")
+            .get_all_events();
+        if !events.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    events
+}
+
+/// Incremental streaming slice 1, local timing proof
+/// (Harry: test local first, not device): first chunk
+/// reaches the client before the upstream completes,
+/// chunks are spaced like the drip, `[DONE]` ends it,
+/// and activity records ok with scanned usage at
+/// stream end.
+#[tokio::test]
+async fn custom_stream_incremental_timing() {
+    let (base, marks) = stub_drip_upstream();
+    let dir =
+        std::env::temp_dir().join(format!("custom-stream-{}-{}", std::process::id(), now_ms()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config = Config {
+        data_dir: dir.clone(),
+        vault: router_core::vault::Vault::new([7u8; 32]),
+        ..Config::default()
+    };
+    let state = build_state(&config);
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Mine",
+            prefix: "mine",
+            suffix: "mine1",
+            keys: &["sk-first-123456"],
+            bare: "model-a",
+        },
+    );
+    let app = actix_web::test::init_service(
+        App::new()
+            .app_data(web::Data::new(state.clone()))
+            .configure(crate::routes::routes),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let request = actix_web::test::TestRequest::post()
+        .uri("/v1/chat/completions")
+        .peer_addr(LO.parse().expect("peer"))
+        .insert_header(("host", "127.0.0.1:20128"))
+        .set_payload(
+            r#"{"model":"mine/model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .to_request();
+    let response = actix_web::test::call_service(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let chunks = collect_timed_chunks(response.into_body(), started).await;
+    let marks = marks.lock().expect("marks lock").clone();
+    let upstream_complete = marks
+        .iter()
+        .find(|(name, _)| *name == "upstream_complete")
+        .map(|(_, at)| *at)
+        .expect("upstream completed");
+    let first_at = started + chunks.first().expect("first chunk").0;
+    let evidence: Vec<String> = chunks
+        .iter()
+        .map(|(at, text)| format!("+{}ms {:?}", at.as_millis(), text.trim()))
+        .collect();
+    eprintln!(
+        "incremental timing evidence: chunks={evidence:?} upstream_complete=+{}ms",
+        upstream_complete.duration_since(started).as_millis()
+    );
+    assert!(
+        first_at + std::time::Duration::from_millis(600) < upstream_complete,
+        "first chunk must arrive well before upstream completes: {evidence:?}"
+    );
+    assert!(
+        chunks.len() >= 3,
+        "drip frames must arrive as separate chunks: {evidence:?}"
+    );
+    let span = chunks
+        .last()
+        .expect("last")
+        .0
+        .checked_sub(chunks.first().expect("first").0)
+        .expect("chunk times monotonic");
+    assert!(
+        span >= std::time::Duration::from_millis(600),
+        "chunks spaced like the 400ms drip, span {span:?}: {evidence:?}"
+    );
+    let joined: String = chunks.iter().map(|(_, text)| text.as_str()).collect();
+    assert!(joined.contains("one"), "{joined}");
+    assert!(joined.contains(" two"), "{joined}");
+    assert!(joined.trim_end().ends_with("data: [DONE]"), "{joined}");
+    // Activity recorded at stream end (producer), ok +
+    // usage scanned from frames.
+    let events = wait_activity_events(&state).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].status, "ok");
+    assert_eq!(events[0].model, "mine/model-a");
+    assert_eq!((events[0].input_tokens, events[0].output_tokens), (3, 2));
+    assert_eq!(events[0].finish_reason, "stop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pre-commit peek failover at the connection walk: a
+/// 200 error first frame on conn1 fails over to conn2
+/// before anything is committed to the client.
+#[tokio::test]
+async fn custom_stream_error_frame_fails_over_connection() {
+    let (base, requests) = stub_upstream(vec![
+        (
+            200,
+            "text/event-stream",
+            "data: {\"error\":{\"message\":\"quota burned\"}}\n\n".to_string(),
+        ),
+        (
+            200,
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            )
+            .to_string(),
+        ),
+    ]);
+    let dir = std::env::temp_dir().join(format!(
+        "custom-stream-fo-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config = Config {
+        data_dir: dir.clone(),
+        vault: router_core::vault::Vault::new([7u8; 32]),
+        ..Config::default()
+    };
+    let state = build_state(&config);
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Mine",
+            prefix: "mine",
+            suffix: "mine1",
+            keys: &["sk-first-123456", "sk-second-123456"],
+            bare: "model-a",
+        },
+    );
+    let (status, text, _) = call_state(
+        &state,
+        TestCall::new(
+            "POST",
+            "/v1/chat/completions",
+            Some(
+                r#"{"model":"mine/model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            None,
+            &[],
+            LO,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("recovered"), "{text}");
+    assert!(
+        !text.contains("quota burned"),
+        "error frame never committed: {text}"
+    );
+    assert!(text.contains("[DONE]"), "{text}");
+    assert_eq!(requests.lock().expect("requests").len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Shared drip-lane harness: seed one custom node,
+/// POST `uri`, assert first chunk well before upstream
+/// completion and chunks spaced like the drip.
+async fn drip_lane(
+    label: &str,
+    uri: &str,
+    payload: &str,
+    frames: Vec<String>,
+    node_type: &'static str,
+    config_json: Option<&str>,
+    setup: impl FnOnce(&AppState),
+) -> String {
+    let (base, marks) = stub_drip_frames(frames);
+    let dir =
+        std::env::temp_dir().join(format!("drip-{label}-{}-{}", std::process::id(), now_ms()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config = Config {
+        data_dir: dir.clone(),
+        vault: router_core::vault::Vault::new([7u8; 32]),
+        ..Config::default()
+    };
+    let state = build_state(&config);
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type,
+            name: "Mine",
+            prefix: "mine",
+            suffix: "mine1",
+            keys: &["sk-first-123456"],
+            bare: "model-a",
+        },
+    );
+    setup(&state);
+    if let Some(config_json) = config_json {
+        // After build_state: fresh-install auth seed
+        // already ran; fresh_raw re-reads the file.
+        std::fs::write(dir.join("config.json"), config_json).expect("config");
+    }
+    let app = actix_web::test::init_service(
+        App::new()
+            .app_data(web::Data::new(state.clone()))
+            .configure(crate::routes::routes),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let request = actix_web::test::TestRequest::post()
+        .uri(uri)
+        .peer_addr(LO.parse().expect("peer"))
+        .insert_header(("host", "127.0.0.1:20128"))
+        .set_payload(payload.to_string())
+        .to_request();
+    let response = actix_web::test::call_service(&app, request).await;
+    let status = response.status();
+    let chunks = collect_timed_chunks(response.into_body(), started).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{label}: {}",
+        chunks.iter().map(|(_, t)| t.as_str()).collect::<String>()
+    );
+    let marks = marks.lock().expect("marks lock").clone();
+    let upstream_complete = marks
+        .iter()
+        .find(|(name, _)| *name == "upstream_complete")
+        .map(|(_, at)| *at)
+        .expect("upstream completed");
+    let joined: String = chunks.iter().map(|(_, text)| text.as_str()).collect();
+    let evidence: Vec<String> = chunks
+        .iter()
+        .map(|(at, text)| format!("+{}ms {:?}", at.as_millis(), text.trim()))
+        .collect();
+    eprintln!(
+        "drip {label}: chunks={evidence:?} upstream_complete=+{}ms",
+        upstream_complete.duration_since(started).as_millis()
+    );
+    let first_at = started + chunks.first().expect("first chunk").0;
+    assert!(
+        first_at + std::time::Duration::from_millis(500) < upstream_complete,
+        "{label}: first chunk before upstream completes: {evidence:?}"
+    );
+    assert!(chunks.len() >= 2, "{label}: spaced chunks: {evidence:?}");
+    let span = chunks
+        .last()
+        .expect("last")
+        .0
+        .checked_sub(chunks.first().expect("first").0)
+        .expect("monotonic");
+    assert!(
+        span >= std::time::Duration::from_millis(500),
+        "{label}: span {span:?}: {evidence:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    joined
+}
+
+fn chat_drip_frames() -> Vec<String> {
+    vec![
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"one\"},\"finish_reason\":null}]}\n\n".to_string(),
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" two\"},\"finish_reason\":null}]}\n\n".to_string(),
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n".to_string(),
+    ]
+}
+
+/// Anthropic-compatible custom node streams live
+/// (normalized incrementally to chat SSE).
+#[tokio::test]
+async fn anthropic_custom_stream_incremental_timing() {
+    let frames = vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":3}}}\n\n".to_string(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"one\"}}\n\n".to_string(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" two\"}}\n\n".to_string(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+    ];
+    let joined = drip_lane(
+        "anthropic-custom",
+        "/v1/chat/completions",
+        r#"{"model":"mine/model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        frames,
+        "anthropic-compatible",
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(joined.contains("one"), "{joined}");
+    assert!(joined.contains(" two"), "{joined}");
+    assert!(joined.trim_end().ends_with("data: [DONE]"), "{joined}");
+}
+
+/// `/v1/messages` streams live through the Anthropic
+/// encoder.
+#[tokio::test]
+async fn messages_stream_incremental_timing() {
+    let joined = drip_lane(
+        "messages",
+        "/v1/messages",
+        r#"{"model":"mine/model-a","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+        chat_drip_frames(),
+        "openai-compatible",
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(joined.contains("message_start"), "{joined}");
+    assert!(joined.contains("one"), "{joined}");
+    assert!(joined.contains("message_stop"), "{joined}");
+}
+
+/// `/v1/responses` streams live through the Responses
+/// encoder.
+#[tokio::test]
+async fn responses_stream_incremental_timing() {
+    let joined = drip_lane(
+        "responses",
+        "/v1/responses",
+        r#"{"model":"mine/model-a","stream":true,"input":"hi"}"#,
+        chat_drip_frames(),
+        "openai-compatible",
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(joined.contains("response.created"), "{joined}");
+    assert!(joined.contains("one"), "{joined}");
+    assert!(joined.contains("response.completed"), "{joined}");
+}
+
+/// Combo fallback member streams live.
+#[tokio::test]
+async fn combo_stream_incremental_timing() {
+    let joined = drip_lane(
+        "combo",
+        "/v1/chat/completions",
+        r#"{"model":"combo/mix","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        chat_drip_frames(),
+        "openai-compatible",
+        None,
+        |state| {
+            state.stored.lock().expect("stored lock").combos.push(
+                router_core::config_store::Combo {
+                    name: "mix".to_string(),
+                    models: vec!["mine/model-a".to_string()],
+                },
+            );
+        },
+    )
+    .await;
+    assert!(joined.contains("one"), "{joined}");
+    assert!(joined.trim_end().ends_with("data: [DONE]"), "{joined}");
+}
+
+/// Guardrails-on (mask policy) still streams live
+/// through the hold-back pipeline; the email split
+/// across frames never reaches the client raw.
+#[tokio::test]
+async fn guardrails_stream_incremental_timing() {
+    let long = "word ".repeat(400);
+    let frames = vec![
+        format!(
+            "data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{long}mail jane@exa\"}},\"finish_reason\":null}}]}}\n\n"
+        ),
+        format!(
+            "data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"mple.com {long}\"}},\"finish_reason\":null}}]}}\n\n"
+        ),
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+    ];
+    let joined = drip_lane(
+        "guardrails",
+        "/v1/chat/completions",
+        r#"{"model":"mine/model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        frames,
+        "openai-compatible",
+        Some(r#"{"guardrailsEnabled":true}"#),
+        |state| {
+            let mut guard = state.guardrails.lock().expect("guardrails lock");
+            let store = guard.as_mut().expect("guardrails store");
+            let mut policy = crate::guardrails::Policy {
+                id: "p1".to_string(),
+                tenant_id: crate::guardrails::TENANT.to_string(),
+                scope: "global".to_string(),
+                scope_id: String::new(),
+                name: "probe".to_string(),
+                enabled: true,
+                config: r#"{"detectors":["pii"],"action":"mask"}"#.to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            store.create_policy(&mut policy, now_ms()).expect("policy");
+        },
+    )
+    .await;
+    assert!(!joined.contains("jane@example.com"), "{joined}");
+    assert!(!joined.contains("jane@exa"), "{joined}");
+    assert!(joined.trim_end().ends_with("data: [DONE]"), "{joined}");
+}
+
+/// Failed combo head is captured in request logs: a 401
+/// head falling over to a 200 fallback records an error
+/// leg for the head plus the ok main row (previously only
+/// the winning attempt reached activity, so the failed
+/// request left no trace). A terminal failure records its
+/// error main row with the earlier leg attached.
+#[tokio::test]
+async fn combo_failed_head_recorded_as_error_leg() {
+    let chat_ok = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"model-b","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+    let (base, _requests) = stub_upstream(vec![
+        (
+            401,
+            "application/json",
+            r#"{"error":{"message":"bad key"}}"#.to_string(),
+        ),
+        (200, "application/json", chat_ok.to_string()),
+    ]);
+    let dir = std::env::temp_dir().join(format!("custom-legs-{}-{}", std::process::id(), now_ms()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config = Config {
+        data_dir: dir.clone(),
+        vault: router_core::vault::Vault::new([7u8; 32]),
+        ..Config::default()
+    };
+    let state = build_state(&config);
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Mine",
+            prefix: "mine",
+            suffix: "mine1",
+            keys: &["sk-first-123456"],
+            bare: "model-a",
+        },
+    );
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Yours",
+            prefix: "yours",
+            suffix: "yours1",
+            keys: &["sk-second-123456"],
+            bare: "model-b",
+        },
+    );
+    state
+        .stored
+        .lock()
+        .expect("stored lock")
+        .combos
+        .push(router_core::config_store::Combo {
+            name: "mix".to_string(),
+            models: vec!["mine/model-a".to_string(), "yours/model-b".to_string()],
+        });
+    let (status, text, _) = call_state(
+        &state,
+        TestCall::new(
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"combo/mix","messages":[{"role":"user","content":"hi"}]}"#),
+            None,
+            &[],
+            LO,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let events = state
+        .activity
+        .lock()
+        .expect("activity lock")
+        .get_detail_events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let (leg, main) = (&events[0], &events[1]);
+    assert_eq!(leg.status, "error");
+    assert_eq!(leg.status_code, Some(401));
+    assert!(leg.model.contains("model-a"), "{}", leg.model);
+    assert!(leg.leg, "failed head is a leg row");
+    assert!(
+        leg.upstream_error.contains("bad key"),
+        "{}",
+        leg.upstream_error
+    );
+    assert_eq!(main.status, "ok");
+    assert!(main.model.contains("model-b"), "{}", main.model);
+    assert!(!main.leg);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,40 +1,75 @@
-//! Built-in API-key providers (Google Gemini API +
-//! `TokenHarbor`, Harry 2026-12-29): registry rows that
+//! Built-in API-key providers: registry rows that
 //! materialize as internal openai-compatible nodes on
 //! first connection create, so connection CRUD, vault
 //! sealing, model sync, catalog, chat routing, cooldown
 //! and export all reuse the custom-node machinery
 //! unchanged. The node prefix is the catalog id
-//! (`gemini` / `tokenharbor`, both reserved prefixes a
-//! user node can never claim); the node id keeps the
-//! custom shape (`openai-compatible-chat-<id>`) so
-//! model-sync cache/settings keys stay in the node-id
-//! family. An operator may repoint the node's `base_url`
-//! (proxy/mirror) through the node update route; the
-//! prefix and type are locked. Deleting the node is the
-//! reset path: the next connection create re-seeds it
-//! from this registry.
+//! (reserved prefixes a user node can never claim); the
+//! node id keeps the custom shape
+//! (`openai-compatible-chat-<id>`) so model-sync
+//! cache/settings keys stay in the node-id family. An
+//! operator may repoint a node's `base_url`
+//! (proxy/mirror) through the node update route —
+//! except Cloudflare, whose base is a locked template
+//! (below); prefix and type are always locked.
+//! Deleting the node is the reset path: the next
+//! connection create re-seeds it from this registry.
 //!
-//! Surfaces are the providers' OpenAI-compatible ones,
-//! verified on their official docs 2026-12-29:
-//! - Google: `Gemini` API `OpenAI` compatibility,
+//! Surfaces are the providers' official
+//! OpenAI-compatible ones:
+//! - Google Gemini API:
 //!   `https://generativelanguage.googleapis.com/v1beta/openai`,
-//!   Bearer Gemini API key, `GET {base}/models`,
-//!   `POST {base}/chat/completions` (streaming incl.).
-//!   The native `generateContent` surface is a named
-//!   remainder, not implemented here.
+//!   Bearer Gemini API key. The native
+//!   `generateContent` surface is a named remainder.
 //! - `TokenHarbor`: `https://tokenharbor.ai/v1`, Bearer
-//!   `thk_live_…` key, `GET {base}/models` (401 without
-//!   a key), `OpenAI` chat completions; `:free` model ids
-//!   ride the free allowance. Its Anthropic-compatible
-//!   surface (`https://tokenharbor.ai`, `/v1/messages`)
-//!   is a named remainder: chat here is OpenAI-shaped.
+//!   `thk_live_…` key; `:free` model ids ride the free
+//!   allowance. Its Anthropic-compatible surface is a
+//!   named remainder: chat here is OpenAI-shaped.
+//! - Cloudflare Workers AI (`cf`): account-scoped
+//!   `https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1`,
+//!   Bearer API token (Workers AI permissions). The
+//!   account id is per-connection (stored on the
+//!   connection row, never in the shared node), the
+//!   template host/path are exact and locked, and
+//!   model sync reads the official
+//!   `…/ai/models/search` listing (the OpenAI-compat
+//!   `/v1/models` answers 405), bounded-paginated and
+//!   intersected with a curated free-allocation
+//!   allowlist (`router_providers::models_sync`).
+//!   Published ids are `cf/@cf/<vendor>/<model>`.
+//! - GLM Coding Plan (`glm`, Z.ai): the plan's
+//!   dedicated OpenAI-compatible coding endpoint
+//!   `https://api.z.ai/api/coding/paas/v4` with a
+//!   Coding Plan key (pay-as-you-go keys and the
+//!   general `api/paas/v4` endpoint are a different
+//!   product). Static fallback is exactly the three
+//!   plan-callable models; a live listing, when it
+//!   answers, is intersected with that set. Z.ai
+//!   limits the plan to officially supported tools —
+//!   the catalog notice says so; no `ZCode` Start Plan
+//!   impersonation is implemented.
+//! - Ollama Cloud (`ollama`): `https://ollama.com/v1`,
+//!   Bearer Ollama API key, live `/models` sync.
+//!   Model ids keep their colon tags
+//!   (`ollama/qwen3:32b`); the direct-cloud ids carry
+//!   no `:cloud` suffix (that spelling is for a local
+//!   Ollama server).
+//! - Ollama Local (`ollama-local`): keyless, locked to
+//!   exactly `http://127.0.0.1:11434/v1` on this
+//!   machine. Creating a connection needs the explicit
+//!   per-connection `allowPrivateNetworking` opt-in AND
+//!   dashboard login on (the shared SSRF guard, not a
+//!   weakening of it); no LAN/remote host, custom port,
+//!   or repointed base is accepted in v1. Published
+//!   ids are `ollama-local/<name>:<tag>`, paid=false.
 //!
-//! Neither listing is public, so neither catalog entry
+//! No listing here is public, so no catalog entry
 //! advertises a suggested-models fetcher; the model
-//! list comes from the connection-key sync instead.
+//! list comes from the connection-key sync (or the
+//! GLM static fallback before first sync).
 
-/// One built-in API-key provider registry row.
+/// One built-in provider registry row (API-key, or
+/// the keyless-local Ollama row).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Builtin {
     /// Catalog id, model prefix and connection
@@ -42,8 +77,10 @@ pub struct Builtin {
     pub id: &'static str,
     /// Display name (catalog + seeded node name).
     pub name: &'static str,
-    /// OpenAI-compatible base URL; every endpoint
-    /// derives from it via `router_providers::endpoint`.
+    /// OpenAI-compatible base URL (Cloudflare: the
+    /// locked `{accountId}` template); every endpoint
+    /// derives from the effective base via
+    /// `router_providers::endpoint`.
     pub base_url: &'static str,
     /// Provider website (catalog link).
     pub website: &'static str,
@@ -53,10 +90,39 @@ pub struct Builtin {
     pub color: &'static str,
     /// Catalog icon name.
     pub icon: &'static str,
+    /// Catalog notice text (free allowance, plan
+    /// limits); empty = signup link only.
+    pub notice: &'static str,
+    /// Static fallback model ids (bare upstream),
+    /// served before first successful sync and used
+    /// to intersect any live listing. Empty = none.
+    pub static_models: &'static [&'static str],
+    /// Catalog category (`apikey`, or `free` for the
+    /// keyless-local row — still a connectable row,
+    /// never `noAuth`).
+    pub category: &'static str,
+    /// Keyless loopback row (Ollama Local only): no
+    /// API key, locked exact base, private-networking
+    /// opt-in + dashboard login required to connect.
+    pub keyless_local: bool,
 }
 
+/// Cloudflare's locked base template: the only
+/// `base_url` a `cf` node may hold.
+pub const CLOUDFLARE_BASE_TEMPLATE: &str =
+    "https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1";
+
+/// Ollama Local's locked base: the only `base_url` an
+/// `ollama-local` node may hold (loopback, fixed port).
+pub const OLLAMA_LOCAL_BASE: &str = "http://127.0.0.1:11434/v1";
+
+/// Named refusal for a repointed/tampered Ollama Local
+/// node (mirrors the Cloudflare locked-base refusal).
+pub const OLLAMA_LOCAL_LOCKED: &str =
+    "Ollama Local base URL is locked to http://127.0.0.1:11434/v1";
+
 /// Every built-in API-key provider this build routes.
-pub const BUILTINS: [Builtin; 2] = [
+pub const BUILTINS: [Builtin; 9] = [
     Builtin {
         id: "gemini",
         name: "Google Gemini API",
@@ -65,6 +131,10 @@ pub const BUILTINS: [Builtin; 2] = [
         signup_url: "https://aistudio.google.com/apikey",
         color: "#4285F4",
         icon: "sparkles",
+        notice: "",
+        static_models: &[],
+        category: "apikey",
+        keyless_local: false,
     },
     Builtin {
         id: "tokenharbor",
@@ -74,6 +144,119 @@ pub const BUILTINS: [Builtin; 2] = [
         signup_url: "https://tokenharbor.ai/dashboard/api-keys",
         color: "#0EA5A4",
         icon: "anchor",
+        notice: "",
+        static_models: &[],
+        category: "apikey",
+        keyless_local: false,
+    },
+    Builtin {
+        id: "cf",
+        name: "Cloudflare Workers AI",
+        base_url: CLOUDFLARE_BASE_TEMPLATE,
+        website: "https://developers.cloudflare.com/workers-ai/",
+        signup_url: "https://dash.cloudflare.com/profile/api-tokens",
+        color: "#F38020",
+        icon: "cloud",
+        notice: "Free allocation: 10,000 Neurons/day per account, \
+                 resetting 00:00 UTC; usage beyond it bills per \
+                 Neuron. Needs your Cloudflare Account ID plus an \
+                 API token with Workers AI permissions. Only a \
+                 curated set of text models is listed.",
+        static_models: &[],
+        category: "apikey",
+        keyless_local: false,
+    },
+    Builtin {
+        id: "glm",
+        name: "GLM Coding Plan",
+        base_url: "https://api.z.ai/api/coding/paas/v4",
+        website: "https://docs.z.ai/devpack/overview",
+        signup_url: "https://z.ai/subscribe",
+        color: "#3859FF",
+        icon: "psychology",
+        notice: "GLM Coding Plan key only (a pay-as-you-go Z.ai key \
+                 does not work on the coding endpoint). Z.ai limits \
+                 the plan to officially supported tools and \
+                 products; using it through other tools may violate \
+                 the plan terms and risk rate limits or account \
+                 action. Callable models: glm-5.4, glm-5.3, \
+                 glm-5.3-flash.",
+        static_models: &["glm-5.4", "glm-5.3", "glm-5.3-flash"],
+        category: "apikey",
+        keyless_local: false,
+    },
+    Builtin {
+        id: "ollama",
+        name: "Ollama Cloud",
+        base_url: "https://ollama.com/v1",
+        website: "https://ollama.com",
+        signup_url: "https://ollama.com/settings/keys",
+        color: "#111827",
+        icon: "pets",
+        notice: "Ollama Cloud with your own API key; usage counts \
+                 against your Ollama plan. Model ids keep their \
+                 colon tags (for example ollama/qwen3:32b).",
+        static_models: &[],
+        category: "apikey",
+        keyless_local: false,
+    },
+    Builtin {
+        id: "ollama-local",
+        name: "Ollama Local",
+        base_url: OLLAMA_LOCAL_BASE,
+        website: "https://ollama.com",
+        signup_url: "https://ollama.com/download",
+        color: "#374151",
+        icon: "pets",
+        notice: "Ollama on this machine only, locked to \
+                 http://127.0.0.1:11434/v1. No API key. Connecting \
+                 requires dashboard login on and ticking the \
+                 private-networking opt-in for the connection; \
+                 LAN/remote hosts and custom ports are not \
+                 supported. Model ids keep their colon tags \
+                 (for example ollama-local/qwen3:32b).",
+        static_models: &[],
+        category: "free",
+        keyless_local: true,
+    },
+    Builtin {
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        website: "https://platform.openai.com",
+        signup_url: "https://platform.openai.com/api-keys",
+        color: "#10A37F",
+        icon: "smart_toy",
+        notice: "",
+        static_models: &[],
+        category: "apikey",
+        keyless_local: false,
+    },
+    Builtin {
+        id: "anthropic",
+        name: "Anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        website: "https://www.anthropic.com",
+        signup_url: "https://console.anthropic.com/settings/keys",
+        color: "#D97757",
+        icon: "psychology",
+        notice: "Anthropic API key via its OpenAI-compatible surface.",
+        static_models: &[],
+        category: "apikey",
+        keyless_local: false,
+    },
+    Builtin {
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        website: "https://openrouter.ai",
+        signup_url: "https://openrouter.ai/settings/keys",
+        color: "#6467F2",
+        icon: "route",
+        notice: "",
+        static_models: &[],
+        category: "apikey",
+        keyless_local: false,
     },
 ];
 
@@ -85,23 +268,66 @@ impl Builtin {
         format!("openai-compatible-chat-{}", self.id)
     }
 
-    /// Models-listing URL derived from the base.
+    /// Models-listing URL derived from the base
+    /// (Cloudflare: the search listing of the
+    /// effective account base).
     #[must_use]
     pub fn models_url(&self) -> String {
         router_providers::endpoint(self.base_url, "models")
     }
+
+    /// Whether connections need a per-connection
+    /// account id (Cloudflare only).
+    #[must_use]
+    pub const fn needs_account_id(&self) -> bool {
+        matches!(self.id.as_bytes(), b"cf")
+    }
+
+    /// Locked base a node for this row must hold
+    /// exactly (Cloudflare template, Ollama Local
+    /// loopback), or `None` when the operator may
+    /// repoint the node (proxy/mirror).
+    #[must_use]
+    pub const fn locked_base_url(&self) -> Option<&'static str> {
+        if self.needs_account_id() {
+            Some(CLOUDFLARE_BASE_TEMPLATE)
+        } else if self.keyless_local {
+            Some(OLLAMA_LOCAL_BASE)
+        } else {
+            None
+        }
+    }
+
+    /// Named locked-base refusal for this row.
+    #[must_use]
+    pub const fn locked_base_message(&self) -> &'static str {
+        if self.keyless_local {
+            OLLAMA_LOCAL_LOCKED
+        } else {
+            "Cloudflare Workers AI base URL is locked to api.cloudflare.com"
+        }
+    }
 }
 
 /// Resolve a connection/validate `provider` spelling to
-/// a built-in row: the catalog id, plus `google` for
-/// the Gemini API (Harry's "google api" spelling; the
-/// pricing alias table already maps gemini -> google).
+/// a built-in row: the catalog id, plus the spellings
+/// the dashboard/registry already use (`google`,
+/// `cloudflare-ai`, `ollama-cloud`, `zai`).
 #[must_use]
 pub fn builtin(spelling: &str) -> Option<Builtin> {
-    let spelling = spelling.trim();
-    BUILTINS
-        .into_iter()
-        .find(|row| row.id == spelling || (row.id == "gemini" && spelling == "google"))
+    let spelling = spelling.trim().to_ascii_lowercase();
+    BUILTINS.into_iter().find(|row| {
+        row.id == spelling
+            || matches!(
+                (row.id, spelling.as_str()),
+                ("gemini", "google")
+                    | ("cf", "cloudflare-ai" | "cloudflare")
+                    | ("glm", "zai" | "z-ai")
+                    | ("ollama", "ollama-cloud")
+                    | ("anthropic", "claude-api")
+                    | ("openrouter", "or")
+            )
+    })
 }
 
 /// The built-in row a node materializes, when it is one:
@@ -115,12 +341,26 @@ pub fn row_for_node(node: &super::Node) -> Option<Builtin> {
         .find(|row| row.id == node.prefix && row.node_id() == node.id)
 }
 
+/// Public provider identity for a node in dashboard
+/// envelopes: a built-in materialized node reports its
+/// catalog id — the same identity before seeding, in
+/// connection rows, and in the catalog — never the
+/// internal node id (`openai-compatible-chat-<id>`),
+/// which is only a model-sync cache/settings key. A
+/// user custom node keeps its node id, its public
+/// identity everywhere.
+#[must_use]
+pub fn provider_id_for_node(node: &super::Node) -> &str {
+    row_for_node(node).map_or(node.id.as_str(), |row| row.id)
+}
+
 /// Normalize one listed model id for a built-in prefix.
 /// Google's OpenAI-compat listing spells ids
 /// `models/gemini-…`; the chat surface takes the bare
-/// `gemini-…` id, so the resource prefix strips here
-/// (catalog id `gemini/gemini-…`, bare upstream id
-/// unchanged for every other provider).
+/// `gemini-…` id, so the resource prefix strips here.
+/// Cloudflare `@cf/…`, GLM and Ollama colon ids pass
+/// through byte-exact (slash routing strips only the
+/// first `cf/` / `ollama/` segment).
 #[must_use]
 pub fn normalize_model_id(prefix: &str, id: &str) -> String {
     if prefix == "gemini" {
@@ -128,4 +368,126 @@ pub fn normalize_model_id(prefix: &str, id: &str) -> String {
     } else {
         id.to_string()
     }
+}
+
+/// A Cloudflare account id safe to splice into the
+/// locked template: bounded ASCII word characters
+/// only, so it can never move the host or path.
+#[must_use]
+pub fn valid_account_id(account_id: &str) -> bool {
+    (8..=64).contains(&account_id.len())
+        && account_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Effective base URL for one connection: the node's
+/// base, except Cloudflare where the locked template
+/// must hold exactly and the connection's account id
+/// substitutes in, and Ollama Local where the exact
+/// loopback base must hold. A repointed/tampered
+/// locked node or a missing/invalid account id is a
+/// named refusal, never a dial to an operator-chosen
+/// host with the Cloudflare token (or, keyless, to a
+/// LAN/remote Ollama the operator never opted into).
+///
+/// # Errors
+/// Named refusal for the caller to surface verbatim.
+pub fn effective_base_url(
+    node: &super::Node,
+    connection: &super::Connection,
+) -> Result<String, String> {
+    match row_for_node(node) {
+        Some(row) if row.needs_account_id() => {
+            if node.base_url != CLOUDFLARE_BASE_TEMPLATE {
+                return Err(row.locked_base_message().to_string());
+            }
+            cloudflare_base_url(&connection.account_id)
+        }
+        Some(row) if row.keyless_local => {
+            if node.base_url != OLLAMA_LOCAL_BASE {
+                return Err(row.locked_base_message().to_string());
+            }
+            Ok(OLLAMA_LOCAL_BASE.to_string())
+        }
+        _ => Ok(node.base_url.clone()),
+    }
+}
+
+/// The account-scoped Cloudflare base for one account
+/// id (validate-before-save path, no node yet).
+///
+/// # Errors
+/// Named refusal when the account id is missing or
+/// malformed.
+pub fn cloudflare_base_url(account_id: &str) -> Result<String, String> {
+    let account_id = account_id.trim();
+    if !valid_account_id(account_id) {
+        return Err("Cloudflare Account ID is required (8-64 letters, digits, - or _)".to_string());
+    }
+    Ok(CLOUDFLARE_BASE_TEMPLATE.replace("{accountId}", account_id))
+}
+
+/// Paid flag for one synced model row: the keyless
+/// local lane is never paid (models run on this
+/// machine), `:free` ids are never paid, everything
+/// else keeps the listing's own evidence.
+#[must_use]
+pub fn synced_model_paid(row: Option<Builtin>, id: &str, listing_paid: bool) -> bool {
+    if row.is_some_and(|row| row.keyless_local) || id.ends_with(":free") {
+        false
+    } else {
+        listing_paid
+    }
+}
+
+/// Warp-lane refusal for a lane slug: Ollama Local is
+/// loopback-only, so a `warp.lanes` entry naming it is
+/// a named failure, never a dial through warp egress
+/// (unreachable) or a silent direct fallback. `None`
+/// when warp is not enabled for the lane (normal
+/// direct loopback dial) or the lane may use warp.
+#[must_use]
+pub fn warp_lane_refusal(lane: &str, warp_enabled_for_lane: bool) -> Option<&'static str> {
+    if lane == "ollama-local" && warp_enabled_for_lane {
+        Some(
+            "ollama-local is loopback-only and cannot use a warp lane; \
+             remove ollama-local from warp lanes",
+        )
+    } else {
+        None
+    }
+}
+
+/// Static fallback rows for a built-in (GLM plan
+/// models): bare upstream ids, `source = prefix`,
+/// reasoning on, vision where the plan model reads
+/// images (glm-5.4 / glm-5.3-flash), paid (plan
+/// quota, not a free lane).
+#[must_use]
+pub fn static_model_defs(row: Builtin) -> Vec<router_providers::zen_catalog::ModelDef> {
+    row.static_models
+        .iter()
+        .map(|id| {
+            let vision = matches!(*id, "glm-5.4" | "glm-5.3-flash");
+            let mut input = vec!["text".to_string()];
+            if vision {
+                input.push("image".to_string());
+            }
+            router_providers::zen_catalog::ModelDef {
+                id: (*id).to_string(),
+                name: (*id).to_string(),
+                source: row.id.to_string(),
+                paid: true,
+                reasoning: true,
+                context_window: if *id == "glm-5.3-flash" {
+                    200_000
+                } else {
+                    1_000_000
+                },
+                input,
+                ..router_providers::zen_catalog::ModelDef::default()
+            }
+        })
+        .collect()
 }

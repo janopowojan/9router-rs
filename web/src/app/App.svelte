@@ -44,20 +44,34 @@
   // for one 20-line helper the TopBar needs. Keep in sync with the original
   // (ICON_ALIASES included) until the helper moves to shared/lib/providers.
   const ICON_ALIASES: Record<string, string> = {
+    'antigravity-cli': 'antigravity',
+    antigravity: 'antigravity',
+    ag: 'antigravity',
+    agy: 'antigravity',
     chatgpt: 'openai',
     'zai-search': 'glm',
     zcode: 'glm',
-    'qoder-team': 'qoder-cn',
-    qdteam: 'qoder-cn',
+    qoder: 'qoder',
+    qd: 'qoder',
+    'qoder-cn': 'qoder',
+    qdcn: 'qoder',
+    'qoder-team': 'qoder',
+    qdteam: 'qoder',
+    copilot: 'copilot',
+    gh: 'copilot',
+    github: 'copilot',
+    'github-copilot': 'copilot',
+    'ollama-local': 'ollama',
+    'ollama-cloud': 'ollama',
   }
   function getIconPath(id?: string | null, apiType?: string): string {
-    if (!id) return '/providers/oai-cc.png'
+    if (!id) return '/providers/oai-cc.svg'
     const clean = id.trim()
     if (clean.startsWith('openai-compatible')) {
-      return apiType === 'responses' ? '/providers/oai-r.png' : '/providers/oai-cc.png'
+      return apiType === 'responses' ? '/providers/oai-r.svg' : '/providers/oai-cc.svg'
     }
     if (clean.startsWith('anthropic-compatible') || clean.includes('anthropic')) {
-      return '/providers/anthropic-m.png'
+      return '/providers/anthropic.svg'
     }
     const fileId =
       ICON_ALIASES[clean] ??
@@ -65,9 +79,27 @@
         ? clean
         : PROVIDER_CATALOG.find((p) => p.alias === clean)?.id)
     if (fileId) {
-      return `/providers/${fileId}.png`
+      const svg = [
+        'antigravity',
+        'anthropic',
+        'cf',
+        'copilot',
+        'gemini',
+        'glm',
+        'kilo-gateway',
+        'kilocode',
+        'kiro',
+        'ollama',
+        'openai',
+        'opencode',
+        'opencode-zen',
+        'openrouter',
+        'qoder',
+        'tokenharbor',
+      ]
+      return svg.includes(fileId) ? `/providers/${fileId}.svg` : `/providers/${fileId}.png`
     }
-    return apiType === 'responses' ? '/providers/oai-r.png' : '/providers/oai-cc.png'
+    return apiType === 'responses' ? '/providers/oai-r.svg' : '/providers/oai-cc.svg'
   }
 
   // Code-splitting: Endpoint & Key is the default tab, so it (with the
@@ -435,6 +467,10 @@
       title: 'Usage & Analytics',
       description: 'Monitor your API usage, token consumption, and request logs',
     },
+    'usage-details': {
+      title: 'Request Logs',
+      description: 'Detailed per-request logs: payloads, headers, caps, and errors',
+    },
     analytics: {
       title: 'Usage & Analytics',
       description: 'Monitor your API usage, token consumption, and request logs',
@@ -781,7 +817,8 @@
             {:else if
               activeTab === 'analytics' ||
               activeTab === 'usage-cache' ||
-              activeTab === 'usage-compression'
+              activeTab === 'usage-compression' ||
+              activeTab === 'usage-details'
             }
               <!-- Cache and Compression Analytics are Usage sections (#200);
                    AnalyticsView renders all four sections under one header. -->

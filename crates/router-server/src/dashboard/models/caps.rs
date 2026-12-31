@@ -6,7 +6,7 @@ use router_core::pricing::{SyncedModalities, SyncedPricing};
 use router_providers::zen_catalog::ModelDef;
 use serde_json::{Map, Value, json};
 
-use super::capabilities::{CapsFlags, synced_overlay, thinking_levels};
+use super::capabilities::{CapsFlags, resolve_caps, synced_overlay, thinking_levels};
 use super::config::{
     DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT, LANES, REASONING_LEVELS, custom_rows, error_value,
     lane_models, raw_object,
@@ -14,16 +14,56 @@ use super::config::{
 
 // ---------- caps ----------
 
+/// Caps entry for one catalog row via the shared synced
+/// overlay (custom-node branch in routes uses this too —
+/// one caps source for every surface).
+#[must_use]
+pub fn caps_entry_for(model: &ModelDef, synced: &SyncedPricing) -> Value {
+    let (flags, context, output) = synced_overlay(model, synced);
+    caps_entry(
+        CapsFlags::default()
+            .with(CapsFlags::VISION, flags.vision())
+            .with(CapsFlags::REASONING, model.reasoning)
+            .with(CapsFlags::FREE, !model.paid),
+        context,
+        output,
+    )
+}
+
 fn caps_entry(flags: CapsFlags, context_window: i64, max_output: i64) -> Value {
     json!({
         "vision": flags.vision(),
         "search": flags.search(),
         "reasoning": flags.reasoning(),
+        "tools": flags.tools(),
         "jailbreak": false,
         "contextWindow": if context_window > 0 { context_window } else { DEFAULT_CONTEXT_WINDOW },
         "maxOutput": if max_output > 0 { max_output } else { DEFAULT_MAX_OUTPUT },
         "thinkingLevels": thinking_levels(flags.reasoning()),
         "free": flags.free(),
+    })
+}
+
+/// Caps entry via the one resolver (listing -> models.dev
+/// -> manual -> override); manual/override win.
+#[must_use]
+pub fn caps_entry_resolved(
+    model: &ModelDef,
+    raw: &Map<String, Value>,
+    synced: &SyncedPricing,
+) -> Value {
+    let resolved = resolve_caps(model, raw, synced);
+    json!({
+        "vision": resolved.vision(),
+        "search": resolved.search(),
+        "reasoning": resolved.reasoning(),
+        "tools": resolved.tools(),
+        "jailbreak": false,
+        "contextWindow": resolved.context,
+        "maxOutput": resolved.output,
+        "thinkingLevels": resolved.efforts,
+        "efforts": resolved.efforts,
+        "free": resolved.free(),
     })
 }
 
@@ -48,13 +88,21 @@ pub fn caps_view(
     // caps must answer for them too (Harry device 2026-12-30:
     // GET /api/models/caps?provider=antigravity 404). Their
     // catalog source is the canonical id itself.
-    const EXTRA: [(&str, &str, &str); 4] = [
+    const EXTRA: [(&str, &str, &str); 8] = [
         ("kiro", "kiro", "kr"),
-        ("antigravity", "antigravity", "ag"),
+        ("antigravity-cli", "antigravity-cli", "agy"),
         ("gemini", "gemini", "google"),
         ("tokenharbor", "tokenharbor", "th"),
+        ("cf", "cf", "cloudflare-ai"),
+        ("glm", "glm", "zai"),
+        ("ollama", "ollama", "ollama-cloud"),
+        ("ollama-local", "ollama-local", "ollama-local"),
     ];
-    let provider = provider.trim();
+    // Legacy spelling folds to the canonical id.
+    let provider = match provider.trim() {
+        "antigravity" | "ag" | "agy" => "antigravity-cli",
+        other => other,
+    };
     if provider.is_empty() {
         return (400, error_value("provider is required", "bad_request"));
     }
@@ -75,7 +123,7 @@ pub fn caps_view(
             error_value("unknown provider or no static models", "model_not_found"),
         );
     };
-    let mut caps = catalog_caps(catalog, source, synced);
+    let mut caps = catalog_caps(catalog, source, raw, synced);
     merge_custom_caps(&mut caps, raw, provider, canonical, synced);
     apply_caps_overrides(&mut caps, raw, canonical, provider);
     (200, json!({ "provider": canonical, "caps": caps }))
@@ -84,6 +132,7 @@ pub fn caps_view(
 fn catalog_caps(
     catalog: &[ModelDef],
     source: &str,
+    raw: &Map<String, Value>,
     synced: &SyncedPricing,
 ) -> BTreeMap<String, Value> {
     let mut caps: BTreeMap<String, Value> = BTreeMap::new();
@@ -94,18 +143,25 @@ fn catalog_caps(
         // Go caps reads GetCapabilitiesDetailForModel:
         // synced modalities turn vision on, synced limits
         // fill unset sides before the 128k/4k defaults.
-        let (flags, context, output) = synced_overlay(model, synced);
-        caps.insert(
-            model.id.clone(),
-            caps_entry(
-                CapsFlags::default()
-                    .with(CapsFlags::VISION, flags.vision())
-                    .with(CapsFlags::REASONING, model.reasoning)
-                    .with(CapsFlags::FREE, !model.paid),
-                context,
-                output,
-            ),
-        );
+        let entry = caps_entry_resolved(model, raw, synced);
+        // Heal legacy AntigravityCLI ids to `agy/…` keys.
+        let healed_id = if source == "antigravity-cli" {
+            ["agy/", "ag/", "antigravity-cli/", "antigravity/"]
+                .iter()
+                .find_map(|prefix| model.id.strip_prefix(prefix))
+                .map_or_else(|| model.id.clone(), |bare| format!("agy/{bare}"))
+        } else {
+            model.id.clone()
+        };
+        caps.insert(healed_id, entry.clone());
+        // UI rows key bare ids while catalog ids may carry
+        // the lane prefix (ag/ kr/ gemini/ tokenharbor/):
+        // answer both spellings or caps never render.
+        if let Some(bare) = model.id.split_once('/').map(|(_, bare)| bare)
+            && !bare.is_empty()
+        {
+            caps.entry(bare.to_string()).or_insert(entry);
+        }
     }
     caps
 }
@@ -143,6 +199,11 @@ fn merge_custom_caps(
             ] {
                 if value {
                     existing[field] = json!(true);
+                }
+            }
+            for key in ["contextWindow", "maxOutput"] {
+                if let Some(value) = row.get(key).and_then(Value::as_i64).filter(|v| *v > 0) {
+                    existing[key] = json!(value);
                 }
             }
             if existing["reasoning"].as_bool() == Some(true)

@@ -14,8 +14,6 @@
     oauthAuthUrl: string
     copiedAuthUrl: boolean
     oauthError: string | null
-    autoclawCaptchaBusy: boolean
-    autoclawCaptchaHost: HTMLElement | null
     specialToken: string
     specialExtra: string
     specialBaseUrl: string
@@ -26,6 +24,8 @@
     agClientId: string
     agClientSecret: string
     agRefreshToken: string
+    agProjectId: string
+    onAntigravitySetProject: () => void
     onAntigravityLogin: () => void
     onAntigravityImport: () => void
     kiroResetSignal: number
@@ -60,8 +60,6 @@
     oauthAuthUrl,
     copiedAuthUrl,
     oauthError,
-    autoclawCaptchaBusy,
-    autoclawCaptchaHost = $bindable(),
     specialToken = $bindable(),
     specialExtra = $bindable(),
     specialBaseUrl = $bindable(),
@@ -72,6 +70,8 @@
     agClientId = $bindable(),
     agClientSecret = $bindable(),
     agRefreshToken = $bindable(),
+    agProjectId = $bindable(),
+    onAntigravitySetProject,
     onAntigravityLogin,
     onAntigravityImport,
     kiroResetSignal,
@@ -157,16 +157,6 @@
       </div>
 
       <div class="space-y-3">
-        {#if providerId === 'autoclaw'}
-          <div
-            bind:this={autoclawCaptchaHost}
-            class="min-h-[40px]"
-            aria-label="AutoClaw security verification"
-          ></div>
-          {#if autoclawCaptchaBusy}
-            <p class="text-xs text-text-muted">Completing security verification…</p>
-          {/if}
-        {/if}
         {#if providerId === 'cursor'}
           <div class="space-y-2 p-3 border border-border rounded-md bg-sidebar/50">
             <p class="text-[11px] text-text-muted">
@@ -197,12 +187,12 @@
             </button>
           </div>
         {/if}
-        {#if providerId === 'antigravity'}
+        {#if (providerId === 'antigravity-cli' || providerId === 'antigravity')}
           <div class="space-y-2 p-3 border border-border rounded-md bg-sidebar/50">
             <p class="text-[11px] text-text-muted">
-              One-click: Log in with Google uses the embedded installed-app client (like
-              OmniRoute). Optional: paste your own Client ID + Secret below to override
-              (stored vault-sealed), or paste a refresh token and Import instead.
+              One-click: Log in with Google uses the embedded installed-app client (like OmniRoute).
+              Optional: paste your own Client ID + Secret below to override (stored vault-sealed),
+              or paste a refresh token and Import instead.
             </p>
             <input
               bind:value={agClientId}
@@ -215,6 +205,26 @@
               placeholder="OAuth Client Secret (optional override)"
               class="w-full px-2.5 py-1.5 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary font-mono"
             />
+            <input
+              bind:value={agProjectId}
+              placeholder="Project ID (optional, e.g. aicode-consumers)"
+              class="w-full px-2.5 py-1.5 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary font-mono"
+            />
+            <p class="text-[11px] text-text-muted">
+              Only if model sync fails with onboardUser 429 / project unresolved: paste the Cloud
+              Code project id (consumer accounts: aicode-consumers), then log in/import, or save it
+              to the existing connection below.
+            </p>
+            {#if reconnectConnectionId}
+              <button
+                type="button"
+                onclick={onAntigravitySetProject}
+                disabled={isConnecting || !agProjectId.trim()}
+                class="w-full py-1.5 text-xs font-semibold rounded-[8px] bg-surface-2 hover:bg-surface-3 border border-border disabled:opacity-50 cursor-pointer"
+              >
+                Save project ID to this connection
+              </button>
+            {/if}
             <button
               type="button"
               onclick={onAntigravityLogin}

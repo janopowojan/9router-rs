@@ -73,7 +73,8 @@ pub struct WarpConfig {
     /// Provider allowlist (generic slugs; defaults
     /// `zen`/`kilo`, custom providers opt in by slug).
     pub lanes: Vec<String>,
-    /// Max rotation hops per request (default 3, hard max 5).
+    /// Automatic rotation hops per request (default
+    /// 3, hard max 15, 75s per-request deadline).
     pub max_hops: i64,
     /// Proactive: turns on one egress before rotating.
     pub proactive_turns: i64,
@@ -81,16 +82,18 @@ pub struct WarpConfig {
     pub proactive_minutes: i64,
     /// Minimum seconds between proactive rotations.
     pub min_rotate_seconds: i64,
-    /// Pre-warmed spare sessions kept ready (0..=5).
+    /// Pre-verified bench spares kept ready (0..=5,
+    /// default 3, best-scored promotes first).
     pub spare_count: i64,
     /// Pooled registrations (H2 CONNECT-IP identity pool;
     /// H3 L4 rotates per session on one registration).
     pub pool_size: i64,
     /// Bounded egress-sampling attempts per rotation.
     pub sample_attempts: i64,
-    /// Burnt-egress expiry, minutes (default 60, far
-    /// shorter than UTC midnight so a long rotation run
-    /// cannot exhaust the shared egress pool; 1440 max).
+    /// Burnt-egress expiry, minutes (default 60;
+    /// zen/kilo per-IP cooldown expires at UTC
+    /// midnight, manual value ignored there;
+    /// custom lanes use this value; 1440 max).
     pub burnt_minutes: i64,
     /// Registration-API 429 cooldown, minutes (persisted).
     pub registration_cooldown_minutes: i64,
@@ -100,28 +103,6 @@ pub struct WarpConfig {
     /// Endpoint override `ip[:port]`; empty = enrolled
     /// endpoint + known anycast failover list.
     pub endpoint: String,
-    /// Preferred egress region: `any`, `apac`, `asia`,
-    /// `europe`, `north-america`, `south-america`,
-    /// `oceania`, `africa`, or `middle-east`. Sampling
-    /// retries bounded by `sample_attempts` for a colo in
-    /// region; status reports match honestly.
-    pub region: String,
-    /// Strict region: mismatch after sampling fails
-    /// closed instead of accepting best-effort egress.
-    pub region_strict: bool,
-    /// Country rotation loop (ISO alpha-2, e.g.
-    /// `[ID, SG, MY]`): each rotation (manual,
-    /// reactive, proactive) advances the preferred
-    /// egress country to the next in the list, looping
-    /// back; burnt countries are skipped. Empty = off
-    /// (region preference alone). Anycast may not
-    /// deliver the country; sampling prefers it and
-    /// status reports match honestly.
-    pub countries: Vec<String>,
-    /// Current country target for this build/rotation
-    /// (supervisor-set from `countries`; stored config
-    /// normalizes it from `country`, usually empty).
-    pub country: String,
     /// Idle minutes before the supervisor drops sessions
     /// (0 = keep warm). Next request re-establishes.
     pub idle_minutes: i64,
@@ -186,7 +167,7 @@ impl WarpConfig {
     #[must_use]
     pub fn doctor_line(&self) -> String {
         format!(
-            "warp:     {} (proactive {}, reactive {}, lanes {}, max hops {}, transport {}, spares {}, pool {}, countries {})",
+            "warp:     {} (proactive {}, reactive {}, lanes {}, max hops {}, transport {}, spares {}, pool {})",
             if self.enabled { "enabled" } else { "off" },
             if self.proactive() { "on" } else { "off" },
             if self.reactive() { "on" } else { "off" },
@@ -194,19 +175,23 @@ impl WarpConfig {
             self.max_hops,
             self.transport,
             self.spare_count,
-            self.pool_size,
-            if self.countries.is_empty() {
-                "-".to_string()
-            } else {
-                self.countries.join("->")
-            }
+            self.pool_size
         )
     }
 
     /// Whether `lane` (provider slug) routes via warp.
     #[must_use]
     pub fn lane_enabled(&self, lane: &str) -> bool {
-        self.enabled && self.lanes.iter().any(|l| l == lane)
+        // Legacy lane spellings name the same lane
+        // (`ag`/`antigravity` -> `antigravity-cli`, `kr` -> `kiro`).
+        fn canonical(lane: &str) -> &str {
+            match lane {
+                "ag" | "agy" | "antigravity" => "antigravity-cli",
+                "kr" => "kiro",
+                other => other,
+            }
+        }
+        self.enabled && self.lanes.iter().any(|l| canonical(l) == canonical(lane))
     }
 }
 

@@ -488,7 +488,46 @@ fn oauth_union_paid_free_and_owner_pick() {
         Some("kiro-free".to_string())
     );
     assert_eq!(store.connection_for_model("kiro", &ids, "nope"), None);
+    // Auth failover walks every owner, routing order.
+    assert_eq!(
+        store.connections_for_model("kiro", &ids, "auto"),
+        vec!["kiro-free".to_string(), "kiro-paid".to_string()]
+    );
+    assert_eq!(
+        store.connections_for_model("kiro", &ids, "nope"),
+        Vec::<String>::new()
+    );
     assert!(is_connection_key("kiro:kiro-paid"));
     assert!(!is_connection_key("kiro:bad/key"));
     assert!(!is_connection_key("opencode:x"));
+}
+
+#[test]
+fn prune_never_judges_kr_ag_dead_and_allowlist_never_empties() {
+    let sup = supported(Some(vec!["big-pickle"]), Some(vec!["kilo-auto/free"]));
+    let names = Vec::new();
+    let disabled = BTreeMap::new();
+    // OAuth/builtin prefixes are Unknown to this store:
+    // never replaced with a Kilo model; legacy `ag/`
+    // heals to canonical `agy/` (heal-only persists).
+    assert_eq!(
+        prune_allowlist(
+            &["kr/claude-opus-4.5".into(), "ag/gemini-3-pro".into()],
+            &sup,
+            &names,
+            &disabled
+        ),
+        Some(vec![
+            "kr/claude-opus-4.5".to_string(),
+            "agy/gemini-3-pro".to_string()
+        ])
+    );
+    // All dead + no replacement candidate: fail-closed
+    // sentinel, never empty (= allow-all).
+    let empty = supported(Some(vec![]), Some(vec![]));
+    assert_eq!(
+        prune_allowlist(&["beam-free".into()], &empty, &names, &disabled),
+        Some(vec!["__deleted__".to_string()])
+    );
+    assert!(is_connection_key("openai-compatible-chat-cf:conn-1"));
 }

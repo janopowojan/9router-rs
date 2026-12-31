@@ -173,6 +173,226 @@ pub fn listing_is_free(entry: &Value, id: &str) -> bool {
         && zero(&js_opt_prop(&js_opt_prop(&text, "output"), "price"))
 }
 
+/// Thinking/reasoning evidence in one generic listing
+/// entry (Harry: `TokenHarbor` sync works, thinking not
+/// detected — generic rows never set `reasoning`).
+/// Explicit listing fields first, then conservative
+/// id/name heuristics for known thinking families.
+#[must_use]
+pub fn listing_reasoning(entry: &Value, id: &str, name: &str) -> bool {
+    let flag = |v: &Value| matches!(v, Value::Bool(true));
+    for key in [
+        "reasoning",
+        "thinking",
+        "supports_reasoning",
+        "supportsReasoning",
+        "supports_thinking",
+        "supportsThinking",
+        "thinkingEffortSupported",
+    ] {
+        if flag(&js_opt_prop(entry, key)) {
+            return true;
+        }
+    }
+    for parent in ["capabilities", "caps", "features"] {
+        let caps = js_opt_prop(entry, parent);
+        for key in ["reasoning", "thinking"] {
+            if flag(&js_opt_prop(&caps, key)) {
+                return true;
+            }
+        }
+        if let Value::Array(items) = &caps
+            && items.iter().any(|item| {
+                matches!(
+                    item.text_or_empty(),
+                    "reasoning" | "thinking" | "reasoning_effort"
+                )
+            })
+        {
+            return true;
+        }
+    }
+    // `reasoning: {supported_efforts: [...]}` object shape.
+    let reasoning_node = js_opt_prop(entry, "reasoning");
+    if matches!(reasoning_node, Value::Object(_))
+        && (matches!(
+            js_opt_prop(&reasoning_node, "supported_efforts"),
+            Value::Array(_)
+        ) || flag(&js_opt_prop(&reasoning_node, "supported")))
+    {
+        return true;
+    }
+    for key in ["supported_parameters", "supportedParameters"] {
+        if let Value::Array(items) = js_opt_prop(entry, key)
+            && items.iter().any(|item| {
+                matches!(
+                    item.text_or_empty(),
+                    "reasoning" | "reasoning_effort" | "include_reasoning" | "thinking"
+                )
+            })
+        {
+            return true;
+        }
+    }
+    let hay = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
+    if hay.contains("thinking") || hay.contains("reasoning") || hay.contains("qwq") {
+        return true;
+    }
+    let bare = id
+        .rsplit('/')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches(":free")
+        .to_ascii_lowercase();
+    [
+        "o1",
+        "o3",
+        "o4",
+        "deepseek-r",
+        "gpt-5",
+        "claude-opus-4",
+        "claude-sonnet-4",
+    ]
+    .iter()
+    .any(|prefix| bare.starts_with(prefix))
+        || bare.contains("-r1")
+        || (bare.contains("gemini")
+            && (bare.contains("pro")
+                || bare.starts_with("gemini-2.5")
+                || bare.starts_with("gemini-3")))
+        || bare.starts_with("gpt-oss")
+        || bare.starts_with("glm-5")
+        || bare.starts_with("qwen3")
+        || bare.starts_with("kimi-k")
+        || bare.starts_with("deepseek")
+        || bare.starts_with("minimax-m2")
+}
+
+/// Vision evidence: explicit flags, else Gemini chat
+/// families are multimodal (embedding/imagen/veo/tts/aqa
+/// are not) — the OpenAI-compat listing carries no
+/// modality fields (Harry: Gemini vision not detected).
+fn listing_vision(entry: &Value, id: &str) -> bool {
+    let bare = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+    ["vision", "supports_vision", "supportsVision"]
+        .iter()
+        .any(|key| matches!(js_opt_prop(entry, key), Value::Bool(true)))
+        || (bare.starts_with("gemini-")
+            && !bare.contains("embedding")
+            && !bare.contains("imagen")
+            && !bare.contains("veo")
+            && !bare.contains("tts")
+            && !bare.contains("aqa"))
+        || bare.contains("vision")
+        || bare.starts_with("llama-4-scout")
+        || bare.starts_with("gemma-3")
+        || bare.starts_with("mistral-small-3.1")
+        || matches!(bare.as_str(), "glm-5.4" | "glm-5.3-flash")
+}
+
+/// Per-model reasoning effort levels from listing shapes:
+/// `reasoning.supported_efforts`, `supported_efforts`, or
+/// `reasoning_efforts` string arrays. Empty = generic ladder.
+fn listing_efforts(entry: &Value) -> Vec<String> {
+    let reasoning_node = js_opt_prop(entry, "reasoning");
+    for node in [
+        js_opt_prop(&reasoning_node, "supported_efforts"),
+        js_opt_prop(entry, "supported_efforts"),
+        js_opt_prop(entry, "reasoning_efforts"),
+        js_opt_prop(entry, "thinking_levels"),
+    ] {
+        if let Value::Array(items) = node {
+            let efforts: Vec<String> = items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .filter(|effort| !effort.is_empty())
+                .collect();
+            if !efforts.is_empty() {
+                return efforts;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Tool-call support evidence: explicit flags, a
+/// `capabilities` array naming tools, or
+/// `supported_parameters` naming `tools`. `None` = unknown
+/// (never invented; callers default).
+fn listing_tools(entry: &Value) -> Option<bool> {
+    for key in ["supports_tools", "supportsTools", "tool_calling", "tools"] {
+        if let Some(value) = js_opt_prop(entry, key).as_bool() {
+            return Some(value);
+        }
+    }
+    for parent in ["capabilities", "caps", "features"] {
+        let caps = js_opt_prop(entry, parent);
+        if let Some(value) = js_opt_prop(&caps, "tools").as_bool() {
+            return Some(value);
+        }
+        if let Value::Array(items) = &caps
+            && items
+                .iter()
+                .any(|item| matches!(item.text_or_empty(), "tools" | "tool_calling"))
+        {
+            return Some(true);
+        }
+    }
+    for key in ["supported_parameters", "supportedParameters"] {
+        if let Value::Array(items) = js_opt_prop(entry, key)
+            && items
+                .iter()
+                .any(|item| matches!(item.text_or_empty(), "tools" | "tool_choice"))
+        {
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// Input modalities from listing shapes: top-level /
+/// nested `input_modalities`, `architecture.modality`
+/// (`text+image->text`), vision heuristics.
+fn listing_input(entry: &Value, id: &str) -> Vec<String> {
+    let mut input = vec!["text".to_string()];
+    if let Value::Array(items) = js_opt_prop(entry, "input_modalities")
+        && items
+            .iter()
+            .any(|item| item.text_or_empty().starts_with("image"))
+    {
+        input.push("image".to_string());
+    }
+    // `architecture.modality: "text+image->text"`.
+    let modality = js_opt_prop(&js_opt_prop(entry, "architecture"), "modality")
+        .text_or_empty()
+        .to_string();
+    if modality
+        .split("->")
+        .next()
+        .is_some_and(|inputs| inputs.split('+').any(|part| part.trim() == "image"))
+        && !input.iter().any(|i| i == "image")
+    {
+        input.push("image".to_string());
+    }
+    for parent in ["architecture", "modalities"] {
+        let node = js_opt_prop(entry, parent);
+        for key in ["input_modalities", "input"] {
+            if let Value::Array(items) = js_opt_prop(&node, key)
+                && items
+                    .iter()
+                    .any(|item| item.text_or_empty().starts_with("image"))
+                && !input.iter().any(|i| i == "image")
+            {
+                input.push("image".to_string());
+            }
+        }
+    }
+    if listing_vision(entry, id) && !input.iter().any(|i| i == "image") {
+        input.push("image".to_string());
+    }
+    input
+}
+
 /// Parse a generic OpenAI-shaped listing (`data[].id`, with
 /// `name` / `context_length` when present) for a local or
 /// custom lane. No free/paid filtering here (the sync mode
@@ -210,15 +430,69 @@ pub fn parse_generic_listing(
                 .text_or_empty()
                 .to_string();
         }
-        let context = saturating_int64(js_number(&js_opt_prop(entry, "context_length")));
+        // Caps from listing fields (Harry: context + max
+        // output like bansos, all providers): several
+        // spellings across OpenAI/OpenRouter/Anthropic
+        // listings; synced overlay fills gaps later.
+        let limit = |keys: &[&str]| -> i64 {
+            for key in keys {
+                let value = saturating_int64(js_number(&js_opt_prop(entry, key)));
+                if value > 0 {
+                    return value;
+                }
+            }
+            // Nested shapes: `limits{}`, OpenRouter
+            // `top_provider{}`, and `limit{context,output}`.
+            for parent in ["limits", "top_provider", "limit"] {
+                let node = js_opt_prop(entry, parent);
+                for key in keys {
+                    let value = saturating_int64(js_number(&js_opt_prop(&node, key)));
+                    if value > 0 {
+                        return value;
+                    }
+                }
+            }
+            0
+        };
+        let context = limit(&[
+            "context_length",
+            "contextWindow",
+            "context_window",
+            "max_context_tokens",
+            "maxInputTokens",
+            "inputTokenLimit",
+            "context",
+            "max_model_len",
+        ]);
+        let max_tokens = limit(&[
+            "max_output_tokens",
+            "maxOutputTokens",
+            "max_completion_tokens",
+            "max_tokens",
+            "maxOutput",
+            "outputTokenLimit",
+            "output",
+        ]);
+        let input = listing_input(entry, &id);
         let paid = !listing_is_free(entry, &id);
+        let efforts = listing_efforts(entry);
+        let reasoning = listing_reasoning(entry, &id, &name) || !efforts.is_empty();
         models.push(ModelDef {
             paid,
+            reasoning,
+            supports_tools: listing_tools(entry),
+            efforts: efforts.clone(),
+            compat: crate::zen::catalog::Compatibility {
+                supports_reasoning_effort: reasoning,
+                ..crate::zen::catalog::Compatibility::default()
+            },
             name: if name.is_empty() { id.clone() } else { name },
             kind: listing_kind(entry),
             id,
             source: source.to_string(),
             context_window: context.max(0),
+            max_tokens: max_tokens.max(0),
+            input,
             ..ModelDef::default()
         });
     }
@@ -226,6 +500,165 @@ pub fn parse_generic_listing(
         return Err(format!("{source} models listing is empty"));
     }
     Ok(models)
+}
+
+/// Curated Cloudflare Workers AI text models the
+/// free daily Neuron allocation is spent on: sync
+/// intersects the live `models/search` listing with
+/// this allowlist, so platform-catalogue rows that
+/// are deprecated, licence-gated, non-chat or simply
+/// not curated never publish. A name Cloudflare
+/// retires drops out at the next sync (intersection,
+/// not a static list served blind).
+pub const CLOUDFLARE_FREE_ALLOWLIST: [&str; 12] = [
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "@cf/meta/llama-3.1-8b-instruct-fast",
+    "@cf/meta/llama-3.1-8b-instruct-fp8",
+    "@cf/meta/llama-4-scout-17b-16e-instruct",
+    "@cf/meta/llama-3.2-3b-instruct",
+    "@cf/meta/llama-3.2-1b-instruct",
+    "@cf/openai/gpt-oss-120b",
+    "@cf/openai/gpt-oss-20b",
+    "@cf/qwen/qwen2.5-coder-32b-instruct",
+    "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",
+    "@cf/mistralai/mistral-small-3.1-24b-instruct",
+    "@cf/google/gemma-3-12b-it",
+];
+
+/// Parse one page of Cloudflare's official
+/// `GET …/ai/models/search` listing
+/// (`{result: [{name, task: {name}, properties:
+/// [{property_id, value}]}], result_info:
+/// {total_pages}}`): Text Generation rows only.
+/// Rows in [`CLOUDFLARE_FREE_ALLOWLIST`] are
+/// `paid = false` (curated free allocation); every
+/// other Text Generation row publishes `paid = true`
+/// so the sync free/all toggle decides, not the parser,
+/// context from the `context_window` property when
+/// the listing carries it. Returns the page's models
+/// plus the listing's total page count for the
+/// caller's bounded pagination.
+///
+/// # Errors
+/// Named failure: non-2xx status or malformed JSON.
+/// An empty intersection is not an error here (a
+/// later page may carry the curated rows); the
+/// caller judges the aggregated list.
+pub fn parse_cloudflare_search(
+    status: i64,
+    body: &str,
+) -> Result<(Vec<ModelDef>, Option<i64>), String> {
+    if !(200..=299).contains(&status) {
+        return Err(format!("cf models listing HTTP {status}"));
+    }
+    let listing = Value::parse(body).map_err(|_| "cf models listing malformed JSON".to_string())?;
+    let total_pages = {
+        let pages = saturating_int64(js_number(&js_opt_prop(
+            &js_opt_prop(&listing, "result_info"),
+            "total_pages",
+        )));
+        (pages > 0).then_some(pages)
+    };
+    let entries = match js_opt_prop(&listing, "result") {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    };
+    let mut models = Vec::new();
+    for entry in &entries {
+        let name = js_opt_prop(entry, "name").text_or_empty().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let paid = !CLOUDFLARE_FREE_ALLOWLIST.contains(&name.as_str());
+        let task = js_opt_prop(&js_opt_prop(entry, "task"), "name")
+            .text_or_empty()
+            .to_string();
+        if !task.is_empty() && task != "Text Generation" {
+            continue;
+        }
+        let mut context = 0i64;
+        if let Value::Array(properties) = js_opt_prop(entry, "properties") {
+            for property in &properties {
+                if js_opt_prop(property, "property_id").text_or_empty() == "context_window" {
+                    let raw = js_opt_prop(property, "value");
+                    context = saturating_int64(js_number(&raw));
+                    if context <= 0 {
+                        context = raw
+                            .text_or_empty()
+                            .trim()
+                            .parse::<i64>()
+                            .unwrap_or_default()
+                            .max(0);
+                    }
+                }
+            }
+        }
+        let mut input = vec!["text".to_string()];
+        if listing_vision(entry, &name) {
+            input.push("image".to_string());
+        }
+        models.push(ModelDef {
+            paid,
+            reasoning: listing_reasoning(entry, &name, &name),
+            name: name.clone(),
+            id: name,
+            source: "cf".to_string(),
+            context_window: context.max(0),
+            input,
+            ..ModelDef::default()
+        });
+    }
+    Ok((models, total_pages))
+}
+
+/// Merge Google native `GET /v1beta/models` details
+/// (`inputTokenLimit`/`outputTokenLimit`/`displayName`)
+/// into OpenAI-compat rows, which carry ids only. Native
+/// rows absent from the compat list are ignored; compat
+/// rows without a native twin keep listing caps.
+pub fn merge_gemini_native_details(models: &mut [ModelDef], native_body: &str) {
+    let Ok(listing) = Value::parse(native_body) else {
+        return;
+    };
+    let Value::Array(entries) = js_opt_prop(&listing, "models") else {
+        return;
+    };
+    for entry in &entries {
+        let name = js_opt_prop(entry, "name").text_or_empty().to_string();
+        let bare = name.rsplit('/').next().unwrap_or(&name);
+        if bare.is_empty() {
+            continue;
+        }
+        let Some(model) = models
+            .iter_mut()
+            .find(|m| m.id == bare || m.id.rsplit('/').next() == Some(bare))
+        else {
+            continue;
+        };
+        let context = saturating_int64(js_number(&js_opt_prop(entry, "inputTokenLimit")));
+        if context > 0 {
+            model.context_window = context;
+        }
+        let output = saturating_int64(js_number(&js_opt_prop(entry, "outputTokenLimit")));
+        if output > 0 {
+            model.max_tokens = output;
+        }
+        let display = js_opt_prop(entry, "displayName")
+            .text_or_empty()
+            .to_string();
+        if !display.is_empty() && (model.name.is_empty() || model.name == model.id) {
+            model.name = display;
+        }
+        if listing_reasoning(entry, bare, &model.name) {
+            model.reasoning = true;
+        }
+        if bare.starts_with("gemini-")
+            && !bare.contains("embedding")
+            && !model.input.iter().any(|i| i == "image")
+        {
+            model.input.push("image".to_string());
+        }
+    }
 }
 
 /// Where a lane's currently served list came from.
@@ -455,6 +888,13 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].name, "Local A");
         assert_eq!(models[0].context_window, 8192);
+        let body = r#"{"data":[{"id":"caps-x","context_length":262144,
+            "max_completion_tokens":65536,
+            "architecture":{"input_modalities":["text","image"]}}]}"#;
+        let caps = parse_generic_listing(200, body, "tokenharbor").expect("caps");
+        assert_eq!(caps[0].context_window, 262_144);
+        assert_eq!(caps[0].max_tokens, 65_536);
+        assert!(caps[0].input.iter().any(|i| i == "image"));
         assert_eq!(models[1].name, "Claude X", "anthropic display_name");
         assert!(parse_generic_listing(200, r#"{"data":[]}"#, "local").is_err());
         let body = r#"{"data":[{"id":"img-1","kind":"image"},
@@ -466,6 +906,26 @@ mod tests {
         let models = parse_generic_listing(200, body, "local").expect("kinds");
         let kinds: Vec<&str> = models.iter().map(|m| m.kind.as_str()).collect();
         assert_eq!(kinds, ["image", "image", "tts", "tts", "stt", ""]);
+    }
+
+    #[test]
+    fn gemini_compat_plus_native_details_caps() {
+        // Compat listing: ids only. Native merge supplies
+        // limits; heuristics supply thinking/vision.
+        let body = r#"{"data":[{"id":"models/gemini-2.5-flash"},
+            {"id":"models/text-embedding-004"}]}"#;
+        let mut models = parse_generic_listing(200, body, "gemini").expect("gemini");
+        assert!(models[0].reasoning);
+        assert!(models[0].input.iter().any(|i| i == "image"));
+        merge_gemini_native_details(
+            &mut models,
+            r#"{"models":[{"name":"models/gemini-2.5-flash",
+                "displayName":"Gemini 2.5 Flash",
+                "inputTokenLimit":1048576,"outputTokenLimit":65536}]}"#,
+        );
+        assert_eq!(models[0].context_window, 1_048_576);
+        assert_eq!(models[0].max_tokens, 65_536);
+        assert_eq!(models[0].name, "Gemini 2.5 Flash");
     }
 
     #[test]
@@ -499,6 +959,101 @@ mod tests {
             ]
         );
         assert_eq!(models.iter().filter(|m| m.paid).count(), 3);
+    }
+
+    #[test]
+    fn generic_listing_reasoning_detection() {
+        // Harry: TokenHarbor thinking not detected.
+        let body = r#"{"data":[
+            {"id":"plain-chat"},
+            {"id":"flagged","reasoning":true},
+            {"id":"params","supported_parameters":["reasoning_effort"]},
+            {"id":"caps-x","capabilities":{"thinking":true}},
+            {"id":"vendor/claude-sonnet-4-6"},
+            {"id":"deepseek-r2:free"},
+            {"id":"gemini-3-pro"},
+            {"id":"named","name":"Acme Thinking Max"}
+        ]}"#;
+        let models = parse_generic_listing(200, body, "tokenharbor").expect("generic");
+        let thinking: Vec<&str> = models
+            .iter()
+            .filter(|m| m.reasoning)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            thinking,
+            [
+                "flagged",
+                "params",
+                "caps-x",
+                "vendor/claude-sonnet-4-6",
+                "deepseek-r2:free",
+                "gemini-3-pro",
+                "named"
+            ]
+        );
+    }
+
+    #[test]
+    fn cloudflare_search_flags_curated_allowlist_free() {
+        // Official models/search shape: result rows +
+        // result_info pagination. Curated rows publish
+        // free, other Text Generation rows paid (free/all
+        // toggle decides), non-text rows never publish.
+        let body = r#"{"success":true,"result":[
+            {"name":"@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+             "task":{"name":"Text Generation"},
+             "properties":[{"property_id":"context_window","value":"24000"}]},
+            {"name":"@cf/openai/gpt-oss-120b","task":{"name":"Text Generation"},
+             "properties":[{"property_id":"context_window","value":128000}]},
+            {"name":"@cf/meta/llama-3.2-11b-vision-instruct",
+             "task":{"name":"Text Generation"}},
+            {"name":"@cf/baai/bge-m3","task":{"name":"Text Embeddings"}},
+            {"name":"@cf/google/gemma-3-12b-it","task":{"name":"Image Classification"}}
+        ],"result_info":{"page":1,"per_page":100,"total_count":250,"total_pages":3}}"#;
+        let (models, total_pages) = parse_cloudflare_search(200, body).expect("cf parse");
+        assert_eq!(total_pages, Some(3));
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                "@cf/openai/gpt-oss-120b",
+                "@cf/meta/llama-3.2-11b-vision-instruct"
+            ]
+        );
+        assert!(!models[0].paid && !models[1].paid && models[2].paid);
+        assert!(models.iter().all(|m| m.source == "cf"));
+        assert_eq!(models[0].context_window, 24_000);
+        assert_eq!(models[1].context_window, 128_000);
+        assert!(models[1].reasoning, "gpt-oss reasoning");
+        assert!(
+            parse_cloudflare_search(401, body)
+                .unwrap_err()
+                .contains("401")
+        );
+        assert!(parse_cloudflare_search(200, "nope").is_err());
+        let (empty, _) = parse_cloudflare_search(200, r#"{"result":[]}"#).expect("empty page ok");
+        assert_eq!(empty.len(), 0);
+    }
+
+    #[test]
+    fn ollama_colon_ids_and_caps_survive_generic_listing() {
+        let body = r#"{"data":[
+            {"id":"qwen3:32b","context_length":262144},
+            {"id":"glm-5.3-flash"},
+            {"id":"llama3.2-vision:11b"}
+        ]}"#;
+        let models = parse_generic_listing(200, body, "ollama").expect("ollama");
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["qwen3:32b", "glm-5.3-flash", "llama3.2-vision:11b"]);
+        assert!(models[0].reasoning && models[0].context_window == 262_144);
+        assert!(models[1].reasoning);
+        assert!(
+            models[1].input.iter().any(|i| i == "image"),
+            "glm flash vision"
+        );
+        assert!(models[2].input.iter().any(|i| i == "image"));
     }
 
     #[test]
@@ -601,5 +1156,41 @@ mod tests {
             Some("https://ai-gateway.kilo.ai/api/v1/models")
         );
         assert_eq!(models_url("unknown-lane"), None);
+    }
+    #[test]
+    fn generic_listing_nested_caps_shapes() {
+        let body = r#"{"data":[
+          {"id":"a","top_provider":{"context_length":200000,"max_completion_tokens":32000},
+           "architecture":{"modality":"text+image->text"},
+           "reasoning":{"supported_efforts":["low","high"]},"supports_tools":true},
+          {"id":"b","limit":{"context":64000,"output":8000},"input_modalities":["text","image"],
+           "capabilities":["tools","reasoning"]},
+          {"id":"c","max_model_len":131072}
+        ]}"#;
+        let models = parse_generic_listing(200, body, "mine").expect("parse");
+        assert_eq!(models[0].context_window, 200_000);
+        assert_eq!(models[0].max_tokens, 32_000);
+        assert!(models[0].input.iter().any(|i| i == "image"));
+        assert_eq!(models[0].efforts, ["low", "high"]);
+        assert_eq!(models[0].supports_tools, Some(true));
+        assert!(models[0].compat.supports_reasoning_effort);
+        assert_eq!(models[1].context_window, 64_000);
+        assert_eq!(models[1].max_tokens, 8000);
+        assert!(models[1].reasoning);
+        assert_eq!(models[1].supports_tools, Some(true));
+        assert_eq!(models[2].context_window, 131_072);
+    }
+
+    #[test]
+    fn cloudflare_paid_flag_free_allowlist_only() {
+        let body = r#"{"result":[
+          {"name":"@cf/meta/llama-3.1-8b-instruct-fast","task":{"name":"Text Generation"}},
+          {"name":"@cf/paid/big","task":{"name":"Text Generation"}},
+          {"name":"@cf/embed","task":{"name":"Text Embeddings"}}
+        ],"result_info":{"total_pages":1}}"#;
+        let (models, _) = parse_cloudflare_search(200, body).expect("parse");
+        assert_eq!(models.len(), 2);
+        assert!(!models[0].paid);
+        assert!(models[1].paid);
     }
 }

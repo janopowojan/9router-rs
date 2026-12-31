@@ -13,6 +13,9 @@ export interface CreateConnectionPayload {
   defaultModel?: string
   /** Operator flag: keep serving while the rate-limit cooldown is active. */
   ignoreRateLimit?: boolean
+  /** Explicit per-connection private/loopback opt-in
+   * (Ollama Local; server also requires dashboard login). */
+  allowPrivateNetworking?: boolean
   providerSpecificData?: Record<string, unknown>
 }
 
@@ -22,6 +25,7 @@ export interface ValidateProviderResult {
   supported: boolean
   valid: boolean
   error?: string
+  models?: string[]
 }
 
 export interface ProviderNode {

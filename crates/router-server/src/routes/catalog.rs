@@ -65,10 +65,21 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
             models.extend(lane_models);
         }
         for (node, enabled) in &nodes {
-            let (node_models, _source) =
-                store
-                    .lane(&node.id)
-                    .availability(&node.id, *enabled, now, settings.interval_ms);
+            let lane = store.lane(&node.id);
+            let (mut node_models, _source) =
+                lane.availability(&node.id, *enabled, now, settings.interval_ms);
+            // GLM Coding Plan static fallback: the three
+            // plan-callable models publish as soon as a
+            // connection is active, before first sync;
+            // a synced list replaces them wholesale.
+            if *enabled
+                && lane.synced_at_ms.is_none()
+                && node_models.is_empty()
+                && let Some(row) = crate::providers::builtin::row_for_node(node)
+                && !row.static_models.is_empty()
+            {
+                node_models = crate::providers::builtin::static_model_defs(row);
+            }
             // availability() already yields nothing when
             // disabled or never-synced (no static fallback
             // for a node id); stale keeps the last good list.
@@ -84,19 +95,24 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
         // Kiro (O2): default-off — models publish only with
         // an active connection; synced list wins, static
         // free-plan fallback before first sync, kr/{bare}.
-        // Antigravity (O3): default-off like Kiro; ag/{bare}.
+        // AntigravityCLI (O3): default-off like Kiro; agy/{bare}.
         if crate::antigravity::has_active(state) {
-            let synced = store.lane("antigravity");
+            let synced = store.lane(crate::antigravity::PROVIDER_ID);
             let lane_models = if synced.synced_at_ms.is_some() && !synced.models.is_empty() {
                 synced.models
             } else {
                 crate::antigravity::static_free_models()
             };
             models.extend(lane_models.into_iter().map(|mut model| {
-                if !model.id.starts_with("ag/") {
-                    model.id = format!("ag/{}", model.id);
-                }
-                model.source = "antigravity".into();
+                // Canonical agy/ prefix; synced rows may
+                // still carry legacy ag/ (or bare) ids.
+                let bare = ["agy/", "ag/", "antigravity-cli/", "antigravity/"]
+                    .iter()
+                    .find_map(|prefix| model.id.strip_prefix(prefix))
+                    .unwrap_or(&model.id)
+                    .to_string();
+                model.id = format!("agy/{bare}");
+                model.source = crate::antigravity::PROVIDER_ID.into();
                 model
             }));
         }
@@ -150,7 +166,7 @@ pub(crate) fn model_sync_view(state: &AppState) -> Value {
         }
         // OAuth lanes (Kiro/Antigravity): same lane view so
         // sync mode/time/count are visible, not silent.
-        for lane in ["kiro", "antigravity"] {
+        for lane in ["kiro", crate::antigravity::PROVIDER_ID] {
             let enabled = if lane == "kiro" {
                 crate::kiro::has_active(state)
             } else {
@@ -461,7 +477,11 @@ pub(crate) async fn api_providers_client(State(state): State, uri: Uri) -> Json<
         &fresh_raw(&state),
         &zen_ids,
         &kilo_ids,
-        crate::routes::oauth::oauth_connection_rows(&state),
+        {
+            let mut rows = crate::routes::oauth::oauth_connection_rows(&state);
+            rows.extend(crate::routes::custom::custom_connection_rows(&state));
+            rows
+        },
         &crate::dashboard::api::ClientQuery {
             provider: &provider,
             account_status: &account_status,

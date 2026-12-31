@@ -4,7 +4,7 @@
 use super::super::json::{Json, parse_json};
 use super::super::load::{load_config_warnings, load_file, load_from_bytes};
 use super::super::precedence::{effective_bind, effective_port, start_args};
-use super::super::save::{config_file, write_json_atomic};
+use super::super::save::{config_file, write_atomic_0600, write_json_atomic};
 
 #[test]
 fn load_missing_and_invalid() {
@@ -168,17 +168,18 @@ fn caveman_wenyan_level_heals_to_full_flat_and_nested() {
 
 #[test]
 fn warp_defaults_off_fresh_and_imported() {
-    // Fresh: off, proactive on, Zen+Kilo, 3 hops (hard max 5).
+    // Fresh: off, proactive on, Zen+Kilo, automatic
+    // 3 hops (hard max 15), 3 bench spares.
     let (config, invalid) = load_from_bytes(None);
     assert!(!invalid);
     assert!(!config.warp.enabled);
     assert!(config.warp.proactive());
     assert_eq!(config.warp.lanes, ["zen", "kilo"]);
     assert_eq!(config.warp.max_hops, 3);
+    assert_eq!(config.warp.spare_count, 3);
     assert_eq!(config.warp.pool_size, 8);
     assert_eq!(config.warp.sample_attempts, 8);
     assert_eq!(config.warp.burnt_minutes, 60);
-    assert_eq!(config.warp.countries.len(), 0);
     // Imported without warp: same defaults.
     let (config, _) = load_from_bytes(Some(br#"{"port":20128}"#));
     assert!(!config.warp.enabled);
@@ -189,7 +190,17 @@ fn warp_defaults_off_fresh_and_imported() {
     assert!(config.warp.enabled);
     assert!(!config.warp.proactive());
     assert_eq!(config.warp.lanes, ["kilo", "custom-1"]);
-    assert_eq!(config.warp.max_hops, 5);
+    // kr/ag aliases heal to kiro/antigravity-cli lanes
+    // (inference-only opt-in); defaults stay zen/kilo.
+    let (alias, _) = load_from_bytes(Some(
+        br#"{"warp":{"enabled":true,"lanes":["kr","AG","kiro","antigravity"]}}"#,
+    ));
+    assert_eq!(alias.warp.lanes, ["kiro", "antigravity-cli"]);
+    assert!(alias.warp.lane_enabled("kiro"));
+    assert!(alias.warp.lane_enabled("antigravity-cli"));
+    assert!(alias.warp.lane_enabled("antigravity"));
+    assert!(alias.warp.lane_enabled("agy"));
+    assert_eq!(config.warp.max_hops, 15);
     // Junk heals to off/defaults, never enables.
     let (config, _) = load_from_bytes(Some(
         br#"{"warp":{"enabled":"yes","lanes":[],"maxHops":0}}"#,
@@ -215,16 +226,53 @@ fn warp_defaults_off_fresh_and_imported() {
     assert_eq!(config.warp.transport, "auto");
     assert_eq!(config.warp.endpoint, "");
     assert_eq!(config.warp.max_concurrent, 1024);
+    // Broken manual endpoint override migrates to
+    // automatic anycast; other overrides keep.
+    for broken in ["162.159.198.2", "162.159.198.2:443"] {
+        let raw = format!(r#"{{"warp":{{"enabled":true,"endpoint":"{broken}"}}}}"#);
+        let (config, _) = load_from_bytes(Some(raw.as_bytes()));
+        assert_eq!(config.warp.endpoint, "", "{broken}");
+    }
+    let (config, _) = load_from_bytes(Some(
+        br#"{"warp":{"enabled":true,"endpoint":"162.159.197.1"}}"#,
+    ));
+    assert_eq!(config.warp.endpoint, "162.159.197.1");
     assert!(!config.warp.lane_enabled("custom-1"));
-    // Country loop: array + comma string normalize,
-    // dedupe in order, invalid codes drop.
+    // Picker keys heal away: old stored region/countries dropped, never serialized back.
     let (config, _) = load_from_bytes(Some(
-        br#"{"warp":{"enabled":true,"countries":["id","SG","my","ID","bad","x1"]}}"#,
+        br#"{"warp":{"enabled":true,"region":"apac","regionStrict":true,"countries":["ID"],"country":"SG"}}"#,
     ));
-    assert_eq!(config.warp.countries, ["ID", "SG", "MY"]);
-    let (config, _) = load_from_bytes(Some(
-        br#"{"warp":{"enabled":true,"countries":"id, sg ,my"}}"#,
-    ));
-    assert_eq!(config.warp.countries, ["ID", "SG", "MY"]);
+    let text = serde_json::to_string(&config.warp).unwrap();
+    assert!(
+        !text.contains("region") && !text.contains("countries"),
+        "{text}"
+    );
     assert!(config.warp.lane_enabled("zen"));
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_never_follows_planted_temp_symlink() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("config-atomic-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "untouched").unwrap();
+    // Predictable temp names from the old scheme.
+    for name in [
+        "config.json.tmp",
+        &format!("config.json.{}.tmp", std::process::id()),
+    ] {
+        std::os::unix::fs::symlink(&victim, dir.join(name)).unwrap();
+    }
+    let file = dir.join("config.json");
+    write_atomic_0600(&file, b"{}\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}\n");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

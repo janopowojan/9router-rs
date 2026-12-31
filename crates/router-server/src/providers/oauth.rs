@@ -55,6 +55,14 @@ impl Store {
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
+        if !cols.iter().any(|c| c == "priority") {
+            self.conn
+                .execute(
+                    "ALTER TABLE oauth_connections ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| OpError::message(500, &e.to_string()))?;
+        }
         for col in ["dataWrappedDek", "dataCiphertext"] {
             if !cols.iter().any(|c| c == col) {
                 self.conn
@@ -68,6 +76,26 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Canonical-id compat: `AntigravityCLI` rows stored
+    /// under legacy provider `antigravity` (id hash keys
+    /// provider+email, prefix `antigravity-`) must be
+    /// reused on reconnect, not duplicated beside a
+    /// stale active row that chat would try first.
+    fn legacy_antigravity_id(&self, import: &OAuthImport<'_>) -> Option<String> {
+        if import.provider != "antigravity-cli" || import.email.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT id FROM oauth_connections \
+                 WHERE provider IN ('antigravity-cli','antigravity') \
+                 AND lower(email)=lower(?1) ORDER BY createdAt, rowid LIMIT 1",
+                [import.email],
+                |r| r.get(0),
+            )
+            .ok()
     }
 
     /// Insert/replace one `OAuth` connection (id = prefix +
@@ -90,7 +118,10 @@ impl Store {
         } else {
             self.seal_key(import.refresh)?
         };
-        let id = if import.id_prefix.ends_with('-') {
+        let legacy_id = self.legacy_antigravity_id(import);
+        let id = if let Some(legacy_id) = legacy_id {
+            legacy_id
+        } else if import.id_prefix.ends_with('-') {
             // Stable per account when the id_token named one:
             // a re-exchange with a rotated access token then
             // replaces the same row (and keeps its stored
@@ -140,6 +171,20 @@ impl Store {
             None
         };
         let (data_dek, data_ct) = kept_data.unwrap_or((data_dek, data_ct));
+        // A re-exchange that could not resolve the account
+        // email must not blank a stored one.
+        let kept_email: Option<String> = if import.email.is_empty() {
+            self.conn
+                .query_row(
+                    "SELECT email FROM oauth_connections WHERE id=?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .ok()
+        } else {
+            None
+        };
+        let email = kept_email.as_deref().unwrap_or(import.email);
         self.conn
             .execute(
                 "INSERT INTO oauth_connections \
@@ -150,13 +195,13 @@ impl Store {
                  ON CONFLICT(id) DO UPDATE SET provider=?2,authType=?3,name=?4,\
                   email=?5,machineId=?6,accessWrappedDek=?7,accessCiphertext=?8,\
                   refreshWrappedDek=?9,refreshCiphertext=?10,tokenDisplay=?11,\
-                  expiresAtMs=?12,updatedAt=?13,dataWrappedDek=?14,dataCiphertext=?15",
+                  expiresAtMs=?12,isActive=1,updatedAt=?13,dataWrappedDek=?14,dataCiphertext=?15",
                 rusqlite::params![
                     id,
                     import.provider,
                     import.auth_type,
                     import.name,
-                    import.email,
+                    email,
                     import.machine_id,
                     access_dek,
                     access_ct,
@@ -183,8 +228,8 @@ impl Store {
             .conn
             .prepare(
                 "SELECT id,provider,authType,name,email,tokenDisplay,\
-                 expiresAtMs,isActive,createdAt,updatedAt,dataWrappedDek,dataCiphertext \
-                 FROM oauth_connections ORDER BY createdAt, rowid",
+                 expiresAtMs,isActive,createdAt,updatedAt,dataWrappedDek,dataCiphertext,priority \
+                 FROM oauth_connections ORDER BY provider, priority, createdAt, rowid",
             )
             .map_err(|e| OpError::message(500, &e.to_string()))?;
         let rows = stmt
@@ -215,9 +260,13 @@ impl Store {
                 };
                 let mut view = json!({
                     "id": row.get::<_, String>(0)?,
-                    "provider": row.get::<_, String>(1)?,
+                    "provider": match row.get::<_, String>(1)?.as_str() {
+                        "antigravity" => "antigravity-cli".to_string(),
+                        other => other.to_string(),
+                    },
                     "authType": row.get::<_, String>(2)?,
                     "name": name,
+                    "priority": row.get::<_, i64>(12)?.max(1),
                     "isActive": active,
                     "createdAt": row.get::<_, String>(8)?,
                     "updatedAt": row.get::<_, String>(9)?,
@@ -320,7 +369,11 @@ impl Store {
         };
         Ok(Some(OAuthCredentials {
             id: id.to_string(),
-            provider,
+            provider: if provider == "antigravity" {
+                "antigravity-cli".to_string()
+            } else {
+                provider
+            },
             auth_type,
             email,
             access: open(&ad, &ac)?,
@@ -344,7 +397,11 @@ impl Store {
             |r| r.get::<_, String>(0),
         );
         match row {
-            Ok(provider) => Ok(Some(provider)),
+            Ok(provider) => Ok(Some(if provider == "antigravity" {
+                "antigravity-cli".to_string()
+            } else {
+                provider
+            })),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(OpError::message(500, &e.to_string())),
         }
@@ -357,15 +414,23 @@ impl Store {
     /// Store read failure.
     pub fn oauth_active_ids(&self, provider: &str) -> Result<Vec<String>, OpError> {
         self.ensure_oauth_schema()?;
+        // Canonical AntigravityCLI id also matches legacy
+        // stored rows, in the same priority/created order.
+        let legacy = if provider == "antigravity-cli" {
+            "antigravity"
+        } else {
+            provider
+        };
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT id FROM oauth_connections \
-                 WHERE provider=?1 AND isActive != 0 ORDER BY createdAt, rowid",
+                 WHERE provider IN (?1, ?2) AND isActive != 0 \
+                 ORDER BY priority, createdAt, rowid",
             )
             .map_err(|e| OpError::message(500, &e.to_string()))?;
         let rows = stmt
-            .query_map([provider], |r| r.get::<_, String>(0))
+            .query_map([provider, legacy], |r| r.get::<_, String>(0))
             .map_err(|e| OpError::message(500, &e.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| OpError::message(500, &e.to_string()))
@@ -422,7 +487,56 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Persist replaced sealed provider data (e.g. a
+    /// resolved Antigravity project) without touching
+    /// tokens.
+    ///
+    /// # Errors
+    /// Vault disabled or store failure.
+    pub fn oauth_update_data(&mut self, id: &str, data: &str, now_ms: i64) -> Result<(), OpError> {
+        self.ensure_oauth_schema()?;
+        let (dek, ct, _, _) = self.seal_key(data)?;
+        self.conn
+            .execute(
+                "UPDATE oauth_connections SET dataWrappedDek=?1,dataCiphertext=?2,                 updatedAt=?3 WHERE id=?4",
+                rusqlite::params![dek, ct, format_rfc3339(now_ms), id],
+            )
+            .map_err(|e| OpError::message(500, &e.to_string()))?;
+        Ok(())
+    }
+
+    /// Backfill the account email on a connection stored
+    /// without one (Kiro/Antigravity rows predate email
+    /// capture). Fill-only: a stored email is never
+    /// overwritten, and a non-email value is ignored.
+    ///
+    /// # Errors
+    /// Store failure.
+    pub fn oauth_update_email(
+        &mut self,
+        id: &str,
+        email: &str,
+        now_ms: i64,
+    ) -> Result<(), OpError> {
+        let email = email.trim();
+        if !email.contains('@') || email.len() > 320 {
+            return Ok(());
+        }
+        self.ensure_oauth_schema()?;
+        self.conn
+            .execute(
+                "UPDATE oauth_connections SET email=?1,updatedAt=?2 \
+                 WHERE id=?3 AND email=''",
+                rusqlite::params![email, format_rfc3339(now_ms), id],
+            )
+            .map_err(|e| OpError::message(500, &e.to_string()))?;
+        Ok(())
+    }
+}
+
 /// Opened `OAuth` credential material (never serialized).
+#[derive(Clone)]
 pub struct OAuthCredentials {
     pub id: String,
     pub provider: String,
@@ -433,6 +547,23 @@ pub struct OAuthCredentials {
     pub data: String,
     pub expires_at_ms: i64,
     pub active: bool,
+}
+
+impl std::fmt::Debug for OAuthCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Tokens/data are secrets: never Debug-print them.
+        f.debug_struct("OAuthCredentials")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("auth_type", &self.auth_type)
+            .field("email", &self.email)
+            .field("access", &"[REDACTED]")
+            .field("refresh", &"[REDACTED]")
+            .field("data", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("active", &self.active)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -522,6 +653,145 @@ mod tests {
     }
 
     #[test]
+    fn email_backfill_fills_once_and_rows_expose_it() {
+        let dir = temp_dir("email");
+        let mut store = Store::open(&dir, router_core::vault::Vault::new([7u8; 32])).expect("open");
+        // Kiro/Antigravity shape: stored without an email.
+        let id = store
+            .import_oauth(
+                &import("access-secret-value-123456", "refresh-1", ""),
+                1_700_000_000_000,
+            )
+            .expect("import");
+        let rows = store.oauth_rows(1_700_000_000_000).expect("rows");
+        assert!(rows[0].get("email").is_none(), "{}", rows[0]);
+        store
+            .oauth_update_email(&id, "not-an-email", 1_700_000_100_000)
+            .expect("ignore junk");
+        store
+            .oauth_update_email(&id, " Harry@Example.com ", 1_700_000_100_000)
+            .expect("backfill");
+        // Fill-only: a later resolve never overwrites.
+        store
+            .oauth_update_email(&id, "other@example.com", 1_700_000_200_000)
+            .expect("no overwrite");
+        let rows = store.oauth_rows(1_700_000_200_000).expect("rows");
+        assert_eq!(rows[0]["email"], "Harry@Example.com");
+        let creds = store
+            .oauth_credentials(&id)
+            .expect("creds")
+            .expect("present");
+        assert_eq!(creds.email, "Harry@Example.com");
+        // Re-exchange without an email keeps the stored one.
+        let again = store
+            .import_oauth(
+                &import("access-secret-value-123456", "", ""),
+                1_700_000_300_000,
+            )
+            .expect("re-exchange");
+        assert_eq!(id, again);
+        let rows = store.oauth_rows(1_700_000_300_000).expect("rows");
+        assert_eq!(rows[0]["email"], "Harry@Example.com");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_disable_enable_reorder_delete() {
+        let dir = temp_dir("toggle");
+        let mut store = Store::open(&dir, router_core::vault::Vault::new([7u8; 32])).expect("open");
+        let first = store
+            .import_oauth(
+                &import("access-one-123456", "refresh-1", "one@example.com"),
+                1_700_000_000_000,
+            )
+            .expect("import one");
+        let second = store
+            .import_oauth(
+                &import("access-two-123456", "refresh-2", "two@example.com"),
+                1_700_000_100_000,
+            )
+            .expect("import two");
+        let payload = |value: Value| value.as_object().expect("object").clone();
+        // Disable (numeric 0, UI shape): row + routing agree.
+        let active = store
+            .oauth_update_connection(
+                &first,
+                &payload(json!({ "isActive": 0 })),
+                1_700_000_200_000,
+            )
+            .expect("disable")
+            .expect("oauth row");
+        assert!(!active);
+        assert_eq!(
+            store.oauth_active_ids("codex").expect("active ids"),
+            vec![second.clone()]
+        );
+        let rows = store.oauth_rows(1_700_000_200_000).expect("rows");
+        let disabled = rows.iter().find(|row| row["id"] == first).expect("row");
+        assert_eq!(disabled["isActive"], 0);
+        assert_eq!(disabled["effectiveStatus"], "disabled");
+        // Rename + enable (bool shape).
+        let active = store
+            .oauth_update_connection(
+                &first,
+                &payload(json!({ "isActive": true, "name": "Main" })),
+                1_700_000_300_000,
+            )
+            .expect("enable")
+            .expect("oauth row");
+        assert!(active);
+        // Credential replacement is refused, never stored.
+        let refused = store
+            .oauth_update_connection(
+                &first,
+                &payload(json!({ "apiKey": "sk-nope" })),
+                1_700_000_300_000,
+            )
+            .expect_err("apiKey refused");
+        assert_eq!(refused.status, 400);
+        // Unknown id is None (caller 404/gap), not a fake ok.
+        assert_eq!(
+            store
+                .oauth_update_connection("nope", &payload(json!({ "isActive": 0 })), 0)
+                .expect("unknown"),
+            None
+        );
+        // Reorder: second moves up, priorities renumber.
+        let rows = store
+            .oauth_reorder_connection(&second, "up", 1_700_000_400_000)
+            .expect("reorder")
+            .expect("oauth rows");
+        assert_eq!(rows[0]["id"], second);
+        assert_eq!(rows[0]["priority"], 1);
+        assert_eq!(rows[1]["priority"], 2);
+        assert_eq!(
+            store.oauth_active_ids("codex").expect("active ids"),
+            vec![second.clone(), first.clone()]
+        );
+        // Disable then re-login reactivates the same row.
+        store
+            .oauth_update_connection(&first, &payload(json!({ "isActive": false })), 0)
+            .expect("disable again");
+        store
+            .import_oauth(
+                &import("access-one-rotated", "", "one@example.com"),
+                1_700_000_500_000,
+            )
+            .expect("re-login");
+        assert!(
+            store
+                .oauth_active_ids("codex")
+                .expect("ids")
+                .contains(&first)
+        );
+        // Delete removes exactly that account.
+        assert!(store.oauth_delete_connection(&first).expect("delete"));
+        assert!(!store.oauth_delete_connection(&first).expect("delete again"));
+        assert_eq!(store.oauth_rows(0).expect("rows").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn no_vault_refuses_import() {
         let dir = temp_dir("novault");
         let mut store = Store::open(&dir, router_core::vault::Vault::disabled()).expect("open");
@@ -529,6 +799,45 @@ mod tests {
             .import_oauth(&import("access-secret-value-123456", "", ""), 0)
             .expect_err("no vault");
         assert_eq!(refused.status, 400);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn rewrap_rotates_oauth_pairs_and_names_partial() {
+        let dir = temp_dir("rewrap");
+        let mut store = Store::open(&dir, router_core::vault::Vault::new([7u8; 32])).expect("open");
+        let mut with_data = import("access-secret-1", "refresh-secret-1", "a@example.com");
+        with_data.data = "{\"clientSecret\":\"synthetic\"}";
+        let id = store
+            .import_oauth(&with_data, 1_700_000_000_000)
+            .expect("import");
+        assert_eq!(store.sealed_pair_count(), 3);
+        let (rewrapped, failures) = store.rewrap_keys([8u8; 32]);
+        assert_eq!((rewrapped, failures.len()), (3, 0), "{failures:?}");
+        // Only the new master opens the rotated pairs.
+        store.set_vault(router_core::vault::Vault::new([8u8; 32]));
+        let creds = store
+            .oauth_credentials(&id)
+            .expect("creds")
+            .expect("present");
+        assert_eq!(creds.access, "access-secret-1");
+        assert_eq!(creds.refresh, "refresh-secret-1");
+        assert!(creds.data.contains("synthetic"));
+        // Partial pairs (either half torn) are named
+        // failures, and opening one is a 503, never the
+        // ciphertext passed through as a token.
+        store
+            .conn
+            .execute(
+                "UPDATE oauth_connections SET accessWrappedDek='', refreshCiphertext='' WHERE id=?1",
+                [&id],
+            )
+            .expect("tear pairs");
+        let (rewrapped, failures) = store.rewrap_keys([9u8; 32]);
+        assert_eq!(rewrapped, 1, "data pair still rotates: {failures:?}");
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(failures.iter().all(|f| f.contains("partial sealed pair")));
+        let refused = store.oauth_credentials(&id).expect_err("partial 503");
+        assert_eq!(refused.status, 503);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

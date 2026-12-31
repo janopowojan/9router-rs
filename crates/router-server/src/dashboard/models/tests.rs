@@ -321,7 +321,7 @@ fn caps_oauth_and_builtin_providers() {
     let mut catalog = catalog();
     for (id, source, paid) in [
         ("kr/claude-opus-4.5", "kiro", true),
-        ("ag/gemini-3-flash", "antigravity", false),
+        ("agy/gemini-3-flash", "antigravity-cli", false),
         ("gemini/gemini-2.5-flash", "gemini", false),
         ("tokenharbor/model:free", "tokenharbor", false),
     ] {
@@ -335,8 +335,15 @@ fn caps_oauth_and_builtin_providers() {
     for (spelling, canonical, model, free) in [
         ("kiro", "kiro", "kr/claude-opus-4.5", false),
         ("kr", "kiro", "kr/claude-opus-4.5", false),
-        ("antigravity", "antigravity", "ag/gemini-3-flash", true),
-        ("ag", "antigravity", "ag/gemini-3-flash", true),
+        (
+            "antigravity-cli",
+            "antigravity-cli",
+            "agy/gemini-3-flash",
+            true,
+        ),
+        ("antigravity", "antigravity-cli", "agy/gemini-3-flash", true),
+        ("ag", "antigravity-cli", "agy/gemini-3-flash", true),
+        ("agy", "antigravity-cli", "agy/gemini-3-flash", true),
         ("google", "gemini", "gemini/gemini-2.5-flash", true),
         ("tokenharbor", "tokenharbor", "tokenharbor/model:free", true),
     ] {
@@ -346,6 +353,28 @@ fn caps_oauth_and_builtin_providers() {
         assert_eq!(view["provider"], canonical, "{spelling}");
         assert_eq!(view["caps"][model]["free"], free, "{spelling}");
     }
+}
+
+#[test]
+fn detected_caps_unified_with_caps_view() {
+    // Model settings editor must read the same caps as the
+    // provider page (TokenHarbor 128k/4k regression).
+    let model = ModelDef {
+        id: "tokenharbor/think-x".into(),
+        source: "tokenharbor".into(),
+        reasoning: true,
+        context_window: 262_144,
+        max_tokens: 32_768,
+        input: vec!["text".into(), "image".into()],
+        ..ModelDef::default()
+    };
+    let detected = super::detected_caps_value(Some(&model), &SyncedPricing::empty());
+    assert_eq!(detected["contextWindow"], 262_144);
+    assert_eq!(detected["maxOutput"], 32_768);
+    assert_eq!(detected["reasoning"], true);
+    assert_eq!(detected["vision"], true);
+    let floor = super::detected_caps_value(None, &SyncedPricing::empty());
+    assert_eq!(floor["contextWindow"], 128_000);
 }
 
 #[test]
@@ -546,4 +575,29 @@ fn breakers_empty_and_active_cooldown() {
     assert_eq!(models[0]["model"], "iceman-free");
     assert_eq!(models[0]["state"], "cooling");
     assert_eq!(models[0]["retryAfterMs"], 60_000);
+}
+
+#[test]
+fn resolver_manual_wins_override_wins_all() {
+    let model = ModelDef {
+        id: "mine/model-x".into(),
+        source: "mine".into(),
+        context_window: 128_000,
+        max_tokens: 4_000,
+        input: vec!["text".into()],
+        ..ModelDef::default()
+    };
+    let raw = raw(json!({
+        "providerNodes": [{"id": "openai-compatible-chat-abc", "prefix": "mine"}],
+        "customModels": [{"providerAlias": "openai-compatible-chat-abc", "id": "model-x",
+            "contextWindow": 500_000, "maxOutput": 64_000,
+            "caps": {"vision": true, "reasoning": true, "tools": false,
+                     "thinkingLevels": ["low", "max"]}}],
+        "modelCapsOverrides": {"mine": {"model-x": {"contextWindow": 900_000}}}
+    }));
+    let resolved = super::resolve_caps(&model, &raw, &SyncedPricing::empty());
+    assert_eq!(resolved.context, 900_000);
+    assert_eq!(resolved.output, 64_000);
+    assert!(resolved.vision() && resolved.reasoning() && !resolved.tools());
+    assert_eq!(resolved.efforts, ["low", "max"]);
 }

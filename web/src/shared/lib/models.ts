@@ -30,10 +30,12 @@ export const PROVIDER_ID_TO_ALIAS: Record<string, string> = {
   'alicode-intl': 'alicode-intl',
   'alims-intl': 'alims-intl',
   'alitp-intl': 'alitp-intl',
-  autoclaw: 'autoclaw',
   qwencloud: 'qwencloud',
   anthropic: 'anthropic',
-  antigravity: 'ag',
+  'antigravity-cli': 'agy',
+  antigravity: 'agy',
+  agy: 'agy',
+  ag: 'agy',
   'agy-acp': 'agcpy',
   'opencode-acp': 'ocacp',
   'api-airforce': 'af',
@@ -7781,14 +7783,6 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
     { id: 'deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash 1017' },
   ],
-  autoclaw: [
-    { id: 'zai_auto', name: 'AutoClaw Auto' },
-    { id: 'zai_auto-fast', name: 'AutoClaw Auto-Fast' },
-    { id: 'zai_glm-x-preview', name: 'GLM-5.4 Preview' },
-    { id: 'zaicoding_glm-5.3', name: 'GLM 5.3' },
-    { id: 'zai_glm-5.3-flash', name: 'GLM 5.3 Flash' },
-    { id: 'zai_glm-5.3-flashx-legal', name: 'GLM 5.3 FlashX Legal' },
-  ],
   qwencloud: [
     { id: 'auto', name: 'Auto' },
     { id: 'qwen4-max', name: 'Qwen4 Max' },
@@ -8635,7 +8629,13 @@ export function getModelsByProviderId(providerId: string): ProviderModel[] {
   // PROVIDER_ID_TO_ALIAS holds the short *display* prefix (uiAlias) used to render
   // `cmc/<model>`. The two only coincide for some providers, so resolve by id first
   // and fall back to the alias instead of returning an empty catalog.
-  return PROVIDER_MODELS[providerId] || PROVIDER_MODELS[alias] || []
+  // AntigravityCLI static registry is keyed by the legacy `ag`
+  // alias; canonical id/prefix are antigravity-cli / agy.
+  const legacy =
+    providerId === 'antigravity-cli' || providerId === 'antigravity' || providerId === 'agy'
+      ? PROVIDER_MODELS['ag']
+      : undefined
+  return PROVIDER_MODELS[providerId] || PROVIDER_MODELS[alias] || legacy || []
 }
 
 export function getModelKind(m: unknown, fallback = 'llm'): string {

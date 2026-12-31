@@ -5,6 +5,7 @@
 
 pub mod builtin;
 pub mod oauth;
+mod oauth_manage;
 mod ops;
 mod store;
 #[cfg(test)]
@@ -62,6 +63,11 @@ pub struct Connection {
     pub default_model: String,
     pub ignore_rate_limit: bool,
     pub allow_private_networking: bool,
+    /// Per-connection account id (Cloudflare Workers
+    /// AI); empty for every other provider. Not a
+    /// secret: it rides the connection view so the
+    /// edit form and export/import keep it.
+    pub account_id: String,
     pub key_display: String,
     pub created_at: String,
     pub updated_at: String,
@@ -76,7 +82,11 @@ impl Connection {
         // Built-in rows report the catalog id as provider
         // (UI grouping matches the catalog entry); custom
         // rows keep the node id.
-        let provider = builtin::row_for_node(node).map_or(self.node_id.as_str(), |row| row.id);
+        let provider = builtin::provider_id_for_node(node);
+        // Cloudflare: report the effective account base
+        // (template substituted), never the raw template.
+        let base_url =
+            builtin::effective_base_url(node, self).unwrap_or_else(|_| node.base_url.clone());
         let mut row = json!({
             "id": self.id,
             "provider": provider,
@@ -89,7 +99,7 @@ impl Connection {
             "ignoreRateLimit": self.ignore_rate_limit,
             "allowPrivateNetworking": self.allow_private_networking,
             "providerSpecificData": {
-                "baseUrl": node.base_url,
+                "baseUrl": base_url,
                 "prefix": node.prefix,
                 "apiType": node.api_type,
                 "nodeName": node.name,
@@ -109,6 +119,9 @@ impl Connection {
         }
         if !self.default_model.is_empty() {
             row["defaultModel"] = json!(self.default_model);
+        }
+        if !self.account_id.is_empty() {
+            row["providerSpecificData"]["accountId"] = json!(self.account_id);
         }
         row
     }
@@ -192,12 +205,43 @@ pub async fn check_base_url_dns(
     let addresses = tokio::net::lookup_host((host.as_str(), 443))
         .await
         .map_err(|_| "DNS lookup failed - check the URL".to_string())?;
-    for address in addresses {
-        let ip = address.ip().to_string();
-        if crate::dashboard::stub::is_cloud_metadata_host(&ip)
-            || (crate::dashboard::stub::is_private_host(&ip) && !(allow_private && auth_on))
+    let ips: Vec<String> = addresses.map(|a| a.ip().to_string()).collect();
+    dns_answers_allowed(base_url, &host, &ips, allow_private, auth_on)
+}
+
+/// Built-in registry host over https (`TokenHarbor` /
+/// Gemini default node, not operator-repointed): the
+/// vendor domain is trusted, and device fake-IP DNS
+/// (Clash/sing-box 198.18/15, CGNAT 100.64/10 answers)
+/// otherwise trips the private-answer guard with a bare
+/// `URL not allowed` on all/free sync (Harry
+/// 2026-12-30). Metadata answers stay blocked; a
+/// repointed node (any other host, or http) keeps the
+/// full SSRF answer check.
+pub(crate) fn builtin_registry_host(base_url: &str, host: &str) -> bool {
+    base_url.starts_with("https://")
+        && builtin::BUILTINS
+            .iter()
+            .any(|row| crate::dashboard::stub::http_url_host(row.base_url).as_deref() == Some(host))
+}
+
+fn dns_answers_allowed(
+    base_url: &str,
+    host: &str,
+    ips: &[String],
+    allow_private: bool,
+    auth_on: bool,
+) -> Result<(), String> {
+    let trusted = builtin_registry_host(base_url, host);
+    for ip in ips {
+        if crate::dashboard::stub::is_cloud_metadata_host(ip)
+            || (!trusted
+                && crate::dashboard::stub::is_private_host(ip)
+                && !(allow_private && auth_on))
         {
-            return Err("URL not allowed".to_string());
+            return Err(format!(
+                "URL not allowed: {host} resolves to a blocked address"
+            ));
         }
     }
     Ok(())

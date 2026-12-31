@@ -14,25 +14,40 @@ pub mod regions;
 mod status;
 pub mod supervisor;
 
+mod bench;
 mod build;
 mod connectip;
+mod endpoints;
 mod fresh;
 mod register;
-mod rotate;
+mod rotation;
 mod session;
 mod socks;
+mod spike;
 mod tls;
 
-use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use tokio::net::TcpListener;
 
 use socks::DnsCache;
+
+/// Masked egress for info logs: truncated hash,
+/// never the stored IP (status API keeps actual).
+pub(super) fn masked_ip(ip: &str) -> String {
+    if ip.is_empty() {
+        return "-".to_string();
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in ip.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("ip#{:08x}", h & 0xffff_ffff)
+}
 
 const TRACE_HOST: &str = "www.cloudflare.com";
 const ZEN_HOST: &str = "opencode.ai";
@@ -135,13 +150,19 @@ pub struct Trace {
     pub colo: String,
 }
 
-pub(crate) async fn trace(port: u16, cache: &DnsCache) -> anyhow::Result<Trace> {
+pub(crate) async fn trace(
+    port: u16,
+    cache: &DnsCache,
+    deadline: Option<tokio::time::Instant>,
+) -> anyhow::Result<Trace> {
     // Primary hostname trace, fallback IP-literal trace
     // (1.1.1.1 serves cdn-cgi/trace, cert valid for the
     // IP): a reset on one target must not brick egress
     // sampling when the tunnel itself is healthy.
-    // Hard 10s sample budget total (primary+fallback):
-    // a hung trace must not multiply across attempts.
+    // Hard 10s sample budget total (primary+fallback),
+    // capped by the threaded rotation deadline when
+    // present: a hung trace must not multiply across
+    // attempts or outlive the rotation budget.
     let sampled = async {
         match trace_host(port, cache, TRACE_HOST).await {
             Ok(sampled) => Ok(sampled),
@@ -159,9 +180,13 @@ pub(crate) async fn trace(port: u16, cache: &DnsCache) -> anyhow::Result<Trace> 
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), sampled)
+    let budget = supervisor::deadline_capped(deadline, Duration::from_secs(10));
+    if budget.is_zero() {
+        anyhow::bail!("warp egress trace deadline exhausted (fail-closed)");
+    }
+    tokio::time::timeout(budget, sampled)
         .await
-        .context("warp egress trace timed out (10s budget)")?
+        .context("warp egress trace timed out (10s budget, deadline-capped)")?
 }
 
 async fn trace_host(port: u16, cache: &DnsCache, host: &str) -> anyhow::Result<Trace> {
@@ -288,66 +313,208 @@ pub(crate) async fn connect_driver(
     credentials: &register::Credentials,
     candidates: &[SocketAddr],
     transport: &str,
+    deadline: Option<tokio::time::Instant>,
 ) -> anyhow::Result<(Driver, &'static str, u128, SocketAddr)> {
     static UDP_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let h2_only = transport == "h2"
-        || (transport != "h3" && UDP_BLOCKED.load(std::sync::atomic::Ordering::Relaxed));
+    // Pin cooling: auto keeps scanning H3 (build.rs).
+    let pin_cooling = build::pin_cooling(credentials);
+    let h2_only = build::h2_short_circuit(
+        transport,
+        UDP_BLOCKED.load(std::sync::atomic::Ordering::Relaxed),
+        pin_cooling,
+    );
     if !h2_only {
         let mut last_error = None;
+        // Auto modes scan a bounded window per attempt:
+        // Harry device walked endpoint after endpoint
+        // (~1s EIO each) inside one sample attempt.
+        // The build loop rotates/excludes between
+        // attempts, so diversity survives the cap;
+        // forced h3 keeps the full list.
+        let scan = if transport == "h3" {
+            candidates.len()
+        } else {
+            candidates.len().min(3)
+        };
+        // Enrolled credential endpoint first: its SPKI pin
+        // is the one enrollment issued. Slot/attempt
+        // rotation pushed it out of the bounded scan
+        // window, so SIN builds only tried anycast
+        // endpoints whose certs fail the pin, then fell
+        // to the H2 pin (Harry cert-failed SIN 2026-12-30).
+        let mut ordered: Vec<SocketAddr> = Vec::with_capacity(scan);
+        if let Ok(enrolled) = credentials.endpoint()
+            && candidates.contains(&enrolled)
+        {
+            ordered.push(enrolled);
+        }
         for endpoint in candidates {
-            match tokio::time::timeout(
-                Duration::from_millis(2500),
-                session::Session::connect(tls, *endpoint),
-            )
-            .await
-            {
+            if ordered.len() >= scan {
+                break;
+            }
+            if !ordered.contains(endpoint) {
+                ordered.push(*endpoint);
+            }
+        }
+        for endpoint in &ordered {
+            // Per-endpoint budget capped by the threaded
+            // rotation deadline: the scan shares one
+            // budget instead of stacking 2.5s legs.
+            let budget = supervisor::deadline_capped(deadline, Duration::from_millis(2500));
+            if budget.is_zero() {
+                last_error = Some(anyhow::anyhow!(
+                    "warp connect deadline exhausted endpoint={endpoint} (fail-closed)"
+                ));
+                break;
+            }
+            match tokio::time::timeout(budget, session::Session::connect(tls, *endpoint)).await {
                 Ok(Ok(session)) => {
+                    // UDP works again: unlatch so a past
+                    // block does not pin auto to H2 forever.
+                    UDP_BLOCKED.store(false, std::sync::atomic::Ordering::Relaxed);
                     let ms = session.handshake.as_millis();
                     return Ok((Driver::H3(session), "h3", ms, *endpoint));
                 }
-                Ok(Err(error)) => last_error = Some(error),
+                Ok(Err(error)) => {
+                    last_error = Some(error.context(format!("endpoint={endpoint}")));
+                }
                 Err(_) => {
-                    last_error = Some(anyhow::anyhow!("h3 timed out (UDP blocked?)"));
+                    last_error = Some(anyhow::anyhow!(
+                        "h3 timed out (UDP blocked?) endpoint={endpoint}"
+                    ));
                 }
             }
         }
+        if let Some(error) = last_error.take() {
+            last_error = Some(build::with_tried_endpoints(error, &ordered));
+        }
         if transport == "h3" || transport == "auto-h3" {
-            if transport == "auto-h3" {
-                // Every H3 candidate failed to connect:
-                // remember UDP-blocked so later attempts
-                // do not rescan the whole list.
+            if transport == "auto-h3" && last_error.as_ref().is_some_and(should_latch_udp_blocked) {
+                // Only an H3 connect timeout evidences
+                // blocked UDP. Cert/pin, reset, and IO
+                // failures are endpoint/data-path scope:
+                // latching UDP_BLOCKED on any of them
+                // forced later builds onto the H2 pin
+                // endpoint, which cert-fails at SIN
+                // (probe 107/6 log-no-cert-spam).
                 UDP_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             return Err(
                 last_error.unwrap_or_else(|| anyhow::anyhow!("no warp endpoint candidates"))
             );
         }
-        UDP_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        if last_error.as_ref().is_some_and(should_latch_udp_blocked) {
+            UDP_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if pin_cooling {
+            return Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("no warp endpoint candidates"))
+                .context("warp h3 failed and h2 pin in cert cooldown; h3 diversity fallback"));
+        }
         tracing::info!("warp h3 unavailable, falling back to h2 connect-ip");
     }
-    connect_ip(tls, credentials, candidates).await
+    connect_ip(tls, credentials, candidates, deadline).await
+}
+
+/// UDP-blocked latch evidence: H3 connect timeout
+/// only. Any other failure (cert pin, reset, IO)
+/// must not pin later builds to the H2 endpoint.
+fn should_latch_udp_blocked(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("h3 timed out")
+}
+
+/// Process pin-failure memory: endpoint -> retry-after
+/// unix. A `CERTIFICATE_VERIFY_FAILED` pin does not heal
+/// between attempts/builds/rotations (Harry: 198.2
+/// attempts 3/4/6 repeated); cool it down 30min.
+fn pin_failures() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static FAILURES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn h2_pin_failed(endpoint: &SocketAddr, pin: &str) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    pin_failures().lock().is_ok_and(|map| {
+        map.get(&pin_failure_key(endpoint, pin))
+            .is_some_and(|until| *until > now)
+    })
+}
+
+/// Pin-failure memory key: endpoint + enrolled pin.
+/// A fresh registration on the same endpoint carries
+/// a NEW pin; keying by endpoint alone poisoned every
+/// later account's H2 leg for 30min after one cert
+/// failure (VM repro 2026-12-30).
+fn pin_failure_key(endpoint: &SocketAddr, pin: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    pin.hash(&mut hasher);
+    format!("{endpoint}#{:x}", hasher.finish())
+}
+
+fn record_pin_failure(endpoint: &SocketAddr, pin: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    if let Ok(mut map) = pin_failures().lock() {
+        map.insert(pin_failure_key(endpoint, pin), now + 1800);
+    }
 }
 
 async fn connect_ip(
     tls: &tls::TlsMaterial,
     credentials: &register::Credentials,
     candidates: &[SocketAddr],
+    deadline: Option<tokio::time::Instant>,
 ) -> anyhow::Result<(Driver, &'static str, u128, SocketAddr)> {
     // H2 pin scope is the enrolled credential endpoint
     // alone (device PASS18 FAIL5: anycast candidates
     // CERTIFICATE_VERIFY_FAILED, credential 198.2
     // worked). Auto fallback must not wander the H3
     // diversity list; two retries on the one endpoint.
-    let restricted = build::h2_candidates(credentials, candidates);
+    let restricted = endpoints::h2_candidates(credentials, candidates);
     let mut last_error = None;
     for endpoint in &restricted {
-        for _ in 0..2 {
-            match connectip::IpSession::connect(tls, credentials, *endpoint).await {
-                Ok(session) => {
-                    let ms = session.handshake.as_millis();
-                    return Ok((Driver::Ip(session), "h2-connect-ip", ms, *endpoint));
+        if h2_pin_failed(endpoint, &credentials.endpoint_pub_key) {
+            last_error = Some(anyhow::anyhow!(
+                "warp h2 pin endpoint={endpoint} in cert-failure cooldown (not retried)"
+            ));
+            continue;
+        }
+        if supervisor::deadline_remaining(deadline).is_some_and(|remaining| remaining.is_zero()) {
+            last_error = Some(anyhow::anyhow!(
+                "warp h2 connect deadline exhausted endpoint={endpoint} (fail-closed)"
+            ));
+            break;
+        }
+        // Single attempt: retrying a failed pin in-place
+        // only repeats CERTIFICATE_VERIFY_FAILED. The
+        // H2 leg shares the threaded rotation deadline
+        // (its internal 5s+8s budgets are capped by it).
+        let connect = connectip::IpSession::connect(tls, credentials, *endpoint);
+        let connected = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, connect)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "warp h2 connect deadline exhausted endpoint={endpoint} (fail-closed)"
+                    )
+                }),
+            None => Ok(connect.await),
+        };
+        match connected.and_then(|result| result) {
+            Ok(session) => {
+                let ms = session.handshake.as_millis();
+                return Ok((Driver::Ip(session), "h2-connect-ip", ms, *endpoint));
+            }
+            Err(error) => {
+                if build::classify_warp_error(&error) == "tls-pin" {
+                    record_pin_failure(endpoint, &credentials.endpoint_pub_key);
                 }
-                Err(error) => last_error = Some(error),
+                last_error = Some(error);
             }
         }
     }
@@ -356,361 +523,4 @@ async fn connect_ip(
     }))
 }
 
-/// Run `legs` against a fresh session's SOCKS front.
-async fn with_session<T, F, Fut>(
-    tls: &tls::TlsMaterial,
-    credentials: &register::Credentials,
-    endpoint: SocketAddr,
-    cache: &DnsCache,
-    legs: F,
-) -> anyhow::Result<(T, &'static str, u128)>
-where
-    F: FnOnce(u16) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<T>>,
-{
-    let (driver_state, transport, handshake_ms, _) =
-        connect_driver(tls, credentials, &[endpoint], "auto").await?;
-    let (listener, port) = bind_socks().await?;
-    let driver = tokio::spawn(serve_socks(
-        listener,
-        cache.clone(),
-        Arc::new(driver_state),
-        port,
-        Arc::new(tokio::sync::Semaphore::new(64)),
-    ));
-    let result = legs(port).await;
-    driver.abort();
-    Ok((result?, transport, handshake_ms))
-}
-
-/// 10 pooled-registration reconnects: egress change rate,
-/// duplicates, handshake cost. `CONNECT-IP` egress identity
-/// follows the registration (interface /64), so rotation
-/// pools pre-registered devices; L4 H3 rotates per session
-/// on one device (device leg proves that path).
-async fn reconnect_stats(
-    data_dir: &Path,
-    endpoint: SocketAddr,
-    cache: &DnsCache,
-) -> anyhow::Result<()> {
-    let mut egresses: Vec<String> = Vec::new();
-    for attempt in 1..=10 {
-        let pool_path = data_dir.join(format!("warp-spike-pool-{attempt}.json"));
-        let (pool_credentials, _) = register::load_or_register(&pool_path).await?;
-        let pool_tls = tls::prepare(&pool_credentials)?;
-        let cache_leg = cache.clone();
-        let (trace, transport, handshake_ms) = with_session(
-            &pool_tls,
-            &pool_credentials,
-            endpoint,
-            cache,
-            |port| async move { trace(port, &cache_leg).await },
-        )
-        .await
-        .with_context(|| format!("reconnect {attempt} failed"))?;
-        ensure!(trace.warp_on, "reconnect {attempt}: warp not on");
-        println!(
-            "warp spike: reconnect {attempt}/10 {transport} handshake {handshake_ms}ms egress {} warp=on",
-            trace.ip
-        );
-        egresses.push(trace.ip);
-    }
-    let unique: HashSet<&String> = egresses.iter().collect();
-    println!(
-        "warp spike: egress rotation {}/10 unique, {} duplicates",
-        unique.len(),
-        egresses.len() - unique.len()
-    );
-
-    Ok(())
-}
-
-/// Provider legs, each on its own pooled registration
-/// (sequential spike driver). Zen chat rotates through the
-/// pool on 429 or transport error: the reactive
-/// smart-rotation proof, max 4 hops.
-async fn provider_proof(
-    data_dir: &Path,
-    endpoint: SocketAddr,
-    cache: &DnsCache,
-) -> anyhow::Result<()> {
-    for (name, zen) in [("zen", true), ("kilo", false)] {
-        let pool_path = data_dir.join(format!("warp-spike-pool-{}.json", if zen { 1 } else { 2 }));
-        let (pool_credentials, _) = register::load_or_register(&pool_path).await?;
-        let pool_tls = tls::prepare(&pool_credentials)?;
-        let cache_leg = cache.clone();
-        let (status, transport, _) = with_session(
-            &pool_tls,
-            &pool_credentials,
-            endpoint,
-            cache,
-            |port| async move { models_leg(port, &cache_leg, zen).await },
-        )
-        .await
-        .with_context(|| format!("{name} models leg failed"))?;
-        println!("warp spike: {name} models via {transport} HTTP {status}");
-        ensure!(status == 200, "{name} models leg not 200");
-    }
-    let mut chat_status = 0u16;
-    for hop in 0..4 {
-        let pool_path = data_dir.join(format!("warp-spike-pool-{}.json", hop + 3));
-        let (pool_credentials, _) = register::load_or_register(&pool_path).await?;
-        let pool_tls = tls::prepare(&pool_credentials)?;
-        let cache_leg = cache.clone();
-        match with_session(
-            &pool_tls,
-            &pool_credentials,
-            endpoint,
-            cache,
-            |port| async move { zen_chat(port, &cache_leg).await },
-        )
-        .await
-        {
-            Ok((status, transport, _)) => {
-                println!("warp spike: zen chat hop {hop} via {transport} HTTP {status}");
-                chat_status = status;
-                if status == 200 {
-                    break;
-                }
-                println!("warp spike: zen chat {status}, rotating pooled registration");
-            }
-            Err(error) => {
-                println!("warp spike: zen chat hop {hop} failed ({error:#}), rotating");
-            }
-        }
-    }
-    ensure!(chat_status == 200, "zen chat not 200 after pool rotation");
-    Ok(())
-}
-
-/// `warp spike`: register/enroll if needed, then prove
-/// egress rotation + real provider requests. Prints only
-/// non-secret evidence (egress IPs, statuses, timings).
-///
-/// # Errors
-/// Any spike leg failure (registration, tunnel, provider).
-pub async fn spike(data_dir: &Path) -> anyhow::Result<()> {
-    let credentials_path = data_dir.join("warp-spike.json");
-    let (credentials, fresh) = register::load_or_register(&credentials_path).await?;
-    println!(
-        "warp spike: registration {} (interface {}, endpoint {})",
-        if fresh { "new" } else { "reused" },
-        credentials.interface_v6,
-        credentials.endpoint_v4
-    );
-    let endpoint = credentials.endpoint()?;
-    let cache: DnsCache = Arc::new(Mutex::new(HashMap::from([(
-        "1.1.1.1".to_string(),
-        IpAddr::from([1, 1, 1, 1]),
-    )])));
-
-    // Rotation logic proof (sandbox-independent).
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        });
-    println!(
-        "warp spike: rotation self-check {}",
-        rotate::self_check(now_unix)?
-    );
-
-    // Control leg: real Zen chat direct (no tunnel), so a
-    // tunnel-leg failure is attributable to the tunnel or
-    // the sandbox egress, never to the Zen request shape.
-    match zen_chat_direct().await {
-        Ok(status) => println!("warp spike: direct zen chat control HTTP {status}"),
-        Err(error) => println!("warp spike: direct zen chat control failed: {error:#}"),
-    }
-
-    for host in [TRACE_HOST, ZEN_HOST, KILO_HOST] {
-        match resolve_direct_doh(&cache, host).await {
-            Ok(ip) => println!("warp spike: dns seed {host} -> {ip}"),
-            Err(error) => println!("warp spike: dns seed {host} failed: {error:#}"),
-        }
-    }
-
-    reconnect_stats(data_dir, endpoint, &cache).await?;
-    provider_proof(data_dir, endpoint, &cache).await?;
-    println!("warp spike: done (JA4 capture leg is a named gap; SOCKS sits below wreq TLS)");
-    Ok(())
-}
-
-/// Models listing through the tunnel for one lane.
-async fn models_leg(port: u16, cache: &DnsCache, zen: bool) -> anyhow::Result<u16> {
-    let (host, base) = if zen {
-        (ZEN_HOST, router_providers::ZEN_LISTING_BASE_URL)
-    } else {
-        (KILO_HOST, router_providers::KILO_BASE_URL)
-    };
-    resolve_via_doh(port, cache, host).await?;
-    let client = proxied_client(port, zen)?;
-    let status = client
-        .get(format!("{base}/models"))
-        .send()
-        .await
-        .context("models through tunnel failed")?
-        .status();
-    Ok(status.as_u16())
-}
-
-/// Production-shaped Zen identity headers for one spike
-/// attempt (fresh session/project/parent per hop, as the
-/// identity rotation mints). Values are never printed.
-fn zen_identity_headers() -> anyhow::Result<(String, Vec<(&'static str, String)>)> {
-    use std::fmt::Write as _;
-    let now = router_providers::zen_identity::now_ms();
-    let mut random = [0u8; 14];
-    btls::rand::rand_bytes(&mut random)?;
-    let session = router_providers::zen_identity::session_id_at(now, 1, &random);
-    btls::rand::rand_bytes(&mut random)?;
-    let parent = router_providers::zen_identity::session_id_at(now, 2, &random);
-    btls::rand::rand_bytes(&mut random)?;
-    let request = router_providers::zen_identity::request_id_at(now, &random);
-    let hex = |n: usize| -> anyhow::Result<String> {
-        let mut bytes = vec![0u8; n];
-        btls::rand::rand_bytes(&mut bytes)?;
-        let mut out = String::with_capacity(n * 2);
-        for byte in bytes {
-            let _ = write!(out, "{byte:02x}");
-        }
-        Ok(out)
-    };
-    let project = hex(20)?;
-    let trace_id = hex(16)?;
-    let span_id = hex(8)?;
-    let parent_span_id = hex(8)?;
-    Ok((
-        session.clone(),
-        vec![
-            ("content-type", "application/json".to_string()),
-            ("user-agent", "opencode/latest/2.1.3/cli".to_string()),
-            ("x-opencode-client", "cli".to_string()),
-            ("x-opencode-session", session.clone()),
-            ("x-opencode-session-id", session),
-            ("x-opencode-parent-session-id", parent.clone()),
-            ("x-session-affinity", parent.clone()),
-            ("x-session-id", parent),
-            ("x-opencode-project", project),
-            ("authorization", "Bearer public".to_string()),
-            ("x-opencode-request", request),
-            ("traceparent", format!("00-{trace_id}-{span_id}-01")),
-            ("b3", format!("{trace_id}-{span_id}-1-{parent_span_id}")),
-            ("accept", "*/*".to_string()),
-            ("accept-encoding", "gzip, deflate".to_string()),
-        ],
-    ))
-}
-
-/// Production Zen attempt payload: gate transform adds
-/// stream, fingerprint tools, and the opencode system
-/// prompt — a bare chat body is 429-gated regardless of IP.
-fn zen_payload(session: &str) -> anyhow::Result<Vec<u8>> {
-    let body = router_translator::value::Value::parse_bytes(
-        br#"{"model":"big-pickle","messages":[{"role":"user","content":"Reply with exactly: ok"}],"max_tokens":64}"#,
-    )
-    .map_err(|error| anyhow::anyhow!("zen payload parse: {error}"))?;
-    Ok(
-        router_providers::zen_executor::attempt_plan(
-            &body,
-            "big-pickle",
-            "chat",
-            0,
-            false,
-            session,
-        )
-        .outbound,
-    )
-}
-
-/// One real Zen free-lane chat request through the tunnel
-/// with the Bun fingerprint client. Body is not printed.
-async fn zen_chat(port: u16, cache: &DnsCache) -> anyhow::Result<u16> {
-    resolve_via_doh(port, cache, ZEN_HOST).await?;
-    let client = proxied_client(port, true)?;
-    let mut request = client.post(format!(
-        "{}/chat/completions",
-        router_providers::ZEN_BASE_URL
-    ));
-    let (session, headers) = zen_identity_headers()?;
-    for (name, value) in headers {
-        request = request.header(name, value);
-    }
-    let response = request
-        .body(zen_payload(&session)?)
-        .send()
-        .await
-        .context("zen chat through tunnel failed")?;
-    let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
-    let has_choices = body.contains("\"choices\"");
-    println!(
-        "warp spike: zen chat HTTP {status} choices={has_choices} bytes={}",
-        body.len()
-    );
-    Ok(status)
-}
-
-/// Real Zen chat without the tunnel (control leg).
-async fn zen_chat_direct() -> anyhow::Result<u16> {
-    let store = register::trust_store()?;
-    let client = wreq::Client::builder()
-        .tls_cert_store(store)
-        .timeout(Duration::from_secs(30))
-        .build()?;
-    let mut request = client.post(format!(
-        "{}/chat/completions",
-        router_providers::ZEN_BASE_URL
-    ));
-    let (session, headers) = zen_identity_headers()?;
-    for (name, value) in headers {
-        request = request.header(name, value);
-    }
-    let response = request
-        .body(zen_payload(&session)?)
-        .send()
-        .await
-        .context("direct zen chat failed")?;
-    let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
-    println!(
-        "warp spike: direct zen choices={} bytes={}",
-        body.contains("\"choices\""),
-        body.len()
-    );
-    Ok(status)
-}
-
-/// Seed the SOCKS DNS cache via direct `DoH` (registration
-/// path). Tunnel `DoH` remains the W2 on-demand design; the
-/// spike seeds known hosts so the first CONNECT leg is a
-/// provider/trace target, not the resolver itself.
-async fn resolve_direct_doh(cache: &DnsCache, host: &str) -> anyhow::Result<IpAddr> {
-    let store = register::trust_store()?;
-    let client = wreq::Client::builder()
-        .tls_cert_store(store)
-        .http1_only()
-        .timeout(Duration::from_secs(15))
-        .build()?;
-    let body: serde_json::Value = client
-        .get(format!("https://1.1.1.1/dns-query?name={host}&type=A"))
-        .header("accept", "application/dns-json")
-        .send()
-        .await?
-        .json()
-        .await?;
-    let ip = body["Answer"]
-        .as_array()
-        .and_then(|answers| {
-            answers
-                .iter()
-                .filter(|answer| answer["type"].as_u64() == Some(1))
-                .find_map(|answer| answer["data"].as_str()?.parse::<IpAddr>().ok())
-        })
-        .with_context(|| format!("DoH returned no A record for {host}"))?;
-    cache
-        .lock()
-        .map_err(|_| anyhow::anyhow!("DNS cache poisoned"))?
-        .insert(host.to_string(), ip);
-    Ok(ip)
-}
+pub use spike::spike;

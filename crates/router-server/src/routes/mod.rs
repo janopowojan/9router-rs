@@ -13,6 +13,8 @@ pub(crate) mod models;
 pub(crate) mod oauth;
 pub(crate) mod policy;
 pub(crate) mod provider;
+pub(crate) mod provider_models;
+pub(crate) mod provider_probe;
 pub(crate) mod sync;
 pub(crate) mod totp;
 pub(crate) mod usage;
@@ -35,27 +37,27 @@ use crate::{
     api_keys_create, api_keys_delete, api_keys_import, api_keys_models, api_keys_models_put,
     api_keys_reset_quota, api_keys_rotate, api_keys_toggle, api_keys_update,
     api_live_catalog_refresh, api_lockouts, api_lockouts_unlock, api_logo_serve, api_logo_upload,
-    api_model_breakers, api_model_test, api_models_alias, api_models_alias_delete,
-    api_models_alias_write, api_models_auto_disable, api_models_caps, api_models_custom,
-    api_models_custom_delete, api_models_custom_write, api_models_deprecations,
-    api_models_disabled, api_models_disabled_write, api_models_health, api_models_health_write,
-    api_models_inventory, api_models_list, api_models_meta, api_models_routable,
-    api_models_route_check, api_models_sync, api_node_availability, api_node_validate,
-    api_notifications, api_notifications_post, api_overrides_get, api_overrides_put,
-    api_plans_create, api_plans_delete, api_plans_get, api_plans_keys, api_plans_list,
-    api_plans_update, api_playground_chat, api_provider_models, api_provider_models_delete,
-    api_provider_node_create, api_provider_node_delete, api_provider_node_update,
-    api_provider_nodes, api_provider_validate, api_providers_catalog, api_providers_client,
-    api_proxy_pools, api_request_detail, api_request_details, api_rtk_filters, api_rtk_test,
-    api_rtk_trust, api_settings, api_settings_write, api_setup_get, api_setup_post,
-    api_suggested_models, api_system_restart, api_tailscale_check, api_templates_create,
-    api_templates_list, api_templates_preview, api_totp_get, api_totp_post, api_tunnel_status,
-    api_usage_api_keys, api_usage_chart, api_usage_dashboard, api_usage_stats, api_usage_stream,
-    api_vault_rotate, api_vault_status, api_version, api_version_check, api_warp_rotate,
-    api_warp_status, audio_speech, audio_transcriptions, audio_translations, auth_status,
-    chat_completions, dashboard_gate, embeddings, health, health_preflight, images_edits,
-    images_generations, messages, models, moderations, providers, require_login, rerank, responses,
-    web,
+    api_minimax_checkin_now, api_minimax_checkins, api_model_breakers, api_model_test,
+    api_models_alias, api_models_alias_delete, api_models_alias_write, api_models_auto_disable,
+    api_models_caps, api_models_custom, api_models_custom_delete, api_models_custom_write,
+    api_models_deprecations, api_models_disabled, api_models_disabled_write, api_models_health,
+    api_models_health_write, api_models_inventory, api_models_list, api_models_meta,
+    api_models_routable, api_models_route_check, api_models_sync, api_node_availability,
+    api_node_validate, api_notifications, api_notifications_post, api_overrides_get,
+    api_overrides_put, api_plans_create, api_plans_delete, api_plans_get, api_plans_keys,
+    api_plans_list, api_plans_update, api_playground_chat, api_provider_models,
+    api_provider_models_delete, api_provider_node_create, api_provider_node_delete,
+    api_provider_node_update, api_provider_nodes, api_provider_validate, api_providers_catalog,
+    api_providers_client, api_proxy_pools, api_request_detail, api_request_details,
+    api_request_details_clear, api_rtk_filters, api_rtk_test, api_rtk_trust, api_settings,
+    api_settings_write, api_setup_get, api_setup_post, api_suggested_models, api_system_restart,
+    api_tailscale_check, api_templates_create, api_templates_list, api_templates_preview,
+    api_totp_get, api_totp_post, api_tunnel_status, api_usage_api_keys, api_usage_chart,
+    api_usage_dashboard, api_usage_stats, api_usage_stream, api_vault_rotate, api_vault_status,
+    api_version, api_version_check, api_warp_rotate, api_warp_status, audio_speech,
+    audio_transcriptions, audio_translations, auth_status, chat_completions, dashboard_gate,
+    embeddings, health, health_preflight, images_edits, images_generations, messages, models,
+    moderations, providers, require_login, rerank, responses, web,
 };
 
 /// One resource with its method routes.
@@ -214,9 +216,12 @@ fn usage_model_auth_routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/usage/api-keys/", get api_usage_api_keys);
     route!(cfg, "/api/usage/request-details", get api_request_details);
     route!(cfg, "/api/usage/request-details/", get api_request_details);
+    route!(cfg, "/api/usage/request-details/clear", post api_request_details_clear);
     route!(cfg, "/api/usage/request-details/{id}", get api_request_detail);
     route!(cfg, "/api/usage/stream", get api_usage_stream);
     route!(cfg, "/api/usage/{connection_id}", get api_connection_usage);
+    route!(cfg, "/api/minimax/checkins", get api_minimax_checkins);
+    route!(cfg, "/api/minimax/checkins/{id}", post api_minimax_checkin_now);
     route!(cfg, "/api/cache", get api_cache, delete api_cache_delete);
     route!(cfg, "/api/cache/", get api_cache, delete api_cache_delete);
     route!(cfg, "/api/cache/entries", get api_cache_entries, delete api_cache_entry_delete);
@@ -328,7 +333,15 @@ fn stub_database_engine_routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/oauth/antigravity/authorize", get crate::routes::oauth::api_antigravity_authorize, post crate::routes::oauth::api_antigravity_authorize_post);
     route!(cfg, "/api/oauth/antigravity/exchange", post crate::routes::oauth::api_antigravity_exchange);
     route!(cfg, "/api/oauth/antigravity/import", post crate::routes::oauth::api_antigravity_import);
+    route!(cfg, "/api/oauth/antigravity/project", post crate::routes::oauth::api_antigravity_project);
     route!(cfg, "/api/oauth/antigravity/usage", get crate::routes::oauth::api_antigravity_usage);
+    route!(cfg, "/api/oauth/antigravity-cli/authorize", get crate::routes::oauth::api_antigravity_authorize, post crate::routes::oauth::api_antigravity_authorize_post);
+    route!(cfg, "/api/oauth/antigravity-cli/exchange", post crate::routes::oauth::api_antigravity_exchange);
+    route!(cfg, "/api/oauth/antigravity-cli/import", post crate::routes::oauth::api_antigravity_import);
+    route!(cfg, "/api/oauth/antigravity-cli/project", post crate::routes::oauth::api_antigravity_project);
+    route!(cfg, "/api/oauth/antigravity-cli/usage", get crate::routes::oauth::api_antigravity_usage);
+    route!(cfg, "/api/oauth/revoke", post crate::routes::oauth::api_oauth_revoke);
+    route!(cfg, "/api/oauth/refresh-status", get crate::routes::oauth::api_oauth_refresh_status);
     route!(cfg, "/api/oauth/cursor/import", post crate::routes::oauth::api_oauth_gap);
     route!(cfg, "/api/oauth/{provider}/import", post crate::routes::oauth::api_oauth_import);
     cfg.service(
@@ -419,12 +432,25 @@ pub(crate) async fn not_found() -> Response {
 }
 
 /// Request tracing (the tower-http `TraceLayer` equivalent):
-/// one info line per completed request. The path is logged
+/// routine 2xx/3xx at debug (Harry: INFO 200 spam),
+/// slow (>=1s) at info, 4xx warn, 5xx error. Path logged
 /// without the query string, so a stream query key
 /// (`?key=…`) can never reach the log file or the dashboard
 /// console that tails it (Pax 1a-ii blocker; probe-grepped).
 /// No CORS layer existed before the migration, so none is
 /// added here.
+fn request_log_level(status: u16, latency_ms: u64) -> tracing::Level {
+    if status >= 500 {
+        tracing::Level::ERROR
+    } else if status >= 400 {
+        tracing::Level::WARN
+    } else if latency_ms >= 30_000 {
+        tracing::Level::INFO
+    } else {
+        tracing::Level::DEBUG
+    }
+}
+
 pub(crate) async fn trace(
     req: actix_web::dev::ServiceRequest,
     next: actix_web::middleware::Next<actix_web::body::BoxBody>,
@@ -433,12 +459,21 @@ pub(crate) async fn trace(
     let method = req.method().clone();
     let path = req.path().to_string();
     let response = next.call(req).await?;
-    tracing::info!(
-        %method,
-        path,
-        status = response.status().as_u16(),
-        latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "request"
-    );
+    let status = response.status().as_u16();
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match request_log_level(status, latency_ms) {
+        tracing::Level::ERROR => {
+            tracing::error!(%method, path, status, latency_ms, "request");
+        }
+        tracing::Level::WARN => {
+            tracing::warn!(%method, path, status, latency_ms, "request");
+        }
+        tracing::Level::INFO => {
+            tracing::info!(%method, path, status, latency_ms, "request slow");
+        }
+        _ => {
+            tracing::debug!(%method, path, status, latency_ms, "request");
+        }
+    }
     Ok(response)
 }

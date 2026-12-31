@@ -41,11 +41,16 @@ const usageEndpoints = {
   getUsageByAPIKey: (period = '7d') =>
     request<UsageByAPIKeyResponse>(`/api/usage/api-keys?period=${encodeURIComponent(period)}`),
   /** Paged request rows; period windows the server query (?period=<preset|n>d|n>h). */
-  getRequestDetails: (limit = 50, offset = 0, period = '') =>
+  getRequestDetails: (limit = 50, offset = 0, period = '', q = '', status = '') =>
     request<any>(
-      `/api/usage/request-details?limit=${limit}&offset=${offset}${period ? `&period=${encodeURIComponent(period)}` : ''}`
+      `/api/usage/request-details?limit=${limit}&offset=${offset}${period ? `&period=${encodeURIComponent(period)}` : ''}${q ? `&q=${encodeURIComponent(q)}` : ''}${status && status !== 'all' ? `&status=${encodeURIComponent(status)}` : ''}`
     ),
   /** Full stored payload for one request; the list omits request/response bodies. */
+  clearRequestDetails: () =>
+    request<{ success: boolean; cleared: number; error?: string }>(
+      '/api/usage/request-details/clear',
+      { method: 'POST' }
+    ),
   getRequestDetail: (id: string) =>
     request<any>(`/api/usage/request-details/${encodeURIComponent(id)}`),
   resetHealth: (provider: string, model?: string) =>

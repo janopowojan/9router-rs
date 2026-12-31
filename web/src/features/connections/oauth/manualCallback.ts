@@ -26,7 +26,6 @@ export interface ManualCallbackInput {
   pkceState: string
   pkceRedirectUri: string
   pkceNonce: string
-  autoclawDeviceId: string
   customState: string
   customVerifier: string
   customSystemId: string
@@ -72,7 +71,6 @@ export async function submitManualCallback(
     pkceState,
     pkceRedirectUri,
     pkceNonce,
-    autoclawDeviceId,
     customState,
     customVerifier,
     customSystemId,
@@ -258,29 +256,6 @@ export async function submitManualCallback(
         return { kind: 'error', message: err instanceof Error ? err.message : String(err) }
       }
     }
-    if (providerId === 'autoclaw') {
-      try {
-        const res = await api.autoclawExchange({
-          code,
-          redirectUri: redirectUri || pkceRedirectUri || undefined,
-          state: pkceState || undefined,
-          deviceId: autoclawDeviceId || undefined,
-        })
-        if (
-          !res ||
-          (res as { error?: string })?.error ||
-          (res as { status?: string })?.status === 'error'
-        ) {
-          return {
-            kind: 'error',
-            message: (res as { error?: string })?.error || 'Authorization failed',
-          }
-        }
-        return { kind: 'connected' }
-      } catch (err) {
-        return { kind: 'error', message: err instanceof Error ? err.message : String(err) }
-      }
-    }
     if (isAuthCodeOAuth) {
       // The reconnect id is single-use: it rides this one exchange and is
       // cleared the moment it is consumed, so a later ordinary login on the
@@ -437,7 +412,7 @@ export async function submitManualCallback(
         return { kind: 'error', message: err instanceof Error ? err.message : String(err) }
       }
     }
-    if (providerId !== 'antigravity' && providerId !== 'agy-acp') {
+    if (providerId !== 'antigravity-cli' && providerId !== 'antigravity') {
       if (raw.includes('code=') || raw.includes('http')) {
         return {
           kind: 'error',
@@ -465,10 +440,7 @@ export async function submitManualCallback(
     }
     const exchangeRedirectUri = pending?.redirectUri || redirectUri || loopbackCallback()
     const exchangeState = callbackState || pending?.state
-    const res =
-      providerId === 'agy-acp'
-        ? await api.agyACPExchange(code, exchangeRedirectUri, exchangeState)
-        : await api.antigravityExchange(code, exchangeRedirectUri, exchangeState)
+    const res = await api.antigravityExchange(code, exchangeRedirectUri, exchangeState)
     if (res?.success === false || (res as { error?: string })?.error) {
       return {
         kind: 'error',

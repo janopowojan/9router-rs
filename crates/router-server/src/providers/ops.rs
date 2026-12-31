@@ -4,6 +4,99 @@ use super::store::{Store, flag, random_hex, text};
 use super::{Connection, Node, OpError, check_base_url};
 use crate::dashboard::api::format_rfc3339;
 
+/// Per-connection account id from the payload: top
+/// level or `providerSpecificData.accountId` (the
+/// dashboard add form's shape). Empty = not sent.
+fn payload_account_id(payload: &Map<String, Value>) -> String {
+    let direct = text(payload, "accountId");
+    if !direct.is_empty() {
+        return direct;
+    }
+    payload
+        .get("providerSpecificData")
+        .and_then(Value::as_object)
+        .map_or_else(String::new, |psd| text(psd, "accountId"))
+}
+
+/// Client-sent base URL (top level or psd), trimmed.
+/// Empty = not sent.
+fn payload_base_url(payload: &Map<String, Value>) -> String {
+    let direct = text(payload, "baseUrl");
+    if !direct.is_empty() {
+        return direct;
+    }
+    payload
+        .get("providerSpecificData")
+        .and_then(Value::as_object)
+        .map_or_else(String::new, |psd| text(psd, "baseUrl"))
+}
+
+/// Ollama Local create/update gate: the exact loopback
+/// base is server-owned, so a client `baseUrl` naming
+/// anything else is refused (the exact base itself is
+/// ignored), and connecting needs the explicit
+/// per-connection opt-in AND dashboard login on —
+/// named here, and re-judged by `check_base_url`.
+fn check_keyless_local(
+    node: &Node,
+    payload: &Map<String, Value>,
+    allow_private: bool,
+    auth_on: bool,
+) -> Result<bool, OpError> {
+    let keyless = super::builtin::row_for_node(node).is_some_and(|row| row.keyless_local);
+    if !keyless {
+        return Ok(false);
+    }
+    let sent = payload_base_url(payload);
+    if !sent.is_empty() && sent != super::builtin::OLLAMA_LOCAL_BASE {
+        return Err(OpError::message(400, super::builtin::OLLAMA_LOCAL_LOCKED));
+    }
+    if !(allow_private && auth_on) {
+        return Err(OpError::message(
+            400,
+            "Ollama Local requires allowPrivateNetworking opt-in with dashboard login on",
+        ));
+    }
+    Ok(true)
+}
+
+/// Account id a create must store for this node:
+/// Cloudflare requires a valid one; every other node
+/// stores empty (a stray accountId is ignored, never
+/// spliced into a URL).
+/// Account id an update must store: a sent value
+/// replaces (validated for Cloudflare), blank/absent
+/// preserves — the edit form may not carry it.
+fn update_account_id(
+    node: &Node,
+    payload: &Map<String, Value>,
+    existing: &str,
+) -> Result<String, OpError> {
+    let sent = payload_account_id(payload);
+    if sent.is_empty() {
+        Ok(existing.to_string())
+    } else if super::builtin::row_for_node(node).is_some_and(|row| row.needs_account_id()) {
+        super::builtin::cloudflare_base_url(&sent)
+            .map_err(|message| OpError::message(400, &message))?;
+        Ok(sent)
+    } else {
+        Ok(existing.to_string())
+    }
+}
+
+fn create_account_id(node: &Node, payload: &Map<String, Value>) -> Result<String, OpError> {
+    if super::builtin::row_for_node(node).is_some_and(|row| row.needs_account_id()) {
+        let account_id = payload_account_id(payload);
+        // cloudflare_base_url is the validator: exact
+        // template + bounded word-character account id.
+        super::builtin::cloudflare_base_url(&account_id)
+            .map_err(|message| OpError::message(400, &message))?;
+        Ok(account_id)
+    } else {
+        Ok(String::new())
+    }
+}
+
 impl Store {
     fn connection(&self, id: &str) -> Result<Option<Connection>, OpError> {
         Ok(self.connections()?.into_iter().find(|conn| conn.id == id))
@@ -18,8 +111,16 @@ impl Store {
         if provider.is_empty() {
             return Err(OpError::message(400, "Provider is required"));
         }
-        let auth_type = text(payload, "authType");
-        if !auth_type.is_empty() && auth_type != "apikey" {
+        let auth_type = text(payload, "authType")
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "");
+        // Dashboard spellings for a key credential: the custom-node
+        // modal historically sent "compatible" (its node kind, not an
+        // auth kind), which this gate refused — adding an API key to
+        // a custom provider always 501'd. Accept every key spelling
+        // (case/separator-insensitive: apikey/api-key/api_key/apiKey);
+        // OAuth/cookie lanes keep their named refusal.
+        if !matches!(auth_type.as_str(), "" | "apikey" | "compatible") {
             return Err(OpError::message(
                 501,
                 "only API-key custom connections are supported; OAuth is not in scope",
@@ -28,7 +129,16 @@ impl Store {
         // Built-in API-key provider (gemini/google,
         // tokenharbor): seed its internal node from the
         // registry on first use, then the custom path.
-        if let Some(row) = super::builtin::builtin(&provider) {
+        // The internal node-id spelling
+        // (`openai-compatible-chat-cf`) resolves to the
+        // same row, seeded or not — a create keyed by it
+        // 501'd before first seeding.
+        let builtin_row = super::builtin::builtin(&provider).or_else(|| {
+            provider
+                .strip_prefix("openai-compatible-chat-")
+                .and_then(super::builtin::builtin)
+        });
+        if let Some(row) = builtin_row {
             let node = self.ensure_builtin_node(row, now_ms)?;
             if let Some(pool) = payload.get("proxyPoolId").and_then(Value::as_str) {
                 let pool = pool.trim();
@@ -38,7 +148,18 @@ impl Store {
             }
             return Ok(node);
         }
-        let Some(node) = self.node(&provider)? else {
+        // Custom node by id, or by its model prefix
+        // (case-insensitive, like prefix conflicts and
+        // the provider-models route): a create keyed by
+        // prefix 501'd even though the node exists.
+        let found = match self.node(&provider)? {
+            Some(node) => Some(node),
+            None => self
+                .nodes()?
+                .into_iter()
+                .find(|node| node.prefix.eq_ignore_ascii_case(&provider)),
+        };
+        let Some(node) = found else {
             if provider.starts_with("openai-compatible")
                 || provider.starts_with("anthropic-compatible")
             {
@@ -72,6 +193,8 @@ impl Store {
     ) -> Result<Connection, OpError> {
         let node = self.resolve_create_node(payload, now_ms)?;
         let allow_private = flag(payload, "allowPrivateNetworking");
+        let keyless_local = check_keyless_local(&node, payload, allow_private, auth_on)?;
+        let account_id = create_account_id(&node, payload)?;
         check_base_url(&node.base_url, allow_private, auth_on)
             .map_err(|message| OpError::message(400, &message))?;
         let name = {
@@ -82,7 +205,13 @@ impl Store {
                 value
             }
         };
-        let api_key = text(payload, "apiKey");
+        // Keyless-local: a sent key is ignored, never
+        // sealed — the lane has no credential.
+        let api_key = if keyless_local {
+            String::new()
+        } else {
+            text(payload, "apiKey")
+        };
         let existing = self.connections()?;
         let overwrite = flag(payload, "allowOverwrite") || flag(payload, "overwrite");
         let replace = flag(payload, "replace");
@@ -139,14 +268,14 @@ impl Store {
         self.conn
             .execute(
                 "INSERT INTO connections VALUES \
-                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 rusqlite::params![
                     id,
                     node.id,
                     name,
                     text(payload, "displayName"),
                     priority,
-                    i64::from(!api_key.is_empty()),
+                    i64::from(keyless_local || !api_key.is_empty()),
                     text(payload, "defaultModel"),
                     i64::from(flag(payload, "ignoreRateLimit")),
                     i64::from(allow_private),
@@ -156,6 +285,7 @@ impl Store {
                     display,
                     stamp,
                     stamp,
+                    account_id,
                 ],
             )
             .map_err(|e| OpError::message(500, &e.to_string()))?;
@@ -212,9 +342,15 @@ impl Store {
         } else {
             existing.allow_private_networking
         };
+        let keyless_local = check_keyless_local(&node, payload, allow_private, auth_on)?;
         check_base_url(&node.base_url, allow_private, auth_on)
             .map_err(|message| OpError::message(400, &message))?;
-        let api_key = text(payload, "apiKey");
+        let account_id = update_account_id(&node, payload, &existing.account_id)?;
+        let api_key = if keyless_local {
+            String::new()
+        } else {
+            text(payload, "apiKey")
+        };
         let sealed = if api_key.is_empty() {
             None
         } else {
@@ -232,7 +368,8 @@ impl Store {
                  apiKeyWrappedDek=COALESCE(?8,apiKeyWrappedDek),\
                  apiKeyCiphertext=COALESCE(?9,apiKeyCiphertext),\
                  apiKeyHash=COALESCE(?10,apiKeyHash),\
-                 apiKeyDisplay=COALESCE(?11,apiKeyDisplay),updatedAt=?12 WHERE id=?13",
+                 apiKeyDisplay=COALESCE(?11,apiKeyDisplay),updatedAt=?12,accountId=?14 \
+                 WHERE id=?13",
                 rusqlite::params![
                     name,
                     update_text(payload, "displayName", &existing.display_name),
@@ -258,6 +395,7 @@ impl Store {
                     display,
                     format_rfc3339(now_ms),
                     id,
+                    account_id,
                 ],
             )
             .map_err(|e| OpError::message(500, &e.to_string()))?;

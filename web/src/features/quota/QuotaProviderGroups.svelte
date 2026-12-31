@@ -2,7 +2,6 @@
   import { showConfirmDialog } from '../../shared/lib/alertDialog'
   import {
     api,
-    type AutoClawCheckinResult,
     type MiniMaxCheckinResult,
     type ProviderConnection,
   } from '../../api/client'
@@ -31,8 +30,6 @@
     quotaErrors: Record<string, string>
     minimaxCheckins: Record<string, MiniMaxCheckinResult>
     minimaxCheckinBusy: Record<string, boolean>
-    autoclawCheckins: Record<string, AutoClawCheckinResult>
-    autoclawCheckinBusy: Record<string, boolean>
     deletingId: string | null
     togglingId: string | null
     quotaSortMode: string
@@ -64,8 +61,6 @@
     quotaErrors,
     minimaxCheckins = $bindable(),
     minimaxCheckinBusy = $bindable(),
-    autoclawCheckins = $bindable(),
-    autoclawCheckinBusy = $bindable(),
     deletingId = $bindable(),
     togglingId = $bindable(),
     quotaSortMode,
@@ -144,8 +139,11 @@
   let groupCollapsed = $derived.by<Record<string, boolean>>(() => {
     if (collapsedProviders !== null) return collapsedProviders
     const initial: Record<string, boolean> = {}
-    groupedConnections.forEach((group, index) => {
-      initial[group.provider] = index !== 0
+    // Every provider starts expanded: with only the first group open,
+    // Kiro/Antigravity cards sat collapsed behind the keyless lanes
+    // and read as "quota tracker not showing" (Harry device).
+    groupedConnections.forEach((group) => {
+      initial[group.provider] = false
     })
     return initial
   })
@@ -313,8 +311,6 @@
               {quotaErrors}
               bind:minimaxCheckins
               bind:minimaxCheckinBusy
-              bind:autoclawCheckins
-              bind:autoclawCheckinBusy
               {deletingId}
               {togglingId}
               {quotaSortMode}

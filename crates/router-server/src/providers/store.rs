@@ -5,6 +5,10 @@ use serde_json::{Map, Value, json};
 use super::{Connection, Node, OpError, check_base_url, mask_key};
 use crate::dashboard::api::format_rfc3339;
 
+/// One `OAuth` row's sealed pairs: id + access/refresh/
+/// data (wrapped DEK, ciphertext) halves.
+type OAuthSealedRow = (String, String, String, String, String, String, String);
+
 const BACKUP_RETENTION: usize = 3;
 const BACKUP_COALESCE: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -146,9 +150,30 @@ impl Store {
                apiKeyCiphertext TEXT NOT NULL DEFAULT '', \
                apiKeyHash TEXT NOT NULL DEFAULT '', \
                apiKeyDisplay TEXT NOT NULL DEFAULT '', \
-               createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);",
+               createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, \
+               accountId TEXT NOT NULL DEFAULT '');",
         )
         .map_err(|e| e.to_string())?;
+        // Migration: per-connection accountId (Cloudflare
+        // Workers AI) on stores created before it existed.
+        // Additive with a default; existing rows read ''.
+        let has_account_id = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(connections)")
+                .map_err(|e| e.to_string())?;
+            let columns = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            columns.iter().any(|name| name == "accountId")
+        };
+        if !has_account_id {
+            conn.execute_batch(
+                "ALTER TABLE connections ADD COLUMN accountId TEXT NOT NULL DEFAULT '';",
+            )
+            .map_err(|e| e.to_string())?;
+        }
         set_0600(&path.with_extension("sqlite3-wal"));
         set_0600(&path.with_extension("sqlite3-shm"));
         Ok(Self { conn, path, vault })
@@ -251,7 +276,8 @@ impl Store {
             .conn
             .prepare(
                 "SELECT id,nodeId,name,displayName,priority,isActive,defaultModel,\
-                 ignoreRateLimit,allowPrivateNetworking,apiKeyDisplay,createdAt,updatedAt \
+                 ignoreRateLimit,allowPrivateNetworking,apiKeyDisplay,createdAt,updatedAt,\
+                 accountId \
                  FROM connections ORDER BY priority, createdAt, rowid",
             )
             .map_err(|e| OpError::message(500, &e.to_string()))?;
@@ -270,6 +296,7 @@ impl Store {
                     key_display: row.get(9)?,
                     created_at: row.get(10)?,
                     updated_at: row.get(11)?,
+                    account_id: row.get(12)?,
                 })
             })
             .map_err(|e| OpError::message(500, &e.to_string()))?;
@@ -567,8 +594,18 @@ impl Store {
                 "renaming a provider node URL suffix is not supported",
             ));
         }
-        let (node_type, api_type, name, base_url, prefix_in) =
+        let (node_type, api_type, name, mut base_url, prefix_in) =
             Self::node_fields(payload, Some(&existing), auth_on)?;
+        // Rename-only update of a locked-base node
+        // (Cloudflare / Ollama Local, no baseUrl sent):
+        // keep the locked base rather than the generic
+        // default node_fields filled in.
+        if let Some(locked) =
+            super::builtin::row_for_node(&existing).and_then(|row| row.locked_base_url())
+            && text(payload, "baseUrl").is_empty()
+        {
+            base_url = locked.to_string();
+        }
         if node_type != existing.node_type {
             return Err(OpError::message(
                 400,
@@ -586,6 +623,22 @@ impl Store {
                 409,
                 "built-in provider prefix cannot be changed",
                 "PREFIX_CONFLICT",
+            ));
+        }
+        // Locked-base node: Cloudflare's base is the
+        // api.cloudflare.com template (the account id
+        // lives per-connection, so a repoint would send
+        // the token to an operator-chosen host) and
+        // Ollama Local's is the exact loopback base (a
+        // repoint would dial a LAN/remote host keyless).
+        if let Some(row) = super::builtin::row_for_node(&existing)
+            && let Some(locked) = row.locked_base_url()
+            && base_url != locked
+        {
+            return Err(OpError::coded(
+                409,
+                row.locked_base_message(),
+                "BASE_URL_LOCKED",
             ));
         }
         let prefix = if prefix_in.is_empty() || prefix_in == existing.prefix {
@@ -681,49 +734,186 @@ impl Store {
         })
     }
 
-    /// Rewrap every sealed key under `new_key` (vault rotate);
-    /// returns (rewrapped, failures), failures left identical.
-    pub fn rewrap_keys(&mut self, new_key: [u8; 32]) -> (usize, Vec<String>) {
-        let rows: Vec<(String, String, String)> = {
-            let Ok(mut stmt) = self.conn.prepare(
-                "SELECT id,apiKeyWrappedDek,apiKeyCiphertext FROM connections \
-                 WHERE apiKeyWrappedDek != ''",
-            ) else {
-                return (0, vec!["providers store unavailable".to_string()]);
-            };
-            let Ok(mapped) = stmt.query_map([], |r| {
+    /// Complete sealed pairs held here (vault status):
+    /// provider-connection keys plus `OAuth`
+    /// access/refresh/data pairs. Partial pairs are
+    /// corruption, not sealed slots, and do not count.
+    #[must_use]
+    pub fn sealed_pair_count(&self) -> usize {
+        let count = |sql: &str| -> usize {
+            self.conn
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0)
+        };
+        let mut total = count(
+            "SELECT COUNT(*) FROM connections              WHERE apiKeyWrappedDek != '' AND apiKeyCiphertext != ''",
+        );
+        let oauth_exists = count(
+            "SELECT COUNT(*) FROM sqlite_master              WHERE type='table' AND name='oauth_connections'",
+        ) > 0;
+        if oauth_exists {
+            for (dek, ct) in [
+                ("accessWrappedDek", "accessCiphertext"),
+                ("refreshWrappedDek", "refreshCiphertext"),
+                ("dataWrappedDek", "dataCiphertext"),
+            ] {
+                total += count(&format!(
+                    "SELECT COUNT(*) FROM oauth_connections                      WHERE {dek} != '' AND {ct} != ''"
+                ));
+            }
+        }
+        total
+    }
+
+    /// Rewrap one sealed pair under `new_key`, naming
+    /// partial/corrupt pairs as failures (left identical)
+    /// instead of skipping them silently.
+    fn rewrap_pair(
+        &self,
+        label: &str,
+        dek: &str,
+        ciphertext: &str,
+        new_key: &[u8; 32],
+        update: impl Fn(&str) -> bool,
+        tally: &mut (usize, Vec<String>),
+    ) {
+        match (dek.is_empty(), ciphertext.is_empty()) {
+            (true, true) => {}
+            (true, false) | (false, true) => {
+                tally.1.push(format!("{label}: partial sealed pair"));
+            }
+            (false, false) => match self.vault.rewrap(dek, new_key) {
+                Ok(next_dek) => {
+                    if update(&next_dek) {
+                        tally.0 += 1;
+                    } else {
+                        tally.1.push(format!("{label}: update failed"));
+                    }
+                }
+                Err(_) => tally.1.push(format!("{label}: cannot open sealed key")),
+            },
+        }
+    }
+
+    fn oauth_sealed_rows(&self) -> Result<Vec<OAuthSealedRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id,accessWrappedDek,accessCiphertext,\
+                 refreshWrappedDek,refreshCiphertext,\
+                 dataWrappedDek,dataCiphertext FROM oauth_connections",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
-            }) else {
-                return (0, vec!["providers store unavailable".to_string()]);
-            };
-            mapped.filter_map(Result::ok).collect()
-        };
-        let mut rewrapped = 0;
-        let mut failures = Vec::new();
-        for (id, dek, ciphertext) in rows {
-            let _ = &ciphertext;
-            match self.vault.rewrap(&dek, &new_key) {
-                Ok(next_dek) => {
-                    if self
-                        .conn
-                        .execute(
-                            "UPDATE connections SET apiKeyWrappedDek=?1 WHERE id=?2",
-                            rusqlite::params![next_dek, id],
-                        )
-                        .is_ok()
-                    {
-                        rewrapped += 1;
-                    } else {
-                        failures.push(format!("connection {id}: update failed"));
+            })
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Rewrap every sealed pair under `new_key` (vault
+    /// rotate): provider-connection keys and `OAuth`
+    /// access/refresh/data tokens. Returns (rewrapped,
+    /// failures); failures are named and left identical,
+    /// partial pairs included — rotation never silently
+    /// skips sealed material it cannot move.
+    pub fn rewrap_keys(&mut self, new_key: [u8; 32]) -> (usize, Vec<String>) {
+        let mut tally = (0_usize, Vec::new());
+        let rows: Result<Vec<(String, String, String)>, String> = (|| {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id,apiKeyWrappedDek,apiKeyCiphertext FROM connections")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        })();
+        match rows {
+            Ok(rows) => {
+                for (id, dek, ciphertext) in &rows {
+                    self.rewrap_pair(
+                        &format!("connection {id}"),
+                        dek,
+                        ciphertext,
+                        &new_key,
+                        |next| {
+                            self.conn
+                                .execute(
+                                    "UPDATE connections SET apiKeyWrappedDek=?1 WHERE id=?2",
+                                    rusqlite::params![next, id],
+                                )
+                                .is_ok()
+                        },
+                        &mut tally,
+                    );
+                }
+            }
+            Err(_) => tally.1.push("providers store unavailable".to_string()),
+        }
+        // OAuth sealed tokens/data live in the same store;
+        // rotation must move them too or the new master
+        // orphans every OAuth connection.
+        if self.ensure_oauth_schema().is_err() {
+            tally
+                .1
+                .push("oauth connections: store unavailable".to_string());
+            return tally;
+        }
+        let oauth_rows = self.oauth_sealed_rows();
+        match oauth_rows {
+            Ok(rows) => {
+                for (id, ad, ac, rd, rc, dd, dc) in &rows {
+                    for (slot, column, dek, ciphertext) in [
+                        ("access", "accessWrappedDek", ad, ac),
+                        ("refresh", "refreshWrappedDek", rd, rc),
+                        ("data", "dataWrappedDek", dd, dc),
+                    ] {
+                        self.rewrap_pair(
+                            &format!("oauth connection {id} {slot}"),
+                            dek,
+                            ciphertext,
+                            &new_key,
+                            |next| {
+                                self.conn
+                                    .execute(
+                                        &format!(
+                                            "UPDATE oauth_connections SET {column}=?1 WHERE id=?2"
+                                        ),
+                                        rusqlite::params![next, id],
+                                    )
+                                    .is_ok()
+                            },
+                            &mut tally,
+                        );
                     }
                 }
-                Err(_) => failures.push(format!("connection {id}: cannot open sealed key")),
             }
+            Err(_) => tally
+                .1
+                .push("oauth connections: store unavailable".to_string()),
         }
-        (rewrapped, failures)
+        tally
     }
 }

@@ -55,9 +55,12 @@ pub(crate) use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder
 pub(crate) use router_core::Config;
 pub(crate) use router_providers::kilo::{self, KILO_CHAT_URL};
 pub(crate) use router_providers::zen_catalog::ModelDef;
-pub(crate) use router_providers::zen_executor::clamp_max_tokens;
 pub(crate) use router_providers::zen_executor::{
     ZenAttempt, attempt_plan, client_error, execute_zen, parse_request_body, retry_headers,
+};
+pub(crate) use router_providers::zen_executor::{
+    clamp_max_tokens, ensure_gemini_thought_signatures, normalize_gemini_body,
+    strip_reasoning_details_history,
 };
 pub(crate) use router_providers::zen_identity::{ZenIdentityStore, now_ms, zen_rotation_disabled};
 pub(crate) use router_providers::{ZEN_BASE_URL, ZEN_LISTING_BASE_URL, endpoint};
@@ -137,7 +140,7 @@ pub(crate) use routes::custom::{
 pub(crate) use routes::database::{
     api_changelog, api_currency_refresh, api_database_export, api_database_import,
     api_database_prune, api_database_prune_usage, api_database_stats, api_database_vacuum,
-    api_logo_serve, api_logo_upload,
+    api_logo_serve, api_logo_upload, api_request_details_clear,
 };
 pub(crate) use routes::evals::{
     api_eval_suite, api_eval_suite_delete, api_eval_suite_save, api_evals, api_evals_run,
@@ -178,9 +181,10 @@ pub(crate) use routes::sync::{
 };
 pub(crate) use routes::totp::{api_totp_get, api_totp_post};
 pub(crate) use routes::usage::{
-    api_cache, api_cache_entries, api_compression, api_connection_usage, api_request_detail,
-    api_request_details, api_usage_api_keys, api_usage_chart, api_usage_dashboard, api_usage_stats,
-    api_usage_stream, query_opt, sse_response,
+    api_cache, api_cache_entries, api_compression, api_connection_usage, api_minimax_checkin_now,
+    api_minimax_checkins, api_request_detail, api_request_details, api_usage_api_keys,
+    api_usage_chart, api_usage_dashboard, api_usage_stats, api_usage_stream, query_opt,
+    sse_response,
 };
 pub(crate) use routes::write::{
     api_combo_create, api_combo_delete, api_combo_load, api_combo_preview, api_combo_reconcile,

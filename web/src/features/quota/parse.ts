@@ -35,9 +35,7 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
         }
         break
 
-      // agy-acp reads the same Google quota RPCs as antigravity (usage.go),
-      // so its rows get the same family grouping.
-      case 'agy-acp':
+      case 'antigravity-cli':
       case 'antigravity':
         if (d.quotas) {
           const entries = Object.entries(d.quotas)
@@ -308,8 +306,10 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
             })
           })
 
-          // 4. Other models (only if no summary exists for that pool)
-          if (!hasClaudeWeekly && !hasClaudeSession) {
+          // 4. Other models/families always render: unknown
+          // summary families (e.g. all_models_weekly) must
+          // not hide behind a known pool's rows.
+          {
             otherModels.forEach(([modelKey, quota]) => {
               normalizedQuotas.push({
                 name: (quota.displayName as string) || modelKey,
@@ -359,9 +359,14 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
         if (d.quotas) {
           Object.entries(d.quotas).forEach(([quotaType, quota]) => {
             normalizedQuotas.push({
-              name: quotaType,
+              name: (quota.displayName as string) || quotaType,
               used: Number(quota.used) || 0,
               total: Number(quota.total) || 0,
+              remaining: quota.remaining !== undefined ? Number(quota.remaining) : undefined,
+              remainingPercentage:
+                quota.remainingPercentage !== undefined
+                  ? Number(quota.remainingPercentage)
+                  : undefined,
               resetAt: (quota.resetAt as string) || null,
             })
           })

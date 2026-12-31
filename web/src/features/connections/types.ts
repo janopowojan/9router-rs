@@ -36,7 +36,10 @@ export function providerDisplayPrefix(
   publishedPrefix?: string
 ): string {
   if (node) return node.prefix || providerId
-  return publishedPrefix || PROVIDER_ID_TO_ALIAS[providerId] || providerId
+  // Legacy published prefix heals to canonical `agy`.
+  const published =
+    publishedPrefix === 'ag' || publishedPrefix === 'antigravity' ? 'agy' : publishedPrefix
+  return published || PROVIDER_ID_TO_ALIAS[providerId] || providerId
 }
 
 export function isChatModel(m: unknown): boolean {
@@ -86,6 +89,13 @@ export interface CustomModelData {
 // `minimax-code`, `opencode-zen`, `ollama-search`) but this repo ships distinct
 // artwork for all of those, so aliasing them here would throw away a real logo.
 const ICON_ALIASES: Record<string, string> = {
+  // Canonical id + legacy `antigravity`/`ag` + `agy` prefix all wear the
+  // shipped antigravity mark (the models-derived catalog even carries a
+  // bare `ag` id, which otherwise asked for an unshipped ag.png).
+  'antigravity-cli': 'antigravity',
+  antigravity: 'antigravity',
+  ag: 'antigravity',
+  agy: 'antigravity',
   // ChatGPT is OpenAI's product and wears the OpenAI mark: upstream ships
   // openai.png and no chatgpt.png of its own.
   chatgpt: 'openai',
@@ -95,30 +105,74 @@ const ICON_ALIASES: Record<string, string> = {
   // served (getIconPath resolves the alias first) and only drifts from the
   // original, so the artwork stays in one place.
   zcode: 'glm',
-  // Qoder Teams is a distinct provider with its own credentials, but it ships
-  // no separate artwork: it wears the Qoder mark so the tile does not 404.
-  'qoder-team': 'qoder-cn',
-  qdteam: 'qoder-cn',
+  // Qoder ships one mark (`qoder.svg`) for every spelling: the catalog id
+  // and its `qd` alias, the CN row, and Qoder Teams (a distinct provider
+  // with its own credentials, but no separate artwork). Pointing the team
+  // rows at `qoder-cn` asked for a `qoder-cn.png` that was never shipped.
+  // The id itself is listed so the tile resolves even before the catalog
+  // loads, when the catalog lookup below cannot find it.
+  qoder: 'qoder',
+  qd: 'qoder',
+  'qoder-cn': 'qoder',
+  qdcn: 'qoder',
+  'qoder-team': 'qoder',
+  qdteam: 'qoder',
+  // GitHub Copilot likewise: catalog id `copilot`, alias `gh`, and the
+  // `github` spelling the model catalog uses for the same seat. Without
+  // these, `copilot`/`gh` asked for an unshipped `copilot.png` and
+  // `github` fell through to the generic OpenAI glyph.
+  copilot: 'copilot',
+  gh: 'copilot',
+  github: 'copilot',
+  'github-copilot': 'copilot',
+  // Ollama Local is the same brand as Ollama Cloud and ships no artwork of
+  // its own: without this alias its tile asked for
+  // /providers/ollama-local.png, which 404s (no .svg sibling either) and
+  // degraded to the initials badge. `ollama-cloud` is the backend's
+  // accepted spelling of the cloud row, so it wears the same mark too.
+  'ollama-local': 'ollama',
+  'ollama-cloud': 'ollama',
 }
 
+const SHIPPED_SVG_ICONS = new Set([
+  'antigravity',
+  'anthropic',
+  'cf',
+  'copilot',
+  'gemini',
+  'glm',
+  'kilo-gateway',
+  'kilocode',
+  'kiro',
+  'ollama',
+  'openai',
+  'opencode',
+  'opencode-zen',
+  'openrouter',
+  'qoder',
+  'tokenharbor',
+])
+
 export function getIconPath(id?: string | null, apiType?: string): string {
-  if (!id) return '/providers/oai-cc.png'
+  if (!id) return '/providers/oai-cc.svg'
   const clean = id.trim()
   if (clean.startsWith('openai-compatible')) {
-    return apiType === 'responses' ? '/providers/oai-r.png' : '/providers/oai-cc.png'
+    return apiType === 'responses' ? '/providers/oai-r.svg' : '/providers/oai-cc.svg'
   }
-  if (clean.startsWith('anthropic-compatible') || clean.includes('anthropic')) {
-    return '/providers/anthropic-m.png'
+  if (
+    clean === 'anthropic' ||
+    clean.startsWith('anthropic-compatible') ||
+    clean.includes('anthropic')
+  ) {
+    return '/providers/anthropic.svg'
   }
-  // A catalog id or a uiAlias both resolve to the id the artwork is filed
-  // under; neither matching is the signal to use the generic OpenAI glyph.
   const fileId =
     ICON_ALIASES[clean] ??
     (PROVIDER_CATALOG_MAP.has(clean) ? clean : PROVIDER_CATALOG.find((p) => p.alias === clean)?.id)
   if (fileId) {
-    return `/providers/${fileId}.png`
+    return SHIPPED_SVG_ICONS.has(fileId) ? `/providers/${fileId}.svg` : `/providers/${fileId}.png`
   }
-  return apiType === 'responses' ? '/providers/oai-r.png' : '/providers/oai-cc.png'
+  return apiType === 'responses' ? '/providers/oai-r.svg' : '/providers/oai-cc.svg'
 }
 
 // Provider initials badge, used when a provider has no shipped PNG. The
@@ -149,8 +203,11 @@ export function getProviderStats(
   providerId: string,
   authTypes?: string[]
 ): ProviderStats {
+  // Legacy AntigravityCLI rows count under the canonical id (and back).
+  const canonical = (id: string) =>
+    id === 'antigravity' || id === 'ag' || id === 'agy' ? 'antigravity-cli' : id
   const list = connections.filter((c) => {
-    if (c.provider !== providerId) return false
+    if (canonical(c.provider) !== canonical(providerId)) return false
     if (authTypes && authTypes.length > 0) {
       return authTypes.includes(c.authType)
     }

@@ -125,6 +125,48 @@ fn settings_overlay_strips_secrets_and_round_trips_unknown() {
 }
 
 #[test]
+fn settings_view_strips_folded_secret_variants() {
+    let view = settings_view(
+        &raw(&json!({
+            "KiloApiKey": "folded-kilo",
+            "LocalUpstreams": [{ "name": "x", "ApiKey": "folded-local" }],
+            "Password": "folded-hash",
+            "OidcClientSecret": "folded-oidc",
+            "WebhookSecret": "folded-webhook",
+            "RequireLogin": true,
+            "nested": { "ApiKey": "folded-nested", "keep": 1 },
+            "theme": "dark",
+        })),
+        &plugins(),
+        &crate::auth::Snapshot {
+            state: crate::auth::SetupState::Off,
+            fresh: false,
+            has_password: false,
+            password_changed: true,
+            totp: crate::auth::TotpState::Disarmed,
+        },
+        false,
+    );
+    let text = view.to_string();
+    for secret in [
+        "folded-kilo",
+        "folded-local",
+        "folded-hash",
+        "folded-oidc",
+        "folded-webhook",
+        "folded-nested",
+        "KiloApiKey",
+        "LocalUpstreams",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    assert_eq!(view["theme"], json!("dark"));
+    assert_eq!(view["nested"], json!({ "keep": 1 }));
+    // Overlay auth state is the only requireLogin.
+    assert_eq!(view["requireLogin"], json!(false));
+}
+
+#[test]
 fn settings_fresh_is_overlay_only() {
     let view = settings_view(
         &Map::new(),
@@ -223,9 +265,10 @@ fn catalog_shape() {
     let view = catalog_view();
     let sections = view["sections"].as_array().expect("sections");
     assert_eq!(sections.len(), 3);
-    // Built-in API-key providers (gemini, tokenharbor).
+    // Built-in API-key providers (gemini, tokenharbor,
+    // cf, glm, ollama, openai, anthropic, openrouter).
     assert_eq!(sections[1]["key"], json!("apikey"));
-    assert_eq!(sections[1]["count"], json!(2));
+    assert_eq!(sections[1]["count"], json!(8));
     let apikey = sections[1]["providers"].as_array().expect("apikey");
     assert_eq!(apikey[0]["id"], json!("gemini"));
     assert_eq!(apikey[0]["category"], json!("apikey"));
@@ -234,9 +277,36 @@ fn catalog_shape() {
     assert!(apikey[0].get("noAuth").is_none());
     assert_eq!(apikey[1]["id"], json!("tokenharbor"));
     assert_eq!(apikey[1]["category"], json!("apikey"));
+    // Cloudflare stays API Key category; the free
+    // allocation rides the notice, not a Free section.
+    assert_eq!(apikey[2]["id"], json!("cf"));
+    assert_eq!(apikey[2]["category"], json!("apikey"));
+    assert_eq!(apikey[2]["modelPrefix"], json!("cf"));
+    assert!(
+        apikey[2]["notice"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("10,000 Neurons/day")
+    );
+    assert!(
+        apikey[2]["notice"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("00:00 UTC")
+    );
+    assert_eq!(apikey[3]["id"], json!("glm"));
+    assert_eq!(apikey[3]["modelPrefix"], json!("glm"));
+    assert!(
+        apikey[3]["notice"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("officially supported tools")
+    );
+    assert_eq!(apikey[4]["id"], json!("ollama"));
+    assert_eq!(apikey[4]["modelPrefix"], json!("ollama"));
     assert_eq!(sections[0]["key"], json!("free"));
     assert_eq!(sections[0]["label"], json!("Free Tier Providers"));
-    assert_eq!(sections[0]["count"], json!(2));
+    assert_eq!(sections[0]["count"], json!(3));
     let providers = sections[0]["providers"].as_array().expect("providers");
     assert_eq!(providers[0]["id"], json!("opencode"));
     assert_eq!(providers[0]["modelPrefix"], json!("oc"));
@@ -249,11 +319,23 @@ fn catalog_shape() {
     assert_eq!(providers[1]["category"], json!("free"));
     assert_eq!(providers[1]["noAuth"], json!(true));
     assert_eq!(providers[1]["modelPrefix"], json!("kc"));
+    // Ollama Local: Free section, category free, but NO
+    // noAuth flag — it needs a connect step (loopback
+    // opt-in + dashboard login), so the card shows.
+    assert_eq!(providers[2]["id"], json!("ollama-local"));
+    assert_eq!(providers[2]["category"], json!("free"));
+    assert_eq!(providers[2]["modelPrefix"], json!("ollama-local"));
+    assert!(providers[2].get("noAuth").is_none());
+    assert!(providers[2].get("modelsFetcher").is_none());
+    let notice = providers[2]["notice"]["text"].as_str().expect("notice");
+    assert!(notice.contains("127.0.0.1:11434"), "{notice}");
+    assert!(notice.contains("dashboard login"), "{notice}");
+    assert!(notice.contains("No API key"), "{notice}");
     // Auth (OAuth) section: Kiro + Antigravity, not Free
     // (Harry recategorize, OmniRoute/9router parity).
     assert_eq!(sections[2]["key"], json!("oauth"));
     assert_eq!(sections[2]["label"], json!("OAuth Providers"));
-    assert_eq!(sections[2]["count"], json!(2));
+    assert_eq!(sections[2]["count"], json!(4));
     let auth = sections[2]["providers"].as_array().expect("auth");
     assert_eq!(auth[0]["id"], json!("kiro"));
     assert_eq!(auth[0]["category"], json!("oauth"));
@@ -265,9 +347,14 @@ fn catalog_shape() {
             .unwrap()
             .contains("RISK_NOTICE")
     );
-    assert_eq!(auth[1]["id"], json!("antigravity"));
+    assert_eq!(auth[1]["id"], json!("antigravity-cli"));
     assert_eq!(auth[1]["category"], json!("oauth"));
-    assert_eq!(auth[1]["modelPrefix"], json!("ag"));
+    assert_eq!(auth[1]["modelPrefix"], json!("agy"));
+    assert_eq!(auth[1]["alias"], json!("agy"));
+    assert_eq!(auth[1]["aliases"], json!(["antigravity", "ag", "agy"]));
+    assert_eq!(auth[1]["name"], json!("AntigravityCLI"));
+    assert_eq!(auth[2]["id"], json!("qoder"));
+    assert_eq!(auth[3]["id"], json!("copilot"));
     assert!(providers.iter().all(|p| p["category"] == json!("free")));
     assert_eq!(view["noAuth"].as_array().map(Vec::len), Some(2));
     assert_eq!(view["kinds"]["llm"], json!("LLM"));
@@ -380,13 +467,15 @@ fn client_includes_oauth_quota_rows() {
                "isEffectivelyActive": true}),
         json!({"id": "claude-ghi", "provider": "claude", "authType": "oauth",
                "name": "Claude", "isActive": 1, "isEffectivelyActive": true}),
+        json!({"id": "openai-jkl", "provider": "openai", "authType": "apikey",
+               "name": "OpenAI", "isActive": 1, "isEffectivelyActive": true}),
     ];
     let view = providers_client_view_extra(&Map::new(), &[], &[], extra, &query, 0);
     assert_eq!(
         view["providerOptions"],
-        json!(["antigravity", "kilocode", "kiro", "opencode"])
+        json!(["antigravity-cli", "kilocode", "kiro", "openai", "opencode"])
     );
-    assert_eq!(view["totals"]["eligibleConnections"], json!(4));
+    assert_eq!(view["totals"]["eligibleConnections"], json!(5));
     let ids: Vec<&str> = view["connections"]
         .as_array()
         .expect("connections")
@@ -396,6 +485,7 @@ fn client_includes_oauth_quota_rows() {
     assert!(ids.contains(&"kiro-abc"), "{ids:?}");
     assert!(ids.contains(&"antigravity-def"), "{ids:?}");
     assert!(!ids.contains(&"claude-ghi"), "{ids:?}");
+    assert!(ids.contains(&"openai-jkl"), "{ids:?}");
 }
 
 #[test]

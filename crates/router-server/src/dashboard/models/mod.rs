@@ -7,7 +7,7 @@
 //! `model_health.go`, `model_breaker.go`, console-log
 //! handlers, chat `models_list*.go`) onto this router's two
 //! keyless lanes, recorded in
-//! `porting/README.md` (813/813
+//! `docs/PORTING.md` (813/813
 //! exact, gate passed). Mapping decisions where this router
 //! differs from the Go original:
 //!
@@ -16,10 +16,11 @@
 //!   always carries the `oc` and `kc` groups connected/active
 //!   and routable always lists both lanes; Go only lists
 //!   kilocode with a stored connection.
-//! - Published ids match this router's `/v1/models`: bare
-//!   catalog ids and `combo/<name>`, not Go's `oc/`/`kc/`
-//!   prefixes and bare combo names. Inventory entry ids stay
-//!   bare per group, as in Go.
+//! - Dashboard published ids are bare catalog ids and
+//!   `combo/<name>`; `/v1/models` publishes Zen/Kilo as
+//!   `oc/<bare>`/`kc/<bare>` (Harry 2026-12-30, omp
+//!   exact spelling) and combos as `combo/<name>`.
+//!   Inventory entry ids stay bare per group, as in Go.
 //! - There is no disabled/alias/custom/deprecation store
 //!   yet (writes are the next unit); reads come from raw
 //!   top-level config fields named after the Go kv scopes
@@ -50,9 +51,12 @@ mod route;
 mod tests;
 
 pub use breakers::model_breakers_view;
-pub use capabilities::{combo_capabilities_value, model_capabilities_value, models_list_view};
+pub use capabilities::{
+    combo_capabilities_value, detected_caps_value, model_capabilities_value, models_list_view,
+    resolve_caps, resolved_capabilities_value,
+};
 pub(crate) use capabilities::{combo_pricing_value, model_pricing_value};
-pub use caps::caps_view;
+pub use caps::{caps_entry_for, caps_entry_resolved, caps_view};
 pub use console::{
     console_entries_from_lines, console_level_view, console_log_tail, console_logs_view,
     console_stream_clear_frame, console_stream_init_frame, console_stream_line_frame,

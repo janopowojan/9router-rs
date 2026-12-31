@@ -200,7 +200,14 @@ impl TlsMaterial {
         std::pin::Pin::new(&mut stream)
             .connect()
             .await
-            .map_err(|error| anyhow::anyhow!("HTTP/2 TLS handshake failed: {error}"))?;
+            .map_err(|error| {
+                // Bounded original error: only the exact
+                // pin-mismatch phrase classifies tls-pin
+                // downstream; other cert causes stay named.
+                let text = error.to_string();
+                let bounded: String = text.chars().take(200).collect();
+                anyhow::anyhow!("HTTP/2 TLS handshake failed: {bounded}")
+            })?;
         ensure!(
             stream.ssl().peer_certificate().is_some(),
             "endpoint sent no certificate"

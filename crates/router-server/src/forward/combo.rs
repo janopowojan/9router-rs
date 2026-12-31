@@ -77,6 +77,13 @@ pub(crate) struct AttemptOpts {
     /// Smart pin `(combo, session, model_key)` cleared when
     /// that model fails transiently.
     pub(crate) smart_pin: Option<(String, String, String)>,
+    /// Attempts may commit live after the first-frame
+    /// peek (all lanes normalize to chat SSE in
+    /// `send_once`). Fusion panel legs never set it;
+    /// the final judge/single-answer leg does.
+    pub(crate) live_stream: bool,
+    /// Disable fallback: first queue model only, its error surfaces.
+    pub(crate) disable_fallback: bool,
 }
 
 pub(crate) fn clear_smart_pin(state: &AppState, opts: &AttemptOpts, current: &ModelDef) {
@@ -156,6 +163,25 @@ pub(crate) fn attach_legs(
     }
 }
 
+/// Attach panel legs to a final-leg outcome (live
+/// legs record at stream end with the judge row).
+pub(crate) fn attach_legs_outcome(
+    result: Result<crate::forward::stream::SendOutcome, Box<ForwardError>>,
+    legs: Vec<ActivityLeg>,
+) -> Result<crate::forward::stream::SendOutcome, Box<ForwardError>> {
+    use crate::forward::stream::SendOutcome;
+    match result {
+        Ok(SendOutcome::Live(mut live)) => {
+            let mut extra = legs;
+            extra.extend(std::mem::take(&mut live.extra_activity));
+            live.extra_activity = extra;
+            Ok(SendOutcome::Live(live))
+        }
+        Ok(SendOutcome::Buffered(reply)) => attach_legs(Ok(reply), legs).map(SendOutcome::Buffered),
+        Err(error) => attach_legs(Err(error), legs).map(SendOutcome::Buffered),
+    }
+}
+
 pub(crate) struct PanelLeg {
     pub(crate) index: usize,
     pub(crate) duration_ms: i64,
@@ -176,6 +202,7 @@ pub(crate) struct FusionJob<'a> {
     pub(crate) cfg: &'a ComboExecCfg,
     pub(crate) raw: &'a serde_json::Map<String, Value>,
     pub(crate) requested: &'a str,
+    pub(crate) live_stream: bool,
 }
 
 struct FusionPanel {
@@ -220,6 +247,7 @@ fn resolve_fusion_panel(
         cfg,
         raw,
         requested: _,
+        live_stream: _,
     } = *job;
     if combo.models.iter().all(|m| m.trim().is_empty()) {
         return Err(forward_error(400, "fusion combo has no models".to_string()));
@@ -242,6 +270,14 @@ fn resolve_fusion_panel(
     // the panel and clears an unavailable custom judge to
     // panel[0] — classified divergence, scope plan wins).
     let judge = resolve_judge(catalog, &cfg.judge_model)?;
+    if let Some(j) = &judge
+        && (model_disabled(raw, j) || matches!(j.kind.as_str(), "embedding" | "systemone"))
+    {
+        return Err(forward_error(
+            503,
+            format!("fusion judge disabled or unavailable: {}", j.id),
+        ));
+    }
     let (panel, skipped) =
         crate::forward::executor::select_panel(&available, crate::forward::executor::PANEL_CAP);
     if !skipped.is_empty() {
@@ -292,8 +328,23 @@ async fn run_panel_legs(
         let leg_budget = warp_budget.clone();
         joinset.spawn(async move {
             let started = std::time::Instant::now();
-            let outcome =
-                send_once(&state, &headers, &model, leg_body, &leg_hooks, &leg_budget).await;
+            // Panel legs never commit live (answers
+            // must complete before judging); the final
+            // leg streams.
+            let outcome = match send_once(
+                &state,
+                &headers,
+                &model,
+                leg_body,
+                &leg_hooks,
+                &leg_budget,
+                false,
+            )
+            .await
+            {
+                Ok(outcome) => outcome.drain_buffered().await,
+                Err(error) => Err(error),
+            };
             let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
             let (text, ok) = match &outcome {
                 Ok(reply) if reply.status < 400 => {
@@ -357,6 +408,7 @@ type LegSummary = (
     Vec<(String, String)>,
     Vec<ModelDef>,
     Option<(hooks::HookRejection, ModelDef)>,
+    Option<(usize, UpstreamReply)>,
 );
 
 fn summarize_legs(
@@ -369,6 +421,7 @@ fn summarize_legs(
     let mut answers: Vec<(String, String)> = Vec::new();
     let mut answer_models: Vec<ModelDef> = Vec::new();
     let mut hook_refusal: Option<(hooks::HookRejection, ModelDef)> = None;
+    let mut single_reply: Option<(usize, UpstreamReply)> = None;
     for (index, model) in panel.iter().enumerate() {
         match settled.remove(&index) {
             Some(leg) => {
@@ -386,6 +439,10 @@ fn summarize_legs(
                 legs.push(ActivityLeg {
                     model: model.id.clone(),
                     upstream: model.source.clone(),
+                    connection_id: match &leg.outcome {
+                        Ok(reply) => reply.connection_id.clone(),
+                        Err(error) => error.connection_id.clone(),
+                    },
                     input_tokens: usage.map_or(0, |u| u.input),
                     output_tokens: usage.map_or(0, |u| u.output),
                     cached_tokens: usage.map_or(0, |u| u.cached),
@@ -393,6 +450,19 @@ fn summarize_legs(
                     duration_ms: leg.duration_ms,
                     status: if leg.ok { "ok" } else { "error" }.to_string(),
                     status_code,
+                    context_window: (model.context_window > 0).then_some(model.context_window),
+                    max_output_tokens: (model.max_tokens > 0).then_some(model.max_tokens),
+                    upstream_error: match &leg.outcome {
+                        Ok(reply) if reply.status >= 400 => {
+                            crate::upstream_error_parts(&reply.body, false).0
+                        }
+                        Ok(_) => String::new(),
+                        Err(error) => error.message.clone(),
+                    },
+                    response_headers: match &leg.outcome {
+                        Ok(reply) => reply.headers.clone(),
+                        Err(_) => BTreeMap::new(),
+                    },
                 });
                 if hook_refusal.is_none()
                     && let Err(error) = &leg.outcome
@@ -403,11 +473,15 @@ fn summarize_legs(
                 if leg.ok {
                     answers.push((failover::model_key(model), leg.text));
                     answer_models.push(model.clone());
+                    if let Ok(reply) = &leg.outcome {
+                        single_reply = Some((index, reply.clone()));
+                    }
                 }
             }
             None => legs.push(ActivityLeg {
                 model: model.id.clone(),
                 upstream: model.source.clone(),
+                connection_id: String::new(),
                 input_tokens: 0,
                 output_tokens: 0,
                 cached_tokens: 0,
@@ -415,23 +489,32 @@ fn summarize_legs(
                 duration_ms: elapsed_ms,
                 status: "error".to_string(),
                 status_code: None,
+                context_window: (model.context_window > 0).then_some(model.context_window),
+                max_output_tokens: (model.max_tokens > 0).then_some(model.max_tokens),
+                upstream_error: "panel leg did not settle".to_string(),
+                response_headers: BTreeMap::new(),
             }),
         }
     }
-    (legs, answers, answer_models, hook_refusal)
+    (legs, answers, answer_models, hook_refusal, single_reply)
 }
 
 pub(crate) async fn fusion_driver(
     ctx: ForwardCtx<'_>,
     body: &router_translator::value::Value,
     job: &FusionJob<'_>,
-) -> Result<UpstreamReply, Box<ForwardError>> {
-    let FusionPanel { panel, judge, opts } = resolve_fusion_panel(ctx.catalog, job)?;
+) -> Result<crate::forward::stream::SendOutcome, Box<ForwardError>> {
+    let FusionPanel {
+        panel,
+        judge,
+        mut opts,
+    } = resolve_fusion_panel(ctx.catalog, job)?;
+    opts.live_stream = job.live_stream;
     if panel.len() == 1 {
         return attempt_driver(ctx, body, panel, job.requested, &opts).await;
     }
     let (mut settled, elapsed_ms) = run_panel_legs(ctx.clone(), body, &panel).await;
-    let (legs, answers, answer_models, hook_refusal) =
+    let (mut legs, answers, answer_models, hook_refusal, single_reply) =
         summarize_legs(ctx.state, &panel, &mut settled, elapsed_ms);
     // A pre-hook verdict on any panel leg is terminal for
     // the turn (legs already dialed in parallel record as
@@ -447,18 +530,25 @@ pub(crate) async fn fusion_driver(
         return Err(error);
     }
     if answers.len() == 1 {
-        // One answer: re-dispatch the original body to that
-        // model (Go), legs still recorded.
+        // One answer: serve panel reply directly, no second
+        // dispatch / double quota. Its leg is the main row.
+        if let Some((index, reply)) = single_reply {
+            legs.remove(index);
+            return attach_legs_outcome(
+                Ok(crate::forward::stream::SendOutcome::Buffered(reply)),
+                legs,
+            );
+        }
         let result = attempt_driver(ctx, body, answer_models, job.requested, &opts).await;
-        return attach_legs(result, legs);
+        return attach_legs_outcome(result, legs);
     }
-    let judge_model = judge.unwrap_or_else(|| panel[0].clone());
+    let judge_model = judge.unwrap_or_else(|| answer_models[0].clone());
     let judge_body = crate::forward::executor::append_user_turn(
         body,
         &crate::forward::executor::build_judge_prompt(&answers),
     );
     let result = attempt_driver(ctx, &judge_body, vec![judge_model], job.requested, &opts).await;
-    attach_legs(result, legs)
+    attach_legs_outcome(result, legs)
 }
 
 /// System One evaluation target. Production is the Zen
@@ -763,15 +853,14 @@ pub(crate) async fn smart_order_with(
         return (run.queue, None);
     }
     let conf = choice.confidence.unwrap_or(-1.0);
-    if threshold > 0.0 && conf >= 0.0 && conf < threshold {
+    if threshold > 0.0 && conf < threshold {
         tracing::info!(
             combo = %combo.name,
             confidence = conf,
             threshold,
             "smart-router below threshold; stored order"
         );
-        let pin = run.pin_of(&choice.choice);
-        return (run.queue, pin);
+        return (run.queue, None);
     }
     if !per_turn
         && !run.session.is_empty()

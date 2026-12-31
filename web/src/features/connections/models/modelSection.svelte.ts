@@ -51,6 +51,7 @@ import { buildImportPreviewActiveIds, type ImportPreviewModel } from '../modelIm
 import {
   builtinModelsFor,
   isBuiltinSyncProvider,
+  isSyncedListProvider,
   isFreeModelRow,
   type SyncedModelRow,
 } from './syncMode'
@@ -375,6 +376,11 @@ export class ProviderModelsState {
       this.liveDisabledIds.length >= this.allAvailableModels.length
   )
   isSyncingModels = $state(false)
+  syncStartedAt = $state(0)
+  syncAbort: AbortController | null = null
+  cancelSyncModels() {
+    this.syncAbort?.abort()
+  }
   // Post-action notices render in the shared accessible
   // AlertDialog queue instead of blocking window.alert()
   // (Jayden 2026-12-25); host is mounted once in App.svelte.
@@ -486,6 +492,7 @@ export class ProviderModelsState {
     this.providerId.startsWith('openai-compatible-') ||
       this.isCompatibleNode ||
       [
+        'antigravity-cli',
         'antigravity',
         'gemini-cli',
         'cline',
@@ -499,6 +506,9 @@ export class ProviderModelsState {
         'gemini',
         'tokenharbor',
         'kiro',
+        'cf',
+        'glm',
+        'ollama-local',
       ].includes(this.providerId) ||
       ModelsListURLs.has(this.providerId)
   )
@@ -559,7 +569,7 @@ export class ProviderModelsState {
         api.getSettings().catch((): Record<string, unknown> => ({})),
         this.providerId === 'opencode' ||
         this.providerId === 'kilocode' ||
-        isBuiltinSyncProvider(this.providerId)
+        isSyncedListProvider(this.providerId)
           ? api.getConnectionModels(this.providerId).catch(() => null)
           : Promise.resolve(null),
       ])
