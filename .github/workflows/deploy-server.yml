@@ -57,5 +57,9 @@ jobs:
           scp -i ~/.ssh/deploy_key "$BIN" "$DEPLOY_USER@$DEPLOY_HOST:~/bin/9router-rs.new"
           ssh -i ~/.ssh/deploy_key "$DEPLOY_USER@$DEPLOY_HOST" \
             "chmod +x ~/bin/9router-rs.new && mv ~/bin/9router-rs.new ~/bin/9router-rs && sha256sum ~/bin/9router-rs"
+          # Replacing the file does not restart the running process, so the
+          # new binary would only take effect at the next manual restart.
+          ssh -i ~/.ssh/deploy_key "$DEPLOY_USER@$DEPLOY_HOST" \
+            "sudo systemctl restart 9router-rs.service && systemctl is-active 9router-rs.service"
           echo "local sha256:  $LOCAL_SHA"
           echo "Deployed to $DEPLOY_USER@$DEPLOY_HOST:~/bin/9router-rs"
