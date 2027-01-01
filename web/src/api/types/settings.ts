@@ -74,6 +74,8 @@ export interface Settings {
   qoderCheckin?: boolean
   /** MiniMax Code daily check-in (每日签到). */
   minimaxCheckin?: boolean
+  /** WorkBuddy/CodeBuddy daily check-in (Tencent billing-meter). */
+  workbuddyCheckin?: boolean
   /**
    * Exact-match response cache: a byte-identical request is answered from the
    * gateway without a provider call. Independent of the semantic cache — no

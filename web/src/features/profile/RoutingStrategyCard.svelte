@@ -9,6 +9,7 @@
     disableFallback: boolean
     qoderCheckin: boolean
     minimaxCheckin: boolean
+    workbuddyCheckin: boolean
     codexPlanOrderEnabled: boolean
     codexPlanOrderTiers: string[]
     onDirty?: () => void
@@ -21,6 +22,7 @@
     disableFallback = $bindable(),
     qoderCheckin = $bindable(),
     minimaxCheckin = $bindable(),
+    workbuddyCheckin = $bindable(),
     codexPlanOrderEnabled = $bindable(),
     codexPlanOrderTiers = $bindable(),
     onDirty,
@@ -141,6 +143,25 @@
         onChange={(v: boolean) => {
           minimaxCheckin = v
           onToggle?.('minimaxCheckin', v)
+        }}
+      />
+    </div>
+
+    <div class="flex items-start justify-between gap-3">
+      <div class="min-w-0">
+        <p class="font-semibold text-text-main">WorkBuddy/CodeBuddy daily check-in</p>
+        <p class="text-[11px] text-text-subtle">
+          Claim WorkBuddy and CodeBuddy daily credits automatically every 30 minutes. Last result
+          per account is available at <code>GET /api/workbuddy/checkins</code>.
+        </p>
+      </div>
+      <Toggle
+        checked={workbuddyCheckin}
+        size="sm"
+        label="WorkBuddy/CodeBuddy daily check-in"
+        onChange={(v: boolean) => {
+          workbuddyCheckin = v
+          onToggle?.('workbuddyCheckin', v)
         }}
       />
     </div>

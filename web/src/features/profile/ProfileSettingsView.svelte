@@ -85,6 +85,7 @@
   let disableFallback = $state(false)
   let qoderCheckin = $state(false)
   let minimaxCheckin = $state(false)
+  let workbuddyCheckin = $state(false)
   // Codex plan order: off by default, and the tier list is empty until the
   // operator fills it, so an untouched install keeps today's routing.
   let codexPlanOrderEnabled = $state(false)
@@ -162,6 +163,8 @@
       if (typeof settings.disableFallback === 'boolean') disableFallback = settings.disableFallback
       if (typeof settings.qoderCheckin === 'boolean') qoderCheckin = settings.qoderCheckin
       if (typeof settings.minimaxCheckin === 'boolean') minimaxCheckin = settings.minimaxCheckin
+      if (typeof settings.workbuddyCheckin === 'boolean')
+        workbuddyCheckin = settings.workbuddyCheckin
       if (typeof settings.codexPlanOrderEnabled === 'boolean') {
         codexPlanOrderEnabled = settings.codexPlanOrderEnabled
       }
@@ -222,6 +225,7 @@
         if (typeof s.disableFallback === 'boolean') disableFallback = s.disableFallback
         if (typeof s.qoderCheckin === 'boolean') qoderCheckin = s.qoderCheckin
         if (typeof s.minimaxCheckin === 'boolean') minimaxCheckin = s.minimaxCheckin
+        if (typeof s.workbuddyCheckin === 'boolean') workbuddyCheckin = s.workbuddyCheckin
         if (typeof s.codexPlanOrderEnabled === 'boolean') {
           codexPlanOrderEnabled = s.codexPlanOrderEnabled
         }
@@ -376,6 +380,7 @@
         disableFallback,
         qoderCheckin,
         minimaxCheckin,
+        workbuddyCheckin,
         codexPlanOrderEnabled,
         codexPlanOrderTiers,
         systemPromptEnabled: enableSystemPrompt,
@@ -621,6 +626,7 @@
       bind:disableFallback
       bind:qoderCheckin
       bind:minimaxCheckin
+      bind:workbuddyCheckin
       bind:codexPlanOrderEnabled
       bind:codexPlanOrderTiers
       onDirty={markUnsaved}
