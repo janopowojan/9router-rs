@@ -697,20 +697,38 @@ const CODEBUDDY_MODELS: &[CodeBuddyModel] = &[
     },
 ];
 
+// Legacy published ids absent from the current product-config
+// snapshot, kept exposed so a catalog update does not silently
+// remove ids users already selected (mirrors LEGACY_PUBLISHED_MODELS
+// in 9router-pro's codebuddyCatalog.js).
 const CODEBUDDY_LEGACY_CN: &[(&str, &str)] = &[
+    ("glm-5.2", "GLM-5.2"),
+    ("glm-5.1", "GLM-5.1"),
     ("minimax-m3", "MiniMax-M3"),
     ("hy3", "Hy3"),
     ("hy4-preview", "Hy4-Preview"),
+    ("glm-5.3", "GLM-5.3"),
+    ("glm-5.3-flash", "GLM-5.3-Flash"),
+    ("kimi-k3-1", "Kimi-K3"),
+    ("kimi-k2.8-preview", "Kimi-K2.8-Preview"),
+    ("deepseek-v4-pro", "DeepSeek-V4-Pro"),
+    ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
 ];
 
 const CODEBUDDY_LEGACY_INTL: &[(&str, &str)] = &[
+    ("glm-5.2", "GLM-5.2"),
     ("glm-5.1", "GLM-5.1"),
+    ("glm-5.0-turbo", "GLM-5.0-Turbo"),
     ("glm-5v-turbo", "GLM-5v-Turbo"),
     ("minimax-m3", "MiniMax-M3"),
     ("minimax-m2.7", "MiniMax-M2.7"),
     ("kimi-k2.7", "Kimi-K2.7-Code"),
     ("kimi-k2.6", "Kimi-K2.6"),
+    ("kimi-k2.5", "Kimi-K2.5"),
     ("hy3-preview", "Hy3 Preview"),
+    ("deepseek-v4-pro", "DeepSeek-V4-Pro"),
+    ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
+    ("deepseek-v3-2-volc", "DeepSeek-V3.2"),
 ];
 
 fn model_def(
