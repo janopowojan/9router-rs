@@ -127,6 +127,12 @@ describe('cf/glm/ollama synced list (Harry 2026-12-31)', () => {
       'codebuddy-cn',
       'codebuddy-intl',
       'agentastic',
+      // Catalog aliases carry the same lanes.
+      'wb',
+      'wbcn',
+      'cbcn',
+      'cbai',
+      'agt',
     ]) {
       expect(isSyncedListProvider(id)).toBe(true)
       const synced = [{ id: 'm1' }]

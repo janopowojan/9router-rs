@@ -50,6 +50,13 @@ export const SYNCED_LIST_PROVIDERS = [
   // Agentastic: per-account Responses-wire listing syncs
   // server-side the same way.
   'agentastic',
+  // Catalog aliases for the same lanes (the connection page may
+  // carry the wb/… prefix id instead of the full provider id).
+  'wb',
+  'wbcn',
+  'cbcn',
+  'cbai',
+  'agt',
 ] as const
 
 /**
