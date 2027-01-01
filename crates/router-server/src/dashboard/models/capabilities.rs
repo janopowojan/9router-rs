@@ -227,6 +227,11 @@ impl ResolvedCaps {
     fn set(&mut self, field: &str, value: bool) {
         let flag = match field {
             "vision" => CapsFlags::VISION,
+            "pdf" => CapsFlags::PDF,
+            "audioInput" => CapsFlags::AUDIO_INPUT,
+            "videoInput" => CapsFlags::VIDEO_INPUT,
+            "imageOutput" => CapsFlags::IMAGE_OUTPUT,
+            "audioOutput" => CapsFlags::AUDIO_OUTPUT,
             "search" => CapsFlags::SEARCH,
             "reasoning" => CapsFlags::REASONING,
             "tools" => CapsFlags::TOOLS,
@@ -241,7 +246,18 @@ impl ResolvedCaps {
         limits: Option<&Map<String, Value>>,
         manual: bool,
     ) {
-        for field in ["vision", "search", "reasoning", "tools", "free"] {
+        for field in [
+            "vision",
+            "pdf",
+            "audioInput",
+            "videoInput",
+            "imageOutput",
+            "audioOutput",
+            "search",
+            "reasoning",
+            "tools",
+            "free",
+        ] {
             if let Some(value) = caps.get(field).and_then(Value::as_bool) {
                 // A manual row's imported caps snapshot only
                 // turns flags on (Go mergeDeclaredCaps is
@@ -296,9 +312,14 @@ pub fn resolve_caps(
         output,
         efforts: model.efforts.clone(),
     };
+    // A catalog id's prefix is a provider alias, not always the
+    // source spelling: OAuth rows publish `agt/particle` under
+    // `agentastic` and `cbai/…` under `codebuddy-intl`, and the
+    // caps editor keys the override by the bare id it shows.
     let bare = model
         .id
         .strip_prefix(&format!("{}/", model.source))
+        .or_else(|| model.id.split_once('/').map(|(_, bare)| bare))
         .unwrap_or(&model.id);
     // Manual custom row: declared caps/limits win.
     for row in custom_rows(raw) {

@@ -90,7 +90,7 @@ pub fn caps_view(
     // caps must answer for them too (Harry device 2026-12-30:
     // GET /api/models/caps?provider=antigravity 404). Their
     // catalog source is the canonical id itself.
-    const EXTRA: [(&str, &str, &str); 8] = [
+    const EXTRA: [(&str, &str, &str); 16] = [
         ("kiro", "kiro", "kr"),
         ("antigravity-cli", "antigravity-cli", "agy"),
         ("gemini", "gemini", "google"),
@@ -99,6 +99,14 @@ pub fn caps_view(
         ("glm", "glm", "zai"),
         ("ollama", "ollama", "ollama-cloud"),
         ("ollama-local", "ollama-local", "ollama-local"),
+        ("agentastic", "agentastic", "agt"),
+        ("codebuddy-intl", "codebuddy-intl", "cbai"),
+        ("codebuddy-cn", "codebuddy-cn", "cbcn"),
+        ("workbuddy", "workbuddy", "wb"),
+        ("workbuddy-cn", "workbuddy-cn", "wbcn"),
+        ("qoder", "qoder", "qd"),
+        ("qoder-cn", "qoder-cn", "qdcn"),
+        ("qoder-team", "qoder-team", "qdteam"),
     ];
     // Legacy spelling folds to the canonical id.
     let provider = match provider.trim() {

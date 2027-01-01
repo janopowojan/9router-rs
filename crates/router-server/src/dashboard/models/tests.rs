@@ -678,3 +678,57 @@ fn custom_node_caps_includes_manual_only_rows() {
     assert_eq!(entry["reasoning"], true);
     assert!(caps.contains_key("abc/manual-only"));
 }
+
+#[test]
+fn override_matches_bare_id_when_prefix_is_provider_alias() {
+    // The caps editor keys a pin by the bare id it shows, but an
+    // OAuth row publishes `agt/particle` under source `agentastic`
+    // and `cbai/…` under `codebuddy-intl`: strip by source never
+    // matched, so every pin on those providers was ignored.
+    let model = ModelDef {
+        id: "agt/particle".into(),
+        source: "agentastic".into(),
+        context_window: 200_000,
+        max_tokens: 32_000,
+        input: vec!["text".into()],
+        paid: false,
+        ..ModelDef::default()
+    };
+    let config = raw(json!({
+        "modelCapsOverrides": {"agentastic": {"particle": {
+            "vision": true, "contextWindow": 1_048_576, "maxOutput": 131_072
+        }}}
+    }));
+    let resolved = super::resolve_caps(&model, &config, &SyncedPricing::empty());
+    assert!(resolved.vision());
+    assert_eq!((resolved.context, resolved.output), (1_048_576, 131_072));
+}
+
+#[test]
+fn caps_view_answers_oauth_lanes_by_canonical_or_prefix() {
+    // The dashboard opens these providers with their own id, so a
+    // 404 here left the model rows with no chips at all.
+    let mut catalog = catalog();
+    for (id, source) in [
+        ("agt/particle", "agentastic"),
+        ("cbai/glm-5.3-flash", "codebuddy-intl"),
+        ("kr/claude-opus-4.5", "kiro"),
+    ] {
+        catalog.push(ModelDef {
+            id: id.into(),
+            source: source.into(),
+            ..ModelDef::default()
+        });
+    }
+    for (spelling, canonical) in [
+        ("agentastic", "agentastic"),
+        ("agt", "agentastic"),
+        ("codebuddy-intl", "codebuddy-intl"),
+        ("cbai", "codebuddy-intl"),
+    ] {
+        let (status, view) =
+            caps_view(&catalog, &raw(json!({})), spelling, &SyncedPricing::empty());
+        assert_eq!(status, 200, "{spelling}");
+        assert_eq!(view["provider"], canonical, "{spelling}");
+    }
+}
