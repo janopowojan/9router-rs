@@ -820,7 +820,7 @@ pub(crate) fn models(provider: &str) -> Vec<crate::ModelDef> {
         .collect()
 }
 
-fn config_headers(provider: &str, site: &Site, token: &str) -> Vec<(String, String)> {
+pub(crate) fn config_headers(provider: &str, site: &Site, token: &str) -> Vec<(String, String)> {
     let mut headers = vec![
         ("content-type".to_string(), "application/json".to_string()),
         ("accept".to_string(), "application/json".to_string()),

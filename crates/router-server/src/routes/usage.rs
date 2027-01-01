@@ -357,6 +357,17 @@ pub(crate) async fn api_qoder_checkin_now(
     checkin_now(&state, &path, &crate::checkin::QODER_PROVIDERS).await
 }
 
+pub(crate) async fn api_tencent_checkins(State(state): State) -> Json<Value> {
+    Json(crate::checkin::ledger_view(&state.data_dir, "tencent"))
+}
+
+pub(crate) async fn api_tencent_checkin_now(
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    checkin_now(&state, &path, &crate::checkin::TENCENT_PROVIDERS).await
+}
+
 async fn checkin_now(
     state: &std::sync::Arc<crate::state::AppState>,
     id: &str,
@@ -389,6 +400,8 @@ async fn checkin_now(
                 br#"{"error":"check-in needs an OAuth sign-in; a desktop lease has no stored token"}"#.to_vec());
         }
         crate::checkin::check_minimax(state, &creds).await
+    } else if providers == crate::checkin::TENCENT_PROVIDERS {
+        crate::checkin::check_tencent(state, &creds).await
     } else {
         crate::checkin::check_qoder(state, &creds).await
     };

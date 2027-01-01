@@ -1017,6 +1017,197 @@ async fn check_minimax_inner(state: &AppState, creds: &OAuthCredentials, name: &
     }
 }
 
+// --- Tencent (WorkBuddy/CodeBuddy) daily check-in ---
+//
+// Port of VansRouter `src/lib/workbuddy/checkin.js` (itself a port of
+// FXmonkey/workbuddy_auto_checkin) onto the stored Tencent OAuth
+// connections: POST /v2/billing/meter/checkin-activity-status, then
+// POST /v2/billing/meter/daily-checkin when today is unclaimed. The
+// claim is idempotent server-side, so the loop may re-run freely.
+
+pub(crate) const TENCENT_PROVIDERS: [&str; 4] = crate::tencent::PROVIDERS;
+
+fn tencent_unwrap(body: &Value) -> Value {
+    if let Some(data) = body.get("data").filter(|d| d.is_object()) {
+        return data.clone();
+    }
+    if body.is_object() {
+        body.clone()
+    } else {
+        Value::Null
+    }
+}
+
+fn tencent_already_claimed(body: &Value) -> bool {
+    body.get("code").and_then(Value::as_i64) == Some(10001)
+        || body["msg"].as_str().is_some_and(|msg| msg.contains("已签"))
+}
+
+fn tencent_credit_fields(status: &Value) -> (f64, i64) {
+    (
+        status["today_credit"].as_f64().unwrap_or(0.0),
+        status["streak_days"].as_i64().unwrap_or(0),
+    )
+}
+
+async fn tencent_post(
+    site: &crate::tencent::Site,
+    provider: &str,
+    token: &str,
+    path: &str,
+) -> Result<(u16, Value), String> {
+    let url = format!("https://{}{path}", site.host);
+    let mut req = client()?.post(&url);
+    for (name, value) in crate::tencent::config_headers(provider, site, token) {
+        req = req.header(name, value);
+    }
+    let resp = req.body("{}").send().await.map_err(|e| e.to_string())?;
+    bounded_json(resp).await
+}
+
+async fn tencent_status(
+    site: &crate::tencent::Site,
+    provider: &str,
+    token: &str,
+) -> Result<(u16, Value), String> {
+    tencent_post(
+        site,
+        provider,
+        token,
+        "/v2/billing/meter/checkin-activity-status",
+    )
+    .await
+}
+
+pub(crate) async fn check_tencent(state: &AppState, creds: &OAuthCredentials) -> Value {
+    let name = account_name(creds);
+    let entry = check_tencent_inner(state, creds, &name).await;
+    ledger_record(&state.data_dir, "tencent", &entry);
+    entry
+}
+
+async fn check_tencent_inner(state: &AppState, creds: &OAuthCredentials, name: &str) -> Value {
+    let failed = |m: &str| result("failed", &creds.provider, name, &creds.id, 0.0, 0, m);
+    let Some(site) = crate::tencent::site(&creds.provider) else {
+        return failed("unknown Tencent provider");
+    };
+    let mut token = creds.access.clone();
+    if token.trim().is_empty() {
+        return failed("not signed in");
+    }
+    let (status_code, body) = match tencent_status(&site, &creds.provider, &token).await {
+        Ok(v) => v,
+        Err(_) => return failed("network unreachable, check-in not completed"),
+    };
+    let (status_code, body) = if matches!(status_code, 401 | 403) {
+        // Renew once via the stored refresh token, then redo status.
+        match crate::tencent::refresh(state, creds).await {
+            Ok(fresh) => {
+                token = fresh;
+                match tencent_status(&site, &creds.provider, &token).await {
+                    Ok(v) => v,
+                    Err(_) => return failed("network unreachable, check-in not completed"),
+                }
+            }
+            Err(_) => return failed("auth rejected; reconnect the provider"),
+        }
+    } else {
+        (status_code, body)
+    };
+    if matches!(status_code, 401 | 403) {
+        return failed("auth rejected; reconnect the provider");
+    }
+    if !(200..300).contains(&status_code) {
+        return failed(&format!("status endpoint error (HTTP {status_code})"));
+    }
+    let status = tencent_unwrap(&body);
+    if status.get("active") == Some(&Value::Bool(false)) {
+        let activity = status["activity_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, |n| format!(" ({n})"));
+        return result(
+            "inactive",
+            &creds.provider,
+            name,
+            &creds.id,
+            0.0,
+            0,
+            &format!("check-in activity not active{activity}"),
+        );
+    }
+    let already = status.get("today_checked_in") == Some(&Value::Bool(true))
+        || status.get("today_checked_in").and_then(Value::as_i64) == Some(1);
+    if already {
+        let (credit, streak) = tencent_credit_fields(&status);
+        return result(
+            "already",
+            &creds.provider,
+            name,
+            &creds.id,
+            credit,
+            streak,
+            "",
+        );
+    }
+    let claim = match tencent_post(
+        &site,
+        &creds.provider,
+        &token,
+        "/v2/billing/meter/daily-checkin",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(_) => return failed("claim request did not reach the server"),
+    };
+    let (claim_status, claim_body) = claim;
+    if matches!(claim_status, 401 | 403) {
+        return failed("auth rejected; reconnect the provider");
+    }
+    if tencent_already_claimed(&claim_body) {
+        let fresh = tencent_status(&site, &creds.provider, &token)
+            .await
+            .map(|(_, b)| tencent_unwrap(&b))
+            .unwrap_or(Value::Null);
+        let (credit, streak) = tencent_credit_fields(&fresh);
+        return result(
+            "already",
+            &creds.provider,
+            name,
+            &creds.id,
+            credit,
+            streak,
+            "",
+        );
+    }
+    let credit = tencent_unwrap(&claim_body)["credit"].clone();
+    if !credit.is_null() {
+        let fresh = tencent_status(&site, &creds.provider, &token)
+            .await
+            .map(|(_, b)| tencent_unwrap(&b))
+            .unwrap_or(Value::Null);
+        let (_, streak) = tencent_credit_fields(&fresh);
+        return result(
+            "claimed",
+            &creds.provider,
+            name,
+            &creds.id,
+            credit.as_f64().unwrap_or(0.0),
+            streak,
+            "",
+        );
+    }
+    if claim_body.get("code").is_some() || claim_body.get("msg").is_some() {
+        let detail = claim_body["msg"]
+            .as_str()
+            .or_else(|| claim_body["code"].as_str())
+            .unwrap_or_default();
+        return failed(&format!("claim failed: {detail} (HTTP {claim_status})"));
+    }
+    failed("unrecognized claim response")
+}
+
 // --- loops ---
 
 fn toggle(state: &AppState, key: &str) -> bool {
@@ -1041,6 +1232,21 @@ pub(crate) async fn run_loops(state: Arc<AppState>) {
                 }
                 let entry = check_minimax(&state, &creds).await;
                 tracing::info!(provider = %creds.provider, outcome = %entry["outcome"], "minimax-checkin");
+            }
+        }
+        let tencent_off =
+            std::env::var("WORKBUDDY_CHECKIN").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
+        if !tencent_off
+            && (toggle(&state, "workbuddyCheckin") || toggle(&state, "workbuddyCheckinEnabled"))
+        {
+            let accounts = active_accounts(&state, &TENCENT_PROVIDERS);
+            let last = accounts.len().saturating_sub(1);
+            for (i, creds) in accounts.iter().enumerate() {
+                let entry = check_tencent(&state, creds).await;
+                tracing::info!(provider = %creds.provider, outcome = %entry["outcome"], "workbuddy-checkin");
+                if i < last {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                }
             }
         }
         tokio::time::sleep(std::time::Duration::from_mins(30)).await;
@@ -1691,5 +1897,29 @@ mod tests {
             .find(|(k, _)| *k == "timezone_id")
             .map_or_default(|(_, v)| v.as_str());
         assert!(tz.contains('/'), "timezone_id must be IANA: {tz}");
+    }
+
+    #[test]
+    fn tencent_checkin_helpers() {
+        // Tencent wraps replies in {code,msg,data}; business fields in data.
+        let wrapped = json!({"code":0,"msg":"ok","data":{"today_credit":25,"streak_days":3}});
+        assert_eq!(tencent_unwrap(&wrapped)["today_credit"], 25);
+        assert_eq!(tencent_credit_fields(&tencent_unwrap(&wrapped)), (25.0, 3));
+        // Bare bodies pass through; non-objects become null.
+        assert_eq!(tencent_unwrap(&json!({"credit":10}))["credit"], 10);
+        assert!(tencent_unwrap(&json!("x")).is_null());
+        // Already-claimed signals: code 10001 or the 已签 msg.
+        assert!(tencent_already_claimed(&json!({"code":10001})));
+        assert!(tencent_already_claimed(&json!({"msg":"今日已签到"})));
+        assert!(!tencent_already_claimed(&json!({"code":0,"msg":"ok"})));
+        assert_eq!(
+            TENCENT_PROVIDERS,
+            [
+                "workbuddy",
+                "workbuddy-cn",
+                "codebuddy-cn",
+                "codebuddy-intl"
+            ]
+        );
     }
 }
