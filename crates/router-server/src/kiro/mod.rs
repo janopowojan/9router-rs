@@ -567,7 +567,8 @@ pub async fn fetch_models_for(state: &AppState, id: &str) -> Result<Vec<ModelDef
     let creds = ensure_fresh(state, load_credentials_for(state, Some(id))?, false).await?;
     let data = KiroData::parse(&creds.data);
     let api_key = data.auth_method == "api-key";
-    let models = list_models(&creds.access, data.region(), &data.profile_arn, api_key).await?;
+    let profile_arn = effective_profile_arn(&data);
+    let models = list_models(&creds.access, data.region(), &profile_arn, api_key).await?;
     if models.is_empty() {
         return Err("kiro listing returned no models".into());
     }
@@ -643,9 +644,10 @@ pub async fn usage_for(state: &AppState, id: Option<&str>) -> Result<Value, Stri
     if api_key {
         headers.push(("tokentype".into(), "API_KEY".into()));
     }
+    let profile_arn = effective_profile_arn(&data);
     let mut payload = json!({ "origin": "AI_EDITOR", "resourceType": "AGENTIC_REQUEST" });
-    if !data.profile_arn.is_empty() {
-        payload["profileArn"] = json!(data.profile_arn);
+    if !profile_arn.is_empty() {
+        payload["profileArn"] = json!(profile_arn);
     }
     // OmniRoute attempt order: POST JSON-RPC on runtime
     // host, GET codewhisperer.us-east-1, GET q.{region}
@@ -660,10 +662,10 @@ pub async fn usage_for(state: &AppState, id: Option<&str>) -> Result<Value, Stri
         "x-amz-target".into(),
         "AmazonCodeWhispererService.GetUsageLimits".into(),
     ));
-    let profile_q = if data.profile_arn.is_empty() {
+    let profile_q = if profile_arn.is_empty() {
         String::new()
     } else {
-        format!("&profileArn={}", url_encode(&data.profile_arn))
+        format!("&profileArn={}", url_encode(&profile_arn))
     };
     let attempts: Vec<UsageAttempt> = vec![
         (
@@ -719,7 +721,7 @@ pub async fn usage_for(state: &AppState, id: Option<&str>) -> Result<Value, Stri
         match result {
             Ok((status, body)) if status < 400 => {
                 if creds.email.is_empty() && !api_key {
-                    auth::backfill_email(state, &creds, &data.profile_arn, &body).await;
+                    auth::backfill_email(state, &creds, &profile_arn, &body).await;
                 }
                 return Ok(parse_usage(&body));
             }
