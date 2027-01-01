@@ -802,14 +802,14 @@ pub async fn import_refresh(
 ///
 /// # Errors
 /// `(400, message)` for missing/invalid input.
-fn oidc_import_input(
-    refresh_token: &str,
+fn oidc_import_input<'a>(
+    refresh_token: &'a str,
     region: &str,
     auth_method: &str,
     client_id: &str,
     client_secret: &str,
     profile_arn: &str,
-) -> Result<(KiroData, &str), (u16, String)> {
+) -> Result<(KiroData, &'a str), (u16, String)> {
     let token = refresh_token.trim();
     if token.is_empty() {
         return Err((400, "missing refreshToken".into()));
@@ -1061,10 +1061,12 @@ mod tests {
 
     #[test]
     fn oidc_import_input_validation() {
-        let err = |result: Result<(KiroData, &str), (u16, String)>| result.err().map(|e| e.0);
+        fn status(result: Result<(KiroData, &str), (u16, String)>) -> Option<u16> {
+            result.err().map(|e| e.0)
+        }
         // OIDC import refuses an empty token and a missing client pair.
         assert_eq!(
-            err(oidc_import_input(
+            status(oidc_import_input(
                 "  ",
                 "us-east-1",
                 "builder-id",
@@ -1075,7 +1077,7 @@ mod tests {
             Some(400)
         );
         assert_eq!(
-            err(oidc_import_input(
+            status(oidc_import_input(
                 "tok",
                 "us-east-1",
                 "builder-id",
@@ -1087,7 +1089,7 @@ mod tests {
         );
         // An unknown authMethod is rejected before any upstream call.
         assert_eq!(
-            err(oidc_import_input(
+            status(oidc_import_input(
                 "tok",
                 "us-east-1",
                 "bogus",
