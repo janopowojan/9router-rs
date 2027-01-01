@@ -18,7 +18,18 @@ pub(crate) struct ForwardCtx<'a> {
     pub(crate) hook_run: &'a HookRun,
     /// Global per-request warp reactive-hop budget (W3):
     /// shared by same-model retry, failover, fusion legs.
+    /// Inactive under disable-fallback.
     pub(crate) warp_budget: crate::forward::send::WarpHopBudget,
+    /// Global disable-fallback policy for this request:
+    /// one model/account/host/endpoint, no rotation.
+    pub(crate) disable_fallback: bool,
+}
+
+pub(crate) fn disable_fallback(state: &AppState) -> bool {
+    raw_config_map(&stored_snapshot(state))
+        .get("disableFallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 pub(crate) async fn forward_chat_inner(
@@ -51,23 +62,26 @@ pub(crate) async fn forward_chat_inner(
         &mut body,
     )
     .await;
+    let disable_fallback = disable_fallback(state);
     let ctx = ForwardCtx {
         state,
         caller_headers,
         catalog: &catalog,
         hook_run,
-        warp_budget: crate::forward::send::WarpHopBudget::for_request(state),
+        warp_budget: crate::forward::send::WarpHopBudget::for_request(state, disable_fallback),
+        disable_fallback,
     };
     let Some(combo) = &combo else {
         // Single-model attempt may commit live.
         let opts = AttemptOpts {
             live_stream: live_allowed,
+            disable_fallback,
             ..AttemptOpts::default()
         };
         let result = attempt_driver(ctx, &body, Vec::new(), &requested, &opts).await;
         return (result, savings);
     };
-    let plan = combo_plan(state, combo, live_allowed);
+    let plan = combo_plan(state, combo, live_allowed, disable_fallback);
     if !plan.cfg.custom_prompt.is_empty() {
         let (next, _) =
             crate::forward::executor::inject_prefix_system(&body, &plan.cfg.custom_prompt, false);
@@ -75,6 +89,25 @@ pub(crate) async fn forward_chat_inner(
     }
     let result = dispatch_combo(ctx, &body, combo, &combos, &catalog, &requested, &plan).await;
     (result, savings)
+}
+
+/// RTK leg of [`apply_tokensavers`]: R8 merged registry
+/// (trusted project -> user -> builtin), stat-cached;
+/// untrusted/changed custom sources silently skip.
+/// In place: no history clone per request.
+fn apply_rtk(
+    state: &std::sync::Arc<AppState>,
+    raw: &serde_json::Map<String, Value>,
+    body: &mut router_translator::value::Value,
+) -> RtkSavings {
+    let disabled = tokensaver::rtk::config::disabled_from_raw(raw);
+    let custom = tokensaver::rtk::custom::load_cached(&state.data_dir, raw);
+    let rtk = tokensaver::rtk::compress_messages_registry_mut(body, &disabled, &custom.registry);
+    RtkSavings {
+        tokens_saved: rtk.tokens_saved,
+        original_tokens: rtk.original_tokens,
+        categories: rtk.categories,
+    }
 }
 
 async fn apply_tokensavers(
@@ -111,19 +144,7 @@ async fn apply_tokensavers(
         // (plugin toggle, no intensity levels); when off
         // or nothing compresses the body is untouched.
         if stored.plugins.rtk.enabled {
-            let disabled = tokensaver::rtk::config::disabled_from_raw(&raw);
-            // R8 merged registry (trusted project -> user
-            // -> builtin), stat-cached; untrusted/changed
-            // custom sources silently skip.
-            let custom = tokensaver::rtk::custom::load_cached(&state.data_dir, &raw);
-            let outcome =
-                tokensaver::rtk::compress_messages_registry(body, &disabled, &custom.registry);
-            *body = outcome.body;
-            savings = RtkSavings {
-                tokens_saved: outcome.tokens_saved,
-                original_tokens: outcome.original_tokens,
-                categories: outcome.categories,
-            };
+            savings = apply_rtk(state, &raw, body);
         }
         // S1 dedup + S2 compact after RTK (Go order),
         // both default off; compact window from catalog
@@ -193,6 +214,10 @@ async fn apply_tokensavers(
                 enabled: stored.plugins.adhd.enabled,
                 level: stored.plugins.adhd.level.clone(),
             },
+            mr_clean: tokensaver::PersonaStyle {
+                enabled: stored.plugins.mr_clean.enabled,
+                level: stored.plugins.mr_clean.level.clone(),
+            },
         };
         // This lane's bodies are chat-shaped by here (Anthropic
         // and Responses lowered upstream), so the chat injector
@@ -244,6 +269,7 @@ fn combo_plan(
     state: &std::sync::Arc<AppState>,
     combo: &router_core::config_store::Combo,
     live_allowed: bool,
+    disable_fallback: bool,
 ) -> ComboPlan {
     // Strategy honouring (F1): per-combo raw strategy over
     // global, round-robin rotates start member per request.
@@ -268,12 +294,18 @@ fn combo_plan(
         })
         .unwrap_or("fallback")
         .to_string();
-    let rotation = state.combo_rotation.lock().map_or(0, |mut counters| {
-        let counter = counters.entry(combo.name.clone()).or_insert(0);
-        let current = *counter;
-        *counter = counter.wrapping_add(1);
-        current
-    });
+    // Disable-fallback: stored head only — the rotation
+    // counter must not advance for this request.
+    let rotation = if disable_fallback {
+        0
+    } else {
+        state.combo_rotation.lock().map_or(0, |mut counters| {
+            let counter = counters.entry(combo.name.clone()).or_insert(0);
+            let current = *counter;
+            *counter = counter.wrapping_add(1);
+            current
+        })
+    };
     let sticky_limit = entry
         .and_then(|entry| {
             entry
@@ -286,7 +318,7 @@ fn combo_plan(
                 .and_then(Value::as_u64)
         })
         .unwrap_or(1);
-    if !failover::strategy_honoured(&strategy) {
+    if !disable_fallback && !failover::strategy_honoured(&strategy) {
         // Warn once per combo+strategy per process (Pax
         // critique): per-request warnings flood logs on
         // every chat. Count repeats; first warning names
@@ -338,7 +370,8 @@ async fn dispatch_combo(
         live_allowed,
     } = plan;
     let live_allowed = *live_allowed;
-    if strategy == "fusion" {
+    let disable_fallback = ctx.disable_fallback;
+    if strategy == "fusion" && !disable_fallback {
         let result = fusion_driver(
             ctx,
             body,
@@ -359,16 +392,23 @@ async fn dispatch_combo(
         Err(message) => return Err(forward_error(400, message)),
     };
     let mut opts = AttemptOpts {
-        trigger_override: cfg.fallback_codes.clone(),
-        sticky_precedence: strategy == "sticky",
+        trigger_override: if disable_fallback {
+            None
+        } else {
+            cfg.fallback_codes.clone()
+        },
+        sticky_precedence: !disable_fallback && strategy == "sticky",
         smart_pin: None,
         live_stream: live_allowed,
-        disable_fallback: raw
-            .get("disableFallback")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        disable_fallback,
     };
-    let queue = if strategy == "smart" {
+    // Disable-fallback: stored combo head only — no
+    // smart evaluation, strategy ordering, or rotation
+    // before truncation (ordering first let round-robin/
+    // smart pick a different "first" model).
+    let queue = if disable_fallback {
+        queue.into_iter().take(1).collect()
+    } else if strategy == "smart" {
         let (ordered, pin) = smart_order(ctx.clone(), body, combo, queue, cfg).await;
         opts.smart_pin = pin;
         ordered
@@ -379,11 +419,6 @@ async fn dispatch_combo(
             *rotation,
             usize::try_from(*sticky_limit).unwrap_or(1),
         )
-    };
-    let queue = if opts.disable_fallback {
-        queue.into_iter().take(1).collect()
-    } else {
-        queue
     };
     attempt_driver(ctx, body, queue, requested, &opts).await
 }
@@ -437,6 +472,7 @@ impl<'a> AttemptRun<'a> {
             catalog,
             hook_run,
             warp_budget,
+            disable_fallback: _,
         } = ctx;
         // Embedding/tts-kind models are media-lane only
         // (M1/M3): never chat attempts, never failover
@@ -484,12 +520,17 @@ impl<'a> AttemptRun<'a> {
         };
 
         let security_owned = stored_snapshot(state).security;
-        let allowed = failover::failover_allowed(
-            caller_headers
-                .get("x-9router-no-failover")
-                .and_then(|v| v.to_str().ok()),
-            &security_owned,
-        );
+        // Disable-fallback also bars catalog failover
+        // beyond the queue (single-model requests have no
+        // queue to truncate — the head error must surface,
+        // never a silent particle-style fallback).
+        let allowed = !opts.disable_fallback
+            && failover::failover_allowed(
+                caller_headers
+                    .get("x-9router-no-failover")
+                    .and_then(|v| v.to_str().ok()),
+                &security_owned,
+            );
         let mut tried: BTreeSet<String> = BTreeSet::from([failover::model_key(&model)]);
         let (needs_tools, needs_vision, _, _) = failover::capability(parsed, &model);
         for candidate in catalog {
@@ -553,6 +594,7 @@ impl<'a> AttemptRun<'a> {
                 reply.source.clone()
             },
             connection_id: reply.connection_id.clone(),
+            warp_routed: reply.warp_routed(),
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
@@ -565,6 +607,14 @@ impl<'a> AttemptRun<'a> {
             max_output_tokens: (self.current.max_tokens > 0).then_some(self.current.max_tokens),
             upstream_error: message.chars().take(512).collect(),
             response_headers: reply.headers.clone(),
+            attempt_index: i64::try_from(self.legs.len() + 1).unwrap_or(0),
+            started_at_ms: now_ms() - self.attempt_ms(),
+            provider_request_payload: reply.provider_request_payload.clone(),
+            provider_response_payload: String::from_utf8_lossy(
+                &reply.body[..reply.body.len().min(1_100_000)],
+            )
+            .into_owned(),
+            provider_request_headers: reply.provider_request_headers.clone(),
         }
     }
 
@@ -583,6 +633,7 @@ impl<'a> AttemptRun<'a> {
                 error.source.clone()
             },
             connection_id: error.connection_id.clone(),
+            warp_routed: error.warp_routed,
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
@@ -595,11 +646,30 @@ impl<'a> AttemptRun<'a> {
             max_output_tokens: (self.current.max_tokens > 0).then_some(self.current.max_tokens),
             upstream_error: error.message.chars().take(512).collect(),
             response_headers: BTreeMap::new(),
+            attempt_index: i64::try_from(self.legs.len() + 1).unwrap_or(0),
+            started_at_ms: now_ms() - self.attempt_ms(),
+            provider_request_payload: error.provider_request_payload.clone(),
+            // Lane errors carry no provider body.
+            provider_response_payload: String::new(),
+            provider_request_headers: error.provider_request_headers.clone(),
         }
     }
 
     /// Prepend recorded failed-attempt legs to a final
     /// buffered reply (its own legs, e.g. fusion, follow).
+    /// Record a failed attempt: the lane's own inner legs
+    /// (Antigravity account/host dials, custom/Zen/Kilo/
+    /// Warp/media/smart sub-attempts) when it recorded
+    /// any, else the summary leg — never both (the summary
+    /// duplicates the last inner leg), never neither.
+    fn push_failed_reply(&mut self, reply: &UpstreamReply, leg: ActivityLeg) {
+        if reply.extra_activity.is_empty() {
+            self.legs.push(leg);
+        } else {
+            self.legs.extend(reply.extra_activity.iter().cloned());
+        }
+    }
+
     fn attach_legs_reply(&mut self, reply: &mut UpstreamReply) {
         if self.legs.is_empty() {
             return;
@@ -688,12 +758,13 @@ impl<'a> AttemptRun<'a> {
             SendOutcome::Live(_) => return Ok(outcome),
             SendOutcome::Buffered(reply) => reply,
         };
-        if reply.warp_429_terminal {
+        if reply.warp_429_terminal() {
             return Ok(SendOutcome::Buffered(reply));
         }
         // Same-model retry on 429/5xx within the total wait budget.
         let mut waited_ms: i64 = 0;
         for retry in 0..stored_snapshot(self.state).retry.max_retries {
+            let (body_message, _) = upstream_error_parts(&reply.body, self.security().strict());
             let decision = failover::retry_decision(failover::RetryInput {
                 allowed: self.allowed,
                 status: i64::from(reply.status),
@@ -703,6 +774,7 @@ impl<'a> AttemptRun<'a> {
                     .headers
                     .get("retry-after-ms")
                     .map_or("", String::as_str),
+                retry_after_body: &body_message,
                 retry_index: retry,
                 waited_ms,
                 max_timeout_seconds: stored_snapshot(self.state).retry.max_timeout_seconds,
@@ -719,7 +791,7 @@ impl<'a> AttemptRun<'a> {
                 message
             };
             let leg = self.leg_reply(&reply, &message);
-            self.legs.push(leg);
+            self.push_failed_reply(&reply, leg);
             self.attempt_started = std::time::Instant::now();
             tracing::warn!(
                 model = %self.current.id,
@@ -740,7 +812,7 @@ impl<'a> AttemptRun<'a> {
                 self.parsed.clone(),
                 self.hook_run,
                 &self.warp_budget,
-                self.opts.live_stream,
+                self.opts.send_policy(),
             )
             .await
             {
@@ -750,7 +822,7 @@ impl<'a> AttemptRun<'a> {
                 }
                 Err(error) if error.hook.is_some() => return Err(error),
                 Err(error) => {
-                    reply = UpstreamReply {
+                    reply = Box::new(UpstreamReply {
                         status: 502,
                         content_type: None,
                         headers: BTreeMap::new(),
@@ -759,10 +831,13 @@ impl<'a> AttemptRun<'a> {
                         source: self.current.source.clone(),
                         connection_id: error.connection_id.clone(),
                         responses_wire: false,
+                        warp: crate::WarpMark::new(false, error.warp_routed),
+                        provider_request_payload: error.provider_request_payload.clone(),
+                        provider_request_headers: error.provider_request_headers.clone(),
+                        provider_response_payload: error.provider_response_payload.clone(),
                         extra_activity: Vec::new(),
                         guardrail_stream_block: false,
-                        warp_429_terminal: false,
-                    };
+                    });
                     break;
                 }
             }
@@ -787,6 +862,13 @@ impl<'a> AttemptRun<'a> {
             );
             error.typ = "authentication_error".to_string();
             error.connection_id.clone_from(&reply.connection_id);
+            error.warp_routed = reply.warp_routed();
+            error
+                .provider_request_payload
+                .clone_from(&reply.provider_request_payload);
+            error
+                .provider_request_headers
+                .clone_from(&reply.provider_request_headers);
             return Flow::Return(error);
         }
         if let Some(triggers) = &self.opts.trigger_override
@@ -794,6 +876,7 @@ impl<'a> AttemptRun<'a> {
         {
             let mut error = forward_error_for(&self.current, i64::from(reply.status), err_msg);
             error.connection_id.clone_from(&reply.connection_id);
+            error.warp_routed = reply.warp_routed();
             return Flow::Return(error);
         }
         let classified = failover::transient_classify(
@@ -820,6 +903,7 @@ impl<'a> AttemptRun<'a> {
         let Some(classified) = classified else {
             let mut error = forward_error_for(&self.current, i64::from(reply.status), err_msg);
             error.connection_id.clone_from(&reply.connection_id);
+            error.warp_routed = reply.warp_routed();
             return Flow::Return(error);
         };
         clear_smart_pin(self.state, self.opts, &self.current);
@@ -833,8 +917,10 @@ impl<'a> AttemptRun<'a> {
         let mut error = forward_error_for(&self.current, i64::from(reply.status), err_msg.clone());
         error.retry_after_ms = wait_ms;
         error.connection_id.clone_from(&reply.connection_id);
+        error.warp_routed = reply.warp_routed();
         self.transient = Some(error);
         let leg = self.leg_reply(reply, &err_msg);
+        let inner = reply.extra_activity.clone();
         match failover::select_failover(
             &self.current,
             self.catalog,
@@ -845,7 +931,11 @@ impl<'a> AttemptRun<'a> {
             &self.cooling(),
         ) {
             Some(next) => {
-                self.legs.push(leg);
+                if inner.is_empty() {
+                    self.legs.push(leg);
+                } else {
+                    self.legs.extend(inner);
+                }
                 self.advance(next);
                 Flow::Advance
             }
@@ -886,6 +976,7 @@ impl<'a> AttemptRun<'a> {
         self.transient = Some(transient);
         clear_smart_pin(self.state, self.opts, &self.current);
         let leg = self.leg_error(error);
+        let inner: Vec<ActivityLeg> = error.extra_activity.to_vec();
         match failover::select_failover(
             &self.current,
             self.catalog,
@@ -896,7 +987,11 @@ impl<'a> AttemptRun<'a> {
             &self.cooling(),
         ) {
             Some(next) => {
-                self.legs.push(leg);
+                if inner.is_empty() {
+                    self.legs.push(leg);
+                } else {
+                    self.legs.extend(inner);
+                }
                 self.advance(next);
                 Flow::Advance
             }
@@ -920,6 +1015,7 @@ impl<'a> AttemptRun<'a> {
         clear_smart_pin(self.state, self.opts, &self.current);
         let mut leg = self.leg_reply(reply, &message);
         leg.status_code = Some(502);
+        let inner = reply.extra_activity.clone();
         match failover::select_failover(
             &self.current,
             self.catalog,
@@ -930,7 +1026,11 @@ impl<'a> AttemptRun<'a> {
             &self.cooling(),
         ) {
             Some(next) => {
-                self.legs.push(leg);
+                if inner.is_empty() {
+                    self.legs.push(leg);
+                } else {
+                    self.legs.extend(inner);
+                }
                 self.advance(next);
                 Flow::Advance
             }
@@ -993,6 +1093,7 @@ pub(crate) async fn attempt_driver(
         catalog: _,
         hook_run,
         warp_budget: _,
+        disable_fallback: _,
     } = ctx;
     let mut run = AttemptRun::new(ctx, parsed, queue, requested, opts)?;
     run.preflight();
@@ -1022,7 +1123,7 @@ pub(crate) async fn attempt_driver(
             parsed.clone(),
             hook_run,
             &run.warp_budget,
-            opts.live_stream,
+            opts.send_policy(),
         )
         .await
         {
@@ -1054,7 +1155,7 @@ pub(crate) async fn attempt_driver(
                 return Err(error);
             }
         };
-        if reply.warp_429_terminal {
+        if reply.warp_429_terminal() {
             // Global warp budget exhausted: verbatim 429,
             // no failover to another model/lane.
             run.attach_legs_reply(&mut reply);

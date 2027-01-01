@@ -326,7 +326,11 @@ fn colo_country_west(colo: &str) -> &'static str {
 /// own slug; empty/manual means any provider.
 #[must_use]
 pub fn quota_provider(lane: &str) -> String {
-    match lane.trim().to_ascii_lowercase().as_str() {
+    // Lane may carry a model scope (`zen:<model>`):
+    // the provider domain is the head, the model is
+    // the burnt scope inside it (see `quota_scope`).
+    let head = lane.split(':').next().unwrap_or_default();
+    match head.trim().to_ascii_lowercase().as_str() {
         "zen" | "opencode" | "opencode-zen" | "oc" => "zen".to_string(),
         "kilo" | "kilocode" | "kilo-gateway" | "kc" => "kilo".to_string(),
         other => other
@@ -336,16 +340,54 @@ pub fn quota_provider(lane: &str) -> String {
     }
 }
 
-/// Nominal cooldown window: zen/kilo burnt egress
-/// expires at next UTC midnight (per-/64 UTC-day
-/// quota; a rolling 5h expiry re-admitted burnt
-/// egress same UTC day). Custom lanes use
-/// configured burntMinutes.
+/// Model scope inside a quota lane (`zen:<model>` ->
+/// `<model>`), sanitized for burnt-key embedding.
+/// Zen/Kilo quota is per egress /64 + model, so one
+/// model's 429 must not burn the /64 for every other
+/// model until UTC reset. `None` = provider-wide
+/// (manual/proactive, legacy broad entries).
+#[must_use]
+pub fn quota_scope(lane: &str) -> Option<String> {
+    let (_, scope) = lane.split_once(':')?;
+    let scope: String = scope
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let scope = scope.trim_matches('-').to_string();
+    (!scope.is_empty()).then_some(scope)
+}
+
+/// Nominal per-IP usage window when the 429 carried
+/// no exact reset: Zen free quota resets at UTC
+/// midnight (per /64 + model, UTC day); Kilo anonymous
+/// free quota is per IP per rolling hour. Exact
+/// upstream resets (Retry-After / reset fields) are
+/// stored per burnt entry and always win over this
+/// nominal window. Custom lanes use burntMinutes.
 #[must_use]
 pub fn quota_window_seconds(provider: &str, burnt_minutes: i64) -> i64 {
     match quota_provider(provider).as_str() {
-        "zen" | "kilo" => 86_400,
+        "zen" => 86_400,
+        "kilo" => 3_600,
         _ => burnt_minutes.clamp(5, 1_440) * 60,
+    }
+}
+
+/// Status scope label for one provider's per-IP window.
+#[must_use]
+pub fn quota_scope_label(provider: &str) -> &'static str {
+    match quota_provider(provider).as_str() {
+        "zen" => "per-ip-utc-day",
+        "kilo" => "per-ip-hour",
+        _ => "per-ip",
     }
 }
 

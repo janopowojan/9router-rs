@@ -69,6 +69,7 @@ fn no_legacy_import_and_unknown_plugins_dropped() {
     assert!(!stored.plugins.caveman.enabled);
     assert!(!stored.plugins.ponytail.enabled);
     assert!(!stored.plugins.adhd.enabled);
+    assert!(!stored.plugins.mr_clean.enabled);
 }
 
 #[test]
@@ -151,31 +152,30 @@ fn atomic_write_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
-fn caveman_wenyan_level_heals_to_full_flat_and_nested() {
-    // English only (Jayden 2026-12-25): old payloads carrying
-    // wenyan (Classical Chinese) levels or a custom
-    // cavemanLanguage heal to the English full prompt level.
+fn caveman_legacy_levels_resolve_v510_flat_and_nested() {
+    // Caveman v5.1.0: legacy wenyan resolves to
+    // megacave; cavemanLanguage is dropped.
     let (flat, _) = load_from_bytes(Some(
         br#"{"cavemanEnabled":true,"cavemanLevel":"wenyan-ultra","cavemanLanguage":"id","ponytailLevel":"wenyan"}"#,
     ));
-    assert_eq!(flat.plugins.caveman.level, "full");
+    assert_eq!(flat.plugins.caveman.level, "megacave");
     assert_eq!(flat.plugins.ponytail.level, "full");
     let (nested, _) = load_from_bytes(Some(
         br#"{"plugins":{"caveman":{"enabled":true,"level":"wenyan-lite"}}}"#,
     ));
-    assert_eq!(nested.plugins.caveman.level, "full");
+    assert_eq!(nested.plugins.caveman.level, "megacave");
 }
 
 #[test]
 fn warp_defaults_off_fresh_and_imported() {
     // Fresh: off, proactive on, Zen+Kilo, automatic
-    // 3 hops (hard max 15), 3 bench spares.
+    // 15 hops (hard max 15), 3 bench spares.
     let (config, invalid) = load_from_bytes(None);
     assert!(!invalid);
     assert!(!config.warp.enabled);
     assert!(config.warp.proactive());
     assert_eq!(config.warp.lanes, ["zen", "kilo"]);
-    assert_eq!(config.warp.max_hops, 3);
+    assert_eq!(config.warp.max_hops, 15);
     assert_eq!(config.warp.spare_count, 3);
     assert_eq!(config.warp.pool_size, 8);
     assert_eq!(config.warp.sample_attempts, 8);

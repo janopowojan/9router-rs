@@ -48,16 +48,17 @@ use crate::{
     api_plans_list, api_plans_update, api_playground_chat, api_provider_models,
     api_provider_models_delete, api_provider_node_create, api_provider_node_delete,
     api_provider_node_update, api_provider_nodes, api_provider_validate, api_providers_catalog,
-    api_providers_client, api_proxy_pools, api_request_detail, api_request_details,
-    api_request_details_clear, api_rtk_filters, api_rtk_test, api_rtk_trust, api_settings,
-    api_settings_write, api_setup_get, api_setup_post, api_suggested_models, api_system_restart,
-    api_tailscale_check, api_templates_create, api_templates_list, api_templates_preview,
-    api_totp_get, api_totp_post, api_tunnel_status, api_usage_api_keys, api_usage_chart,
-    api_usage_dashboard, api_usage_stats, api_usage_stream, api_vault_rotate, api_vault_status,
-    api_version, api_version_check, api_warp_rotate, api_warp_status, audio_speech,
-    audio_transcriptions, audio_translations, auth_status, chat_completions, dashboard_gate,
-    embeddings, health, health_preflight, images_edits, images_generations, messages, models,
-    moderations, providers, require_login, rerank, responses, web,
+    api_providers_client, api_proxy_pools, api_qoder_checkin_now, api_qoder_checkins,
+    api_request_detail, api_request_details, api_request_details_clear, api_rtk_filters,
+    api_rtk_test, api_rtk_trust, api_settings, api_settings_write, api_setup_get, api_setup_post,
+    api_suggested_models, api_system_restart, api_tailscale_check, api_templates_create,
+    api_templates_list, api_templates_preview, api_totp_get, api_totp_post, api_tunnel_status,
+    api_usage_api_keys, api_usage_chart, api_usage_dashboard, api_usage_stats, api_usage_stream,
+    api_vault_rotate, api_vault_status, api_version, api_version_check, api_warp_rotate,
+    api_warp_status, audio_speech, audio_transcriptions, audio_translations, auth_status,
+    chat_completions, dashboard_gate, embeddings, health, health_preflight, images_edits,
+    images_generations, messages, models, moderations, providers, require_login, rerank, responses,
+    web,
 };
 
 /// One resource with its method routes.
@@ -222,6 +223,8 @@ fn usage_model_auth_routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/usage/{connection_id}", get api_connection_usage);
     route!(cfg, "/api/minimax/checkins", get api_minimax_checkins);
     route!(cfg, "/api/minimax/checkins/{id}", post api_minimax_checkin_now);
+    route!(cfg, "/api/qoder/checkins", get api_qoder_checkins);
+    route!(cfg, "/api/qoder/checkins/{id}", post api_qoder_checkin_now);
     route!(cfg, "/api/cache", get api_cache, delete api_cache_delete);
     route!(cfg, "/api/cache/", get api_cache, delete api_cache_delete);
     route!(cfg, "/api/cache/entries", get api_cache_entries, delete api_cache_entry_delete);
@@ -272,7 +275,17 @@ fn usage_model_auth_routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/auth/totp", get api_totp_get, post api_totp_post);
 }
 
+fn agy_oauth_routes(cfg: &mut web::ServiceConfig) {
+    route!(cfg, "/api/oauth/revoke", post crate::routes::oauth::api_oauth_revoke);
+    route!(cfg, "/api/oauth/agy/authorize", get crate::routes::oauth::api_antigravity_authorize, post crate::routes::oauth::api_antigravity_authorize_post);
+    route!(cfg, "/api/oauth/agy/exchange", post crate::routes::oauth::api_antigravity_exchange);
+    route!(cfg, "/api/oauth/agy/import", post crate::routes::oauth::api_antigravity_import);
+    route!(cfg, "/api/oauth/agy/project", post crate::routes::oauth::api_antigravity_project);
+    route!(cfg, "/api/oauth/agy/usage", get crate::routes::oauth::api_antigravity_usage);
+}
+
 fn stub_database_engine_routes(cfg: &mut web::ServiceConfig) {
+    agy_oauth_routes(cfg);
     // Stub sweep routes.
     route!(cfg, "/api/connections/{id}", put api_connection_update, delete api_connection_delete);
     route!(cfg, "/api/connections/{id}/test", post api_connection_test);
@@ -340,7 +353,6 @@ fn stub_database_engine_routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/oauth/antigravity-cli/import", post crate::routes::oauth::api_antigravity_import);
     route!(cfg, "/api/oauth/antigravity-cli/project", post crate::routes::oauth::api_antigravity_project);
     route!(cfg, "/api/oauth/antigravity-cli/usage", get crate::routes::oauth::api_antigravity_usage);
-    route!(cfg, "/api/oauth/revoke", post crate::routes::oauth::api_oauth_revoke);
     route!(cfg, "/api/oauth/refresh-status", get crate::routes::oauth::api_oauth_refresh_status);
     route!(cfg, "/api/oauth/cursor/import", post crate::routes::oauth::api_oauth_gap);
     route!(cfg, "/api/oauth/{provider}/import", post crate::routes::oauth::api_oauth_import);

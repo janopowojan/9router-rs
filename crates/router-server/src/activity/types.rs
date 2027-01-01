@@ -132,7 +132,7 @@ pub struct Event {
     /// `None` on buffered lanes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_chunks: Option<i64>,
-    /// Redacted, bounded (32 Ki chars) client request /
+    /// Redacted, bounded (1 Mi chars) client request /
     /// buffered response payload text for the detailed
     /// log. Diagnostic only: stored on the retention-
     /// pruned detail row, empty when not captured or
@@ -142,6 +142,60 @@ pub struct Event {
     pub request_payload: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub response_payload: String,
+    /// Exact caller JSON before guardrail/translation/trim
+    /// (`clientRawRequest`) and exact final body sent to
+    /// the caller (`clientResponse`); empty on older rows
+    /// and lanes that never rendered a client body.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_raw_request_payload: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_response_payload: String,
+    /// 1-based provider-attempt index within the turn
+    /// (failed legs first, final attempt last); 0/absent
+    /// when the lane did not number it (older rows, media).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempt_index: i64,
+    /// Provider attempt start (epoch ms); 0 = unknown
+    /// (main rows derive startedAt from duration).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub started_at_ms: i64,
+    /// Redacted bounded 9router->provider request payload /
+    /// headers and provider response payload, only where
+    /// the lane captured them; empty = not captured, never
+    /// the client payload relabelled.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_request_payload: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_response_payload: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_request_headers: BTreeMap<String, String>,
+    /// The provider dial for this attempt went through
+    /// the Warp egress (lane enabled in `warp.lanes` and
+    /// the lane actually dials via the Warp SOCKS port;
+    /// fail-closed, never a silent direct fallback).
+    /// False/absent = direct egress or a row recorded
+    /// before the marker landed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warp_routed: bool,
+}
+
+impl Event {
+    /// Drop the six captured payload stages, keeping every
+    /// counter/label. Bulk reads (stats, log list, rollups,
+    /// recent ring) must never carry payloads: at the
+    /// 1 Mi-char stage cap a full 1000-row detail store is
+    /// gigabytes, and loading it per poll starved recording
+    /// behind the store mutex and OOM-killed the daemon on
+    /// device. Payloads live only on the detail row and are
+    /// fetched for the one row a detail view opens.
+    pub fn strip_payloads(&mut self) {
+        self.request_payload.clear();
+        self.response_payload.clear();
+        self.client_raw_request_payload.clear();
+        self.client_response_payload.clear();
+        self.provider_request_payload.clear();
+        self.provider_response_payload.clear();
+    }
 }
 
 /// A completed request to record; the store owns id and timestamp
@@ -186,6 +240,14 @@ pub struct Input {
     pub stream_chunks: Option<i64>,
     pub request_payload: String,
     pub response_payload: String,
+    pub client_raw_request_payload: String,
+    pub client_response_payload: String,
+    pub attempt_index: i64,
+    pub started_at_ms: i64,
+    pub provider_request_payload: String,
+    pub provider_response_payload: String,
+    pub provider_request_headers: BTreeMap<String, String>,
+    pub warp_routed: bool,
 }
 
 /// A live in-flight request (`activity.InFlight`).
@@ -198,6 +260,37 @@ pub struct InFlight {
     pub model: String,
     pub requested_model: String,
     pub upstream: String,
+    /// Lane kind (`chat`/`responses`/`anthropic`/media kind).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key_name: String,
+    /// Model caps snapshot at ingress (same values the
+    /// completed row records), so a pending Request Logs
+    /// row shows ctx/max-output/effort/thinking live
+    /// instead of "caps not recorded".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
+    /// Correlation id the completed row will carry, so
+    /// the UI can follow pending -> completed/failed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub correlation_id: String,
+    /// Caller headers + JSON in, captured at ingress so
+    /// a pending detail shows them live. Redacted at
+    /// exposure, same as completed rows; never in the
+    /// list row.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_raw_request_payload: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_payload: String,
 }
 
 /// Per-model rollup in [`UsageStats`].

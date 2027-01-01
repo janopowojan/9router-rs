@@ -33,7 +33,15 @@ export interface LogRow extends RequestDetailItem {
   pipelinePayloads?: {
     clientRequest?: unknown
     clientResponse?: unknown
+    providerRequest?: unknown
+    providerResponse?: unknown
   }
+  pending?: boolean
+  /** True when this attempt's egress dialed through Warp. */
+  warpRouted?: boolean
+  elapsedMs?: number
+  attemptIndex?: number
+  leg?: boolean
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -142,6 +150,11 @@ export function tokensSavedOf(row: LogRow | null | undefined): number | undefine
   return positive(row.tokensSaved, row.tokens_saved, row.tokens?.saved_tokens)
 }
 
+export function warpRoutedOf(row: LogRow | null | undefined): boolean {
+  if (!row) return false
+  return row.warpRouted === true || row.warp_routed === true
+}
+
 export function streamChunksOf(row: LogRow | null | undefined): number | undefined {
   if (!row) return undefined
   return num(row.streamChunks, row.stream_chunks, row.chunkCount, row.chunks)
@@ -156,6 +169,40 @@ export function isOkRow(row: LogRow | null | undefined): boolean {
   return row?.status === 'success' || row?.status === 'ok'
 }
 
+export function isPendingRow(row: LogRow | null | undefined): boolean {
+  return row?.status === 'pending' || row?.pending === true
+}
+
+/**
+ * Merge a silent-refresh page into the rows on screen by id:
+ * server order wins, unchanged rows keep object identity (so
+ * keyed rendering, scroll and selection survive), pending
+ * rows update in place and vanish when they complete (the
+ * completed row arrives under its own id).
+ */
+export function mergeRowsById<T extends LogRow>(prev: T[], next: T[]): T[] {
+  const byId = new Map(prev.filter((r) => r.id).map((r) => [r.id as string, r]))
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const row of next) {
+    if (row.id) {
+      if (seen.has(row.id)) continue
+      seen.add(row.id)
+      const old = byId.get(row.id)
+      out.push(old && JSON.stringify(old) === JSON.stringify(row) ? old : row)
+    } else {
+      out.push(row)
+    }
+  }
+  return out
+}
+
+/** New-row count while paused, by id delta (cap-proof: the
+ *  stored total stops growing at the retention maximum). */
+export function countNewRowIds(seenIds: ReadonlySet<string>, rows: LogRow[]): number {
+  return rows.filter((r) => r.id && !seenIds.has(r.id)).length
+}
+
 /** Failed over: an explicit failoverFrom, or more than one recorded attempt. */
 export function isFailoverRow(row: LogRow | null | undefined): boolean {
   if (!row) return false
@@ -166,13 +213,15 @@ export function isFailoverRow(row: LogRow | null | undefined): boolean {
 // Filtering + sorting
 // ---------------------------------------------------------------------------
 
-export type StatusFilter = 'all' | 'error' | 'ok' | 'failover'
+export type StatusFilter = 'all' | 'pending' | 'error' | 'ok' | 'failover' | 'combo'
 
-export const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
+export const STATUS_FILTERS: { value: StatusFilter; label: string; icon?: string }[] = [
   { value: 'all', label: 'All' },
-  { value: 'ok', label: 'OK' },
-  { value: 'error', label: 'Errors' },
-  { value: 'failover', label: 'Failover' },
+  { value: 'pending', label: 'Pending', icon: 'hourglass_top' },
+  { value: 'ok', label: 'OK', icon: 'check_circle' },
+  { value: 'error', label: 'Errors', icon: 'error' },
+  { value: 'failover', label: 'Failover', icon: 'swap_horiz' },
+  { value: 'combo', label: 'Combo', icon: 'hub' },
 ]
 
 export interface LogFilter {
@@ -217,15 +266,17 @@ export function filterRows<T extends LogRow>(
 ): T[] {
   const status = filter.status ?? 'all'
   return rows.filter((row) => {
+    if (status === 'pending' && !isPendingRow(row)) return false
     if (status === 'ok' && !isOkRow(row)) return false
-    if (status === 'error' && isOkRow(row)) return false
+    if (status === 'error' && (isOkRow(row) || isPendingRow(row))) return false
     if (status === 'failover' && !isFailoverRow(row)) return false
+    if (status === 'combo' && !row.combo) return false
     if (filter.correlationId && correlationIdOf(row) !== filter.correlationId) return false
     return rowMatchesQuery(row, filter.query ?? '', accountLabel?.(row))
   })
 }
 
-export type SortKey = 'time' | 'duration' | 'tokens' | 'ttft' | 'tps' | 'cost'
+export type SortKey = 'time' | 'duration' | 'tokens' | 'ttft' | 'tps' | 'cost' | 'model' | 'status'
 export type SortDir = 'asc' | 'desc'
 
 function sortValue(row: LogRow, key: SortKey): number | undefined {
@@ -244,6 +295,11 @@ function sortValue(row: LogRow, key: SortKey): number | undefined {
       return tpsOf(row)
     case 'cost':
       return num(row.cost)
+    case 'status':
+      // Pending first, then errors, then OK under desc; asc flips.
+      return isPendingRow(row) ? 2 : isOkRow(row) ? 0 : 1
+    case 'model':
+      return undefined
   }
 }
 
@@ -254,6 +310,9 @@ function sortValue(row: LogRow, key: SortKey): number | undefined {
  */
 export function sortRows<T extends LogRow>(rows: T[], key: SortKey, dir: SortDir): T[] {
   const sign = dir === 'asc' ? 1 : -1
+  if (key === 'model') {
+    return [...rows].sort((a, b) => (a.model || '').localeCompare(b.model || '') * sign)
+  }
   return rows
     .map((row, index) => ({ row, index, value: sortValue(row, key) }))
     .sort((a, b) => {
@@ -285,6 +344,163 @@ export function correlationCounts<T extends LogRow>(rows: T[]): Map<string, numb
     if (id) counts.set(id, (counts.get(id) ?? 0) + 1)
   }
   return counts
+}
+
+// ---------------------------------------------------------------------------
+// Header stats, facet options, totals, correlation grouping (OmniRoute
+// RequestLoggerV2 shape: stat badges, provider quick chips, grouped view,
+// totals footer). All page-scoped: the caller labels them as such, the
+// stored total comes from the server separately.
+// ---------------------------------------------------------------------------
+
+export interface LogStats {
+  pending: number
+  ok: number
+  error: number
+  failover: number
+  combo: number
+  apiKeys: number
+}
+
+export function logStats<T extends LogRow>(rows: T[]): LogStats {
+  const keys = new Set<string>()
+  const stats: LogStats = { pending: 0, ok: 0, error: 0, failover: 0, combo: 0, apiKeys: 0 }
+  for (const row of rows) {
+    if (isPendingRow(row)) stats.pending++
+    else if (isOkRow(row)) stats.ok++
+    else stats.error++
+    if (isFailoverRow(row)) stats.failover++
+    if (row.combo) stats.combo++
+    const key = apiKeyNameOf(row)
+    if (key) keys.add(key)
+  }
+  stats.apiKeys = keys.size
+  return stats
+}
+
+export interface FacetOption {
+  value: string
+  count: number
+}
+
+function facetOptions(values: (string | undefined)[]): FacetOption[] {
+  const counts = new Map<string, number>()
+  for (const value of values) {
+    if (value) counts.set(value, (counts.get(value) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
+}
+
+export interface LogFacetOptions {
+  providers: FacetOption[]
+  models: FacetOption[]
+  apiKeys: FacetOption[]
+}
+
+/** Dropdown/chip options from the loaded page, most frequent first. */
+export function logFacetOptions<T extends LogRow>(rows: T[]): LogFacetOptions {
+  return {
+    providers: facetOptions(rows.map((r) => r.provider)),
+    models: facetOptions(rows.map((r) => r.model)),
+    apiKeys: facetOptions(rows.map((r) => apiKeyNameOf(r))),
+  }
+}
+
+export interface LogTotals {
+  shown: number
+  tokensIn: number
+  tokensOut: number
+  cached: number
+  cost: number
+  avgDurationMs: number | undefined
+  errors: number
+}
+
+/** Footer totals over the rows actually shown (filtered view). */
+export function logTotals<T extends LogRow>(rows: T[]): LogTotals {
+  let tokensIn = 0
+  let tokensOut = 0
+  let cached = 0
+  let cost = 0
+  let durationSum = 0
+  let durationCount = 0
+  let errors = 0
+  for (const row of rows) {
+    tokensIn += getInputTokens(row.tokens)
+    tokensOut += getOutputTokens(row.tokens)
+    cached += num(row.tokens?.cached_tokens, row.tokens?.cache_read_input_tokens) ?? 0
+    cost += num(row.cost) ?? 0
+    const duration = durationMsOf(row)
+    if (duration != null && !isPendingRow(row)) {
+      durationSum += duration
+      durationCount++
+    }
+    if (!isPendingRow(row) && !isOkRow(row)) errors++
+  }
+  return {
+    shown: rows.length,
+    tokensIn,
+    tokensOut,
+    cached,
+    cost,
+    avgDurationMs: durationCount ? durationSum / durationCount : undefined,
+    errors,
+  }
+}
+
+/**
+ * Grouped view: one row per correlation group — the latest — with
+ * ungrouped rows kept. Input order is newest-first (server order), so
+ * the first row seen per group is its latest outcome.
+ */
+export function latestPerCorrelation<T extends LogRow>(rows: T[]): T[] {
+  const seen = new Set<string>()
+  return rows.filter((row) => {
+    const id = correlationIdOf(row)
+    if (!id) return true
+    if (seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
+}
+
+export type GroupStatus = 'healed' | 'failed' | 'pending' | null
+
+/**
+ * Outcome of a correlation group: healed when an earlier attempt
+ * failed but the latest succeeded, failed when the latest errored.
+ * Singletons and all-OK groups get no badge.
+ */
+export function correlationGroupStatus<T extends LogRow>(rows: T[]): GroupStatus {
+  if (rows.length < 2) return null
+  const latest = rows[0]
+  if (isPendingRow(latest)) return 'pending'
+  if (!isOkRow(latest)) return 'failed'
+  return rows.slice(1).some((r) => !isOkRow(r) && !isPendingRow(r)) ? 'healed' : null
+}
+
+/** Group rows by correlation id, preserving input (newest-first) order. */
+export function correlationGroups<T extends LogRow>(rows: T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>()
+  for (const row of rows) {
+    const id = correlationIdOf(row)
+    if (!id) continue
+    const group = groups.get(id)
+    if (group) group.push(row)
+    else groups.set(id, [row])
+  }
+  return groups
+}
+
+/** Live-tail refresh cadence choices (seconds), OmniRoute-style. */
+export const REFRESH_INTERVALS = [2, 5, 10, 30] as const
+export const REFRESH_INTERVAL_STORAGE_KEY = '9router_request_log_refresh_sec'
+
+export function parseRefreshInterval(stored: string | null | undefined): number {
+  const value = Number(stored)
+  return (REFRESH_INTERVALS as readonly number[]).includes(value) ? value : 5
 }
 
 // ---------------------------------------------------------------------------
@@ -405,24 +621,115 @@ export function toggleColumn(visible: ColumnId[], id: ColumnId): ColumnId[] {
 // ---------------------------------------------------------------------------
 
 export interface PipelinePayloads {
+  clientRawRequest?: unknown
   clientRequest?: unknown
+  openaiRequest?: unknown
+  providerRequest?: unknown
+  providerResponse?: unknown
+  openaiResponse?: unknown
   clientResponse?: unknown
+  error?: unknown
+  streamChunks?: { provider?: unknown; openai?: unknown; client?: unknown }
+}
+
+export interface PipelineSection {
+  key: keyof PipelinePayloads
+  label: string
+  value: unknown
 }
 
 /**
- * The client-facing request/response pair. Prefers the new
- * pipelinePayloads bag; older rows fall back to the stored request /
- * response fields so the tab still shows something real.
+ * OmniRoute payload stages in wire order: exact JSON
+ * the caller sent, translated OpenAI request, exact
+ * JSON sent to the provider, provider response,
+ * normalized OpenAI response, exact body sent back.
+ * Stages the lane did not capture are omitted, never
+ * another stage relabelled.
+ */
+export function pipelineSectionsOf(row: LogRow | null | undefined): PipelineSection[] {
+  const pipeline = pipelinePayloadsOf(row)
+  const stages: [keyof PipelinePayloads, string][] = [
+    ['clientRawRequest', 'Client raw request (JSON in)'],
+    ['clientRequest', 'Client request'],
+    ['openaiRequest', 'OpenAI request (translated)'],
+    ['providerRequest', 'Provider request (JSON sent)'],
+    ['providerResponse', 'Provider response'],
+    ['openaiResponse', 'OpenAI response (normalized)'],
+    ['clientResponse', 'Client response (sent)'],
+    ['error', 'Pipeline error'],
+  ]
+  const seen = new Set<string>()
+  const sections: PipelineSection[] = []
+  for (const [key, label] of stages) {
+    const value = pipeline[key]
+    if (value === undefined || value === null) continue
+    // Raw and client request are the same object on
+    // rows where the server aliased them; show once.
+    const fingerprint = typeof value === 'object' ? JSON.stringify(value) : String(value)
+    if ((key === 'clientRequest' || key === 'openaiRequest') && seen.has(fingerprint)) continue
+    seen.add(fingerprint)
+    sections.push({ key, label, value })
+  }
+  return sections
+}
+
+/**
+ * The pipeline payload bag. Prefers pipelinePayloads;
+ * older rows fall back to the stored request/response
+ * fields so the tab still shows something real.
  */
 export function pipelinePayloadsOf(row: LogRow | null | undefined): PipelinePayloads {
   if (!row) return {}
   const bag = asRecord(row.pipelinePayloads) ?? asRecord(row.pipeline_payloads)
-  const clientRequest = bag?.clientRequest ?? bag?.client_request ?? row.request
-  const clientResponse = bag?.clientResponse ?? bag?.client_response ?? row.response
-  return {
-    ...(clientRequest !== undefined ? { clientRequest } : {}),
-    ...(clientResponse !== undefined ? { clientResponse } : {}),
+  const pick = (...keys: string[]) => {
+    for (const key of keys) {
+      if (bag?.[key] !== undefined && bag?.[key] !== null) return bag[key]
+    }
+    return undefined
   }
+  const out: PipelinePayloads = {}
+  const assign = (key: keyof PipelinePayloads, value: unknown) => {
+    if (value !== undefined && value !== null) out[key] = value
+  }
+  assign('clientRawRequest', pick('clientRawRequest', 'client_raw_request'))
+  assign('clientRequest', pick('clientRequest', 'client_request') ?? row.request)
+  assign('openaiRequest', pick('openaiRequest', 'openai_request'))
+  assign('providerRequest', pick('providerRequest', 'provider_request'))
+  assign('providerResponse', pick('providerResponse', 'provider_response'))
+  assign('openaiResponse', pick('openaiResponse', 'openai_response'))
+  assign('clientResponse', pick('clientResponse', 'client_response') ?? row.response)
+  assign('error', pick('error'))
+  const chunks = asRecord(bag?.streamChunks) ?? asRecord(bag?.stream_chunks)
+  if (chunks) {
+    const streamChunks: NonNullable<PipelinePayloads['streamChunks']> = {}
+    for (const key of ['provider', 'openai', 'client'] as const) {
+      if (chunks[key] !== undefined && chunks[key] !== null) streamChunks[key] = chunks[key]
+    }
+    if (Object.keys(streamChunks).length > 0) out.streamChunks = streamChunks
+  }
+  return out
+}
+
+/**
+ * Parse an SSE payload into its JSON events for tree
+ * rendering; non-SSE / non-JSON values return null so
+ * the caller renders the value itself.
+ */
+export function sseEventsOf(value: unknown): unknown[] | null {
+  if (typeof value !== 'string' || !value.includes('data:')) return null
+  const events: unknown[] = []
+  for (const line of value.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('data:')) continue
+    const data = trimmed.slice(5).trim()
+    if (!data || data === '[DONE]') continue
+    try {
+      events.push(JSON.parse(data) as unknown)
+    } catch {
+      events.push(data)
+    }
+  }
+  return events.length > 0 ? events : null
 }
 
 export interface BoundedJson {

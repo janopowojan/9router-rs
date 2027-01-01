@@ -84,6 +84,12 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
             // disabled or never-synced (no static fallback
             // for a node id); stale keeps the last good list.
             models.extend(node_models.into_iter().map(|mut model| {
+                // Node-id spelling (`{node-id}/{bare}`, as
+                // combo picker/dashboard store it) routes
+                // as an exact alias of canonical
+                // `{prefix}/{bare}` — prefix may differ
+                // from the node-id suffix.
+                model.aliases = vec![format!("{}/{}", node.id, model.id)];
                 model.id = format!("{}/{}", node.prefix, model.id);
                 model.source.clone_from(&node.prefix);
                 if node.node_type == "custom-embedding" {
@@ -95,7 +101,7 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
         // Kiro (O2): default-off — models publish only with
         // an active connection; synced list wins, static
         // free-plan fallback before first sync, kr/{bare}.
-        // AntigravityCLI (O3): default-off like Kiro; agy/{bare}.
+        // Antigravity (O3): default-off like Kiro; agy/{bare}.
         if crate::antigravity::has_active(state) {
             let synced = store.lane(crate::antigravity::PROVIDER_ID);
             let lane_models = if synced.synced_at_ms.is_some() && !synced.models.is_empty() {
@@ -131,8 +137,72 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
                 model
             }));
         }
+        // MiniMax Code CN/Global: default-off like Kiro;
+        // synced list wins, static list before first sync,
+        // mmc/{bare} / mmg/{bare}. Without this the sync
+        // cache was written but never published, so Sync
+        // Models changed nothing anywhere.
+        for provider in crate::checkin::MINIMAX_PROVIDERS {
+            if crate::checkin::active_accounts(state, &[provider]).is_empty() {
+                continue;
+            }
+            let synced = store.lane(provider);
+            let lane_models = if synced.synced_at_ms.is_some() && !synced.models.is_empty() {
+                synced.models
+            } else {
+                crate::checkin::minimax_models(provider)
+            };
+            let alias = if provider == "minimax-code" {
+                "mmc"
+            } else {
+                "mmg"
+            };
+            models.extend(lane_models.into_iter().map(|mut model| {
+                let bare = model
+                    .id
+                    .strip_prefix(&format!("{alias}/"))
+                    .unwrap_or(&model.id)
+                    .to_string();
+                model.id = format!("{alias}/{bare}");
+                model.source = provider.into();
+                model
+            }));
+        }
+        publish_qoder_synced(state, &store, &mut models);
     }
     models
+}
+
+/// Qoder sites publish their synced `COSY` catalogue only
+/// (no static server list; inference lane still pending),
+/// `qd/`/`qdcn/`/`qdteam/` prefixes. Without this the sync
+/// cache was never published and Sync Models changed
+/// nothing anywhere.
+fn publish_qoder_synced(
+    state: &AppState,
+    store: &crate::sync::models::Store,
+    models: &mut Vec<ModelDef>,
+) {
+    for provider in crate::qoder::PROVIDERS {
+        if !crate::qoder::has_active(state, provider) {
+            continue;
+        }
+        let synced = store.lane(provider);
+        if synced.synced_at_ms.is_none() {
+            continue;
+        }
+        let alias = crate::qoder::prefix(provider);
+        models.extend(synced.models.into_iter().map(|mut model| {
+            let bare = model
+                .id
+                .strip_prefix(&format!("{alias}/"))
+                .unwrap_or(&model.id)
+                .to_string();
+            model.id = format!("{alias}/{bare}");
+            model.source = provider.into();
+            model
+        }));
+    }
 }
 
 /// Per-lane sync view + settings for `catalogState` and the
@@ -164,13 +234,25 @@ pub(crate) fn model_sync_view(state: &AppState) -> Value {
                 crate::sync::models::lane_view(&lane_state, lane, enabled, &settings, now),
             );
         }
-        // OAuth lanes (Kiro/Antigravity): same lane view so
-        // sync mode/time/count are visible, not silent.
-        for lane in ["kiro", crate::antigravity::PROVIDER_ID] {
-            let enabled = if lane == "kiro" {
-                crate::kiro::has_active(state)
-            } else {
-                crate::antigravity::has_active(state)
+        // OAuth lanes (Kiro/Antigravity/MiniMax Code/Qoder): same
+        // lane view so sync mode/time/count are visible,
+        // not silent.
+        for lane in [
+            "kiro",
+            crate::antigravity::PROVIDER_ID,
+            "minimax-code",
+            "minimax-code-global",
+            "qoder",
+            "qoder-cn",
+            "qoder-team",
+        ] {
+            let enabled = match lane {
+                "kiro" => crate::kiro::has_active(state),
+                "minimax-code" | "minimax-code-global" => {
+                    !crate::checkin::active_accounts(state, &[lane]).is_empty()
+                }
+                "qoder" | "qoder-cn" | "qoder-team" => crate::qoder::has_active(state, lane),
+                _ => crate::antigravity::has_active(state),
             };
             let lane_state = store.lane(lane);
             if let Some(at) = lane_state.synced_at_ms {

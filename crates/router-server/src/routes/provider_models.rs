@@ -7,27 +7,40 @@ use crate::{AppState, Json, Response, Value, catalog_snapshot, json};
 /// Picker entry with resolved caps: thinking/vision icon
 /// fields were absent, so combo picker showed no
 /// thinking icon for oc/kc/gemini/harbor (Harry).
-pub(crate) fn provider_model_entry(model: &crate::ModelDef, bare: &str) -> Value {
-    let vision = model.input.iter().any(|m| m == "image");
+pub(crate) fn provider_model_entry(state: &AppState, model: &crate::ModelDef, bare: &str) -> Value {
+    let raw = crate::fresh_raw(state);
+    let synced = super::catalog::synced_snapshot(state);
+    let resolved = crate::dashboard::models::resolve_caps(model, &raw, &synced);
     let mut entry = json!({
         "id": bare,
         "paid": model.paid,
         "free": !model.paid,
-        "isVL": vision,
-        "isReasoning": model.reasoning,
-        "capabilities": { "vision": vision, "reasoning": model.reasoning },
+        "isFree": !model.paid,
+        "isVL": resolved.vision(),
+        "isReasoning": resolved.reasoning(),
+        "contextLength": resolved.context,
+        "contextWindow": resolved.context,
+        "maxOutput": resolved.output,
+        "maxOutputTokens": resolved.output,
+        "max_completion_tokens": resolved.output,
+        "capabilities": crate::dashboard::models::resolved_capabilities_value(&resolved),
     });
+    // Listing-declared limits, distinct from the resolved
+    // values above (which include defaults): import must
+    // bake only what the listing declared, or a resolved
+    // 128k default becomes a stale manual pin.
+    if model.context_window > 0 {
+        entry["declaredContextWindow"] = json!(model.context_window);
+    }
+    if model.max_tokens > 0 {
+        entry["declaredMaxOutput"] = json!(model.max_tokens);
+    }
     if !model.name.is_empty() && model.name != bare {
         entry["name"] = json!(model.name);
     }
-    if model.context_window > 0 {
-        entry["contextLength"] = json!(model.context_window);
-    }
-    if model.max_tokens > 0 {
-        entry["maxOutput"] = json!(model.max_tokens);
-    }
-    if model.reasoning {
-        entry["thinking_levels"] = json!(["none", "low", "medium", "high", "xhigh", "max"]);
+    if resolved.reasoning() {
+        entry["thinking_levels"] = json!(resolved.efforts);
+        entry["thinkingLevels"] = json!(resolved.efforts);
     }
     entry
 }
@@ -53,23 +66,32 @@ pub(crate) fn oauth_provider_models_for(
     connection_id: &str,
 ) -> Response {
     let id = provider_id;
-    let (provider, prefix) = if matches!(id, "kiro" | "kr") {
-        ("kiro", "kr/")
-    } else {
-        ("antigravity-cli", "agy/")
+    let (provider, prefix) = match id {
+        "kiro" | "kr" => ("kiro", "kr/"),
+        "minimax-code" | "mmc" => ("minimax-code", "mmc/"),
+        "minimax-code-global" | "mmg" => ("minimax-code-global", "mmg/"),
+        "qoder" | "qd" => ("qoder", "qd/"),
+        "qoder-cn" | "qdcn" => ("qoder-cn", "qdcn/"),
+        "qoder-team" | "qdteam" => ("qoder-team", "qdteam/"),
+        _ => ("antigravity-cli", "agy/"),
     };
     let models: Vec<Value> = catalog_snapshot(state)
         .iter()
         .filter(|model| model.source == provider)
         .map(|model| {
             let bare = model.id.strip_prefix(prefix).unwrap_or(&model.id);
-            provider_model_entry(model, bare)
+            provider_model_entry(state, model, bare)
         })
         .collect();
-    let active_ids = if provider == "kiro" {
-        crate::kiro::active_ids(state)
-    } else {
-        crate::antigravity::active_ids(state)
+    let active_ids = match provider {
+        "kiro" => crate::kiro::active_ids(state),
+        "minimax-code" | "minimax-code-global" | "qoder" | "qoder-cn" | "qoder-team" => {
+            crate::checkin::active_accounts(state, &[provider])
+                .into_iter()
+                .map(|creds| creds.id)
+                .collect()
+        }
+        _ => crate::antigravity::active_ids(state),
     };
     let (lane, connections) = state.model_sync.lock().map_or_else(
         |_| {

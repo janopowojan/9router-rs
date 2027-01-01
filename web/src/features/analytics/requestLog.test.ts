@@ -5,6 +5,16 @@ import {
   cacheSourceOf,
   clientOf,
   correlationCounts,
+  correlationGroups,
+  correlationGroupStatus,
+  countNewRowIds,
+  latestPerCorrelation,
+  logFacetOptions,
+  logStats,
+  logTotals,
+  parseRefreshInterval,
+  isPendingRow,
+  mergeRowsById,
   correlationIdOf,
   DEFAULT_COLUMNS,
   exportRowsJson,
@@ -13,6 +23,9 @@ import {
   isFailoverRow,
   parseVisibleColumns,
   pipelinePayloadsOf,
+  pipelineSectionsOf,
+  sseEventsOf,
+  warpRoutedOf,
   serializeVisibleColumns,
   shortCorrelation,
   sortRows,
@@ -214,6 +227,33 @@ describe('pipeline payloads + bounded JSON + export', () => {
     expect(pipelinePayloadsOf(null)).toEqual({})
   })
 
+  it('orders OmniRoute stages JSON in to sent, omitting uncaptured', () => {
+    const sections = pipelineSectionsOf({
+      pipelinePayloads: {
+        clientRawRequest: { system: 'raw' },
+        clientRequest: { system: 'raw' },
+        openaiRequest: { messages: [] },
+        providerRequest: { contents: [] },
+        providerResponse: null,
+        openaiResponse: 'usage limit reached',
+        clientResponse: { type: 'error' },
+        error: { message: 'usage limit reached', status: 429 },
+        streamChunks: { provider: 'data: {"a":1}\n\n', client: null },
+      },
+    })
+    expect(sections.map((section) => section.key)).toEqual([
+      'clientRawRequest',
+      'openaiRequest',
+      'providerRequest',
+      'openaiResponse',
+      'clientResponse',
+      'error',
+    ])
+    expect(sections[0].label).toContain('JSON in')
+    expect(sseEventsOf('data: {"a":1}\n\ndata: [DONE]\n')).toEqual([{ a: 1 }])
+    expect(sseEventsOf({ a: 1 })).toBeNull()
+  })
+
   it('bounds rendering and reports the true size', () => {
     const small = boundedJsonText({ a: 1 }, 'pretty')
     expect(small).toEqual({ text: '{\n  "a": 1\n}', truncated: false, totalChars: 12 })
@@ -230,5 +270,150 @@ describe('pipeline payloads + bounded JSON + export', () => {
     ])
     expect(out).not.toContain('secret-token')
     expect(JSON.parse(out)).toHaveLength(1)
+  })
+})
+
+describe('pending rows + live merge', () => {
+  const pending: LogRow = {
+    id: 'pending-1-m',
+    status: 'pending',
+    pending: true,
+    model: 'm',
+    elapsedMs: 5000,
+  }
+  it('filters pending separately from ok/error', () => {
+    expect(isPendingRow(pending)).toBe(true)
+    expect(filterRows([pending, ...rows], { status: 'pending' })).toEqual([pending])
+    expect(filterRows([pending, ...rows], { status: 'error' })).not.toContain(pending)
+  })
+  it('merges by id preserving identity of unchanged rows', () => {
+    const prev: LogRow[] = [{ id: 'a', status: 'success' }, pending]
+    const next: LogRow[] = [
+      { id: 'b', status: 'success' },
+      { id: 'a', status: 'success' },
+    ]
+    const merged = mergeRowsById(prev, next)
+    expect(merged.map((r) => r.id)).toEqual(['b', 'a'])
+    expect(merged[1]).toBe(prev[0])
+  })
+  it('counts new rows by id delta at the retention cap', () => {
+    expect(countNewRowIds(new Set(['a', 'b']), [{ id: 'a' }, { id: 'c' }, { id: 'd' }])).toBe(2)
+  })
+  it('marks Warp-routed rows only when recorded', () => {
+    expect(warpRoutedOf({ warpRouted: true })).toBe(true)
+    expect(warpRoutedOf({ warpRouted: false })).toBe(false)
+    expect(warpRoutedOf({})).toBe(false)
+    expect(warpRoutedOf(null)).toBe(false)
+  })
+
+  it('exposes provider payloads only when captured', () => {
+    expect(
+      pipelinePayloadsOf({
+        pipelinePayloads: {
+          clientRequest: { a: 1 },
+          providerRequest: null,
+          providerResponse: { e: 1 },
+        },
+      })
+    ).toEqual({ clientRequest: { a: 1 }, providerResponse: { e: 1 } })
+  })
+})
+
+describe('OmniRoute-style stats, facets, grouping, totals', () => {
+  const grouped: LogRow[] = [
+    {
+      id: 'g2',
+      status: 'success',
+      model: 'm2',
+      provider: 'oc',
+      correlationId: 'c1',
+      combo: 'free',
+      apiKeyName: 'k1',
+      latency: { total: 1000 },
+      tokens: { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 4 },
+      cost: 0.02,
+    },
+    {
+      id: 'g1',
+      status: 'error',
+      model: 'm1',
+      provider: 'oc',
+      correlationId: 'c1',
+      apiKeyName: 'k1',
+      latency: { total: 500 },
+      tokens: { prompt_tokens: 10, completion_tokens: 0 },
+    },
+    { id: 'p1', status: 'pending', pending: true, model: 'm2', provider: 'kc' },
+    {
+      id: 'e1',
+      status: 'error',
+      model: 'm3',
+      provider: 'kc',
+      correlationId: 'c2',
+      latency: { total: 300 },
+    },
+    {
+      id: 'e0',
+      status: 'error',
+      model: 'm3',
+      provider: 'kc',
+      correlationId: 'c2',
+      latency: { total: 200 },
+    },
+  ]
+
+  it('counts header badges page-scoped', () => {
+    expect(logStats(grouped)).toEqual({
+      pending: 1,
+      ok: 1,
+      error: 3,
+      failover: 0,
+      combo: 1,
+      apiKeys: 1,
+    })
+    expect(filterRows(grouped, { status: 'combo' }).map((r) => r.id)).toEqual(['g2'])
+  })
+
+  it('builds facet options most-frequent first', () => {
+    const facets = logFacetOptions(grouped)
+    expect(facets.providers).toEqual([
+      { value: 'kc', count: 3 },
+      { value: 'oc', count: 2 },
+    ])
+    expect(facets.models[0]).toEqual({ value: 'm2', count: 2 })
+    expect(facets.apiKeys).toEqual([{ value: 'k1', count: 2 }])
+  })
+
+  it('grouped view keeps latest per correlation, singletons kept', () => {
+    expect(latestPerCorrelation(grouped).map((r) => r.id)).toEqual(['g2', 'p1', 'e1'])
+    const groups = correlationGroups(grouped)
+    expect(correlationGroupStatus(groups.get('c1') ?? [])).toBe('healed')
+    expect(correlationGroupStatus(groups.get('c2') ?? [])).toBe('failed')
+    expect(correlationGroupStatus([grouped[2]])).toBeNull()
+  })
+
+  it('totals follow shown rows, pending excluded from avg/errors', () => {
+    const totals = logTotals(grouped)
+    expect(totals.shown).toBe(5)
+    expect(totals.tokensIn).toBe(20)
+    expect(totals.tokensOut).toBe(5)
+    expect(totals.cached).toBe(4)
+    expect(totals.cost).toBeCloseTo(0.02)
+    expect(totals.avgDurationMs).toBe(500)
+    expect(totals.errors).toBe(3)
+  })
+
+  it('sorts by model and status, refresh interval is allowlisted', () => {
+    expect(sortRows(grouped, 'model', 'asc').map((r) => r.model)).toEqual([
+      'm1',
+      'm2',
+      'm2',
+      'm3',
+      'm3',
+    ])
+    expect(sortRows(grouped, 'status', 'desc')[0].id).toBe('p1')
+    expect(parseRefreshInterval('10')).toBe(10)
+    expect(parseRefreshInterval('7')).toBe(5)
+    expect(parseRefreshInterval(null)).toBe(5)
   })
 })

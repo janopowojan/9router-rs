@@ -185,7 +185,7 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
                     .id
                     .strip_prefix(&format!("{}/", node.prefix))
                     .unwrap_or(&model.id);
-                super::provider_models::provider_model_entry(model, bare)
+                super::provider_models::provider_model_entry(&state, model, bare)
             })
             .collect();
         // Built-in materialized node (gemini/tokenharbor)
@@ -195,16 +195,19 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
         // device probe: harbor-models-provider). Custom
         // nodes keep their node id.
         let model_count = models.len();
-        let mut envelope = json!({
+        // Sync truth for every node, custom included: the
+        // compatible page renders its synced list + meta
+        // from this envelope, like the built-in lanes.
+        // Withholding it for custom nodes left that page
+        // showing only manually added rows, so auto-sync
+        // looked like it never happened (Jayden device).
+        return Json(json!({
             "provider": crate::providers::builtin::provider_id_for_node(&node),
             "connectionId": id,
             "models": models,
-        });
-        if crate::providers::builtin::row_for_node(&node).is_some() {
-            envelope["sync"] =
-                super::provider_models::builtin_sync_view(&state, &node.id, model_count);
-        }
-        return Json(envelope).into_response();
+            "sync": super::provider_models::builtin_sync_view(&state, &node.id, model_count),
+        }))
+        .into_response();
     }
     // Built-in API-key provider with no connection yet:
     // empty list in the same envelope, never a gap.
@@ -219,26 +222,53 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
     }
     if matches!(
         id.as_str(),
-        "kiro" | "kr" | "antigravity-cli" | "antigravity" | "ag" | "agy"
+        "kiro"
+            | "kr"
+            | "antigravity-cli"
+            | "antigravity"
+            | "ag"
+            | "agy"
+            | "minimax-code"
+            | "mmc"
+            | "minimax-code-global"
+            | "mmg"
+            | "qoder"
+            | "qd"
+            | "qoder-cn"
+            | "qdcn"
+            | "qoder-team"
+            | "qdteam"
     ) {
         return super::provider_models::oauth_provider_models(&state, &id);
     }
     // OAuth connection id (`kiro-<hash>` /
-    // `antigravity-<hash>`): the picker/import asks per
-    // connection; resolve the account's lane instead of
-    // falling into the Zen/Kilo-free 501 gap (Harry
-    // device log, repeated for every account).
+    // `antigravity-<hash>` / `minimax-code-<hash>`): the
+    // picker/import asks per connection; resolve the
+    // account's lane instead of falling into the
+    // Zen/Kilo-free 501 gap (Harry device log, repeated
+    // for every account).
     if let Some(provider) = crate::routes::custom::oauth_connection_provider(&state, &id)
         && matches!(
             provider.as_str(),
-            "kiro" | "antigravity-cli" | "antigravity"
+            "kiro"
+                | "antigravity-cli"
+                | "antigravity"
+                | "minimax-code"
+                | "minimax-code-global"
+                | "qoder"
+                | "qoder-cn"
+                | "qoder-team"
         )
     {
         return super::provider_models::oauth_provider_models_for(&state, &provider, &id);
     }
     // Stale OAuth connection id (account deleted): a
     // named 404, not the scope-gap 501.
-    if id.starts_with("kiro-") || id.starts_with("antigravity-") {
+    if id.starts_with("kiro-")
+        || id.starts_with("antigravity-")
+        || id.starts_with("minimax-code-")
+        || id.starts_with("qoder-")
+    {
         return reply_response(
             404,
             Some("application/json"),
@@ -256,7 +286,7 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
     let models: Vec<Value> = catalog_snapshot(&state)
         .iter()
         .filter(|model| model.source == source)
-        .map(|model| super::provider_models::provider_model_entry(model, &model.id))
+        .map(|model| super::provider_models::provider_model_entry(&state, model, &model.id))
         .collect();
     Json(json!({
         "provider": canonical,
@@ -702,11 +732,21 @@ pub(crate) fn detected_caps_for(state: &AppState, provider: &str, model: &str) -
         "tokenharbor" | "th" => vec!["tokenharbor", "th"],
         other => vec![other],
     };
-    let bare = model.rsplit('/').next().unwrap_or(model);
+    // Node-id spelling resolves to its prefix source.
+    let node_prefix = crate::routes::custom::custom_nodes(state)
+        .into_iter()
+        .find(|(node, _)| node.id == provider)
+        .map(|(node, _)| node.prefix);
     let catalog = catalog_snapshot(state);
     let found = catalog.iter().find(|entry| {
-        sources.contains(&entry.source.as_str())
-            && (entry.id == model || entry.id == bare || entry.id.ends_with(&format!("/{bare}")))
+        let source_ok = sources.contains(&entry.source.as_str())
+            || node_prefix.as_deref() == Some(entry.source.as_str());
+        let bare = entry
+            .id
+            .strip_prefix(&format!("{}/", entry.source))
+            .unwrap_or(&entry.id);
+        source_ok
+            && (entry.id == model || bare == model || entry.aliases.iter().any(|a| a == model))
     });
     crate::dashboard::models::detected_caps_value(found, &synced_snapshot(state))
 }

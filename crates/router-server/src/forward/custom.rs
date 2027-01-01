@@ -2,6 +2,8 @@
 //! attempt walks the node's active connections in priority
 //! order. 429/5xx/network failures fail over to the next
 //! connection (last error wins); other 4xx return at once.
+//! Disable-fallback truncates the walk to the first
+//! priority connection with no cooldown skip.
 //! Per-connection cooldown is in-memory on the app state:
 //! a 429/5xx parks the connection (Retry-After when sent,
 //! else 60s) unless it ignores rate limits; cooling
@@ -13,11 +15,13 @@
 use std::net::{IpAddr, SocketAddr};
 
 use super::stream::{
-    FIRST_FRAME_SECONDS, LiveReply, Peek, SendOutcome, peek_first_frame, wreq_chunk_stream,
+    CONNECT_RETRIES, FIRST_FRAME_SECONDS_NO_FALLBACK, LiveReply, Peek, SendOutcome,
+    connect_retry_delay, first_frame_deadline, is_connect_failure, peek_first_frame,
+    transport_label, wreq_chunk_stream,
 };
 use crate::{
-    AppState, BTreeMap, ForwardError, ModelDef, TtValue, UpstreamReply, auth_snapshot, endpoint,
-    forward_error_for, hooks, now_ms,
+    AppState, BTreeMap, ForwardError, ModelDef, ProviderCapture, TtValue, UpstreamReply,
+    auth_snapshot, capture_provider_request, endpoint, forward_error_for, hooks, now_ms,
 };
 
 const DEFAULT_COOLDOWN_MS: i64 = 60_000;
@@ -284,9 +288,9 @@ struct Job<'a> {
     /// even on an anthropic-compatible node. `None` = chat.
     media_path: Option<&'a str>,
     warp_port: Option<u16>,
-    /// Slice 1 live commit (openai-compatible chat
-    /// stream only; judged by the caller).
-    live: bool,
+    /// Live-commit permission + disable-fallback
+    /// policy (judged by the caller).
+    policy: super::send::SendPolicy,
 }
 
 /// Send one attempt. Error strings name the prefix only:
@@ -303,25 +307,74 @@ async fn send_attempt(
 ) -> Result<wreq::Response, Box<Attempt>> {
     let failed =
         |message: String| Box::new(Attempt::Failed(forward_error_for(job.model, 502, message)));
-    let sent = if job.stream && job.media_path.is_none() {
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(STREAM_FIRST_BYTE_SECONDS),
-            request.send(),
-        )
-        .await
-        {
-            Ok(sent) => sent,
-            Err(_) => {
+    // Disable-fallback: no next connection/model, so a
+    // thinking upstream gets the long first-byte hold
+    // instead of ending at 20s (TokenHarbor).
+    let first_byte_seconds = if job.policy.disable_fallback {
+        FIRST_FRAME_SECONDS_NO_FALLBACK
+    } else {
+        STREAM_FIRST_BYTE_SECONDS
+    };
+    let mut request = request;
+    let mut attempt = 0usize;
+    loop {
+        let retry = request.try_clone();
+        let sent = if job.stream && job.media_path.is_none() {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(first_byte_seconds),
+                request.send(),
+            )
+            .await
+            {
+                Ok(sent) => sent,
+                Err(_) => {
+                    return Err(failed(format!(
+                        "{} upstream first byte timeout after {}s (stream)",
+                        job.node.prefix, first_byte_seconds
+                    )));
+                }
+            }
+        } else {
+            request.send().await
+        };
+        match sent {
+            Ok(response) => return Ok(response),
+            // Pre-response connect failure on this
+            // connection: redial the identical request
+            // before walking to the next connection or
+            // surfacing. Warp lanes rotate egress at
+            // the hop layer instead.
+            Err(e)
+                if job.warp_port.is_none()
+                    && is_connect_failure(&e)
+                    && attempt < CONNECT_RETRIES =>
+            {
+                let Some(next) = retry else {
+                    return Err(failed(format!(
+                        "{} upstream request failed ({})",
+                        job.node.prefix,
+                        transport_label(&e)
+                    )));
+                };
+                tracing::warn!(
+                    prefix = %job.node.prefix,
+                    attempt,
+                    kind = transport_label(&e),
+                    "custom connect failed; redialing"
+                );
+                tokio::time::sleep(connect_retry_delay(attempt)).await;
+                attempt += 1;
+                request = next;
+            }
+            Err(e) => {
                 return Err(failed(format!(
-                    "{} upstream first byte timeout after {}s (stream)",
-                    job.node.prefix, STREAM_FIRST_BYTE_SECONDS
+                    "{} upstream request failed ({})",
+                    job.node.prefix,
+                    transport_label(&e)
                 )));
             }
         }
-    } else {
-        request.send().await
-    };
-    sent.map_err(|_| failed(format!("{} upstream request failed", job.node.prefix)))
+    }
 }
 
 /// Vault key for one connection; sealed-unopenable is a
@@ -394,9 +447,33 @@ async fn attempt_connection(job: &Job<'_>, conn: &crate::providers::Connection) 
         None if anthropic => endpoint(&base_url, "messages"),
         None => endpoint(&base_url, "chat/completions"),
     };
-    let mut request = client
-        .post(&url)
-        .timeout(std::time::Duration::from_secs(120))
+    let mut request = client.post(&url);
+    if !(job.policy.live_stream && job.media_path.is_none()) {
+        // Buffered bound only; live streams are
+        // governed by producer idle/total, not cut
+        // at 120s mid-generation.
+        request = request.timeout(std::time::Duration::from_secs(120));
+    }
+    let mut provider_headers: BTreeMap<String, String> = BTreeMap::new();
+    provider_headers.insert("content-type".to_string(), job.content_type.clone());
+    provider_headers.insert(
+        "accept".to_string(),
+        if job.stream && job.media_path.is_none() {
+            "text/event-stream".to_string()
+        } else {
+            "application/json".to_string()
+        },
+    );
+    if anthropic {
+        provider_headers.insert("anthropic-version".to_string(), "2023-06-01".to_string());
+        if let Some(key) = &key {
+            provider_headers.insert("x-api-key".to_string(), key.clone());
+        }
+    } else if let Some(key) = &key {
+        provider_headers.insert("authorization".to_string(), format!("Bearer {key}"));
+    }
+    capture_provider_request(&job.policy.capture, &job.payload, provider_headers);
+    let mut request = request
         .header("content-type", job.content_type.clone())
         // Ask for the wire the caller asked for: `*/*`
         // let Gemini answer a stream request with plain
@@ -465,7 +542,10 @@ fn custom_reply(
         responses_wire: false,
         extra_activity: Vec::new(),
         guardrail_stream_block: false,
-        warp_429_terminal: false,
+        warp: crate::WarpMark::new(false, false),
+        provider_request_payload: String::new(),
+        provider_request_headers: std::collections::BTreeMap::new(),
+        provider_response_payload: String::new(),
     }
 }
 
@@ -500,6 +580,32 @@ async fn read_attempt_body(
     }
 }
 
+/// Whole-body read; live-policy error bodies keep a
+/// 30s bound (request total timeout is off for live).
+async fn read_attempt_bounded(
+    job: &Job<'_>,
+    status: u16,
+    response: wreq::Response,
+) -> Result<Vec<u8>, Box<Attempt>> {
+    if job.policy.live_stream && status >= 400 {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            read_attempt_body(job, response),
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(_) => Err(Box::new(Attempt::Failed(forward_error_for(
+                job.model,
+                502,
+                format!("{} upstream error body read timeout", job.node.prefix),
+            )))),
+        }
+    } else {
+        read_attempt_body(job, response).await
+    }
+}
+
 /// Judge a dialed response: live peek/commit when the
 /// attempt may stream, else whole-body buffering with
 /// anthropic-to-chat conversion on success.
@@ -516,13 +622,13 @@ async fn finish_attempt(
         || headers
             .get("content-type")
             .is_some_and(|ct| ct.contains("text/event-stream"));
-    if job.live && anthropic_sse && (200..300).contains(&status) {
+    if job.policy.live_stream && anthropic_sse && (200..300).contains(&status) {
         // Pre-commit peek (see forward::stream): error
         // frame fails over to the next connection,
         // transport/first-frame failure parks like a
         // network failure, non-SSE buffers whole.
         let content_type = headers.get("content-type").cloned();
-        let deadline = dial_started + std::time::Duration::from_secs(FIRST_FRAME_SECONDS);
+        let deadline = first_frame_deadline(dial_started, job.policy.disable_fallback);
         let reply = |body: Vec<u8>| {
             custom_reply(
                 job,
@@ -533,7 +639,10 @@ async fn finish_attempt(
                 body,
             )
         };
-        let raw = wreq_chunk_stream(response);
+        let raw = crate::forward::stream::capture_stream(
+            wreq_chunk_stream(response),
+            job.policy.capture.clone(),
+        );
         let normalized = if anthropic {
             crate::forward::stream::transform_stream(
                 raw,
@@ -562,6 +671,10 @@ async fn finish_attempt(
                 connection_id: connection_id.to_string(),
                 body,
                 extra_activity: Vec::new(),
+                warp_routed: false,
+                provider_request_payload: String::new(),
+                provider_request_headers: std::collections::BTreeMap::new(),
+                provider_capture: None,
             })),
             Peek::Buffered(body) => Attempt::Reply(reply(body)),
             Peek::ErrorFrame(body) => Attempt::ErrorFrame(reply(body)),
@@ -572,10 +685,11 @@ async fn finish_attempt(
             )),
         };
     }
-    let body = match read_attempt_body(job, response).await {
+    let body = match read_attempt_bounded(job, status, response).await {
         Ok(body) => body,
         Err(attempt) => return *attempt,
     };
+    crate::capture_provider_response(&job.policy.capture, &body);
     let mut content_type = headers.get("content-type").cloned();
     let mut body = body;
     if anthropic && (200..300).contains(&status) {
@@ -653,6 +767,29 @@ fn snapshot(
     Ok((node, connections))
 }
 
+/// Clamp declared output budget down to the catalog cap
+/// (chat only). Clients size `max_tokens` from the
+/// advertised output cap; when that was wrong (Adaption
+/// rows advertised 1M out) or stale-cached, the declared
+/// budget alone can exceed a per-user TPM window
+/// (Adaption Free: 250k TPM) and 429 on first use while
+/// the playground's small `maxTokens` works. Never raises
+/// the budget (no reasoning headroom inflation).
+fn clamp_custom_output(parsed: &TtValue, max_tokens: i64) -> TtValue {
+    if max_tokens <= 0 {
+        return parsed.clone();
+    }
+    let mut out = parsed.clone();
+    for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+        if let Some(value) = out.get(field).and_then(TtValue::as_f64)
+            && value > router_core::convert::float64_from_i64(max_tokens)
+        {
+            out = out.with(field, TtValue::from(max_tokens));
+        }
+    }
+    out
+}
+
 /// Route one chat-shaped attempt to a custom node (source =
 /// node prefix, id = `{prefix}/{bare}`).
 pub(crate) async fn send_custom(
@@ -660,9 +797,9 @@ pub(crate) async fn send_custom(
     model: &ModelDef,
     parsed: &TtValue,
     budget: &super::send::WarpHopBudget,
-    live_stream: bool,
+    policy: super::send::SendPolicy,
 ) -> Result<SendOutcome, Box<ForwardError>> {
-    send_custom_path_live(state, model, parsed, None, budget, live_stream).await
+    send_custom_path_live(state, model, parsed, None, budget, policy).await
 }
 
 /// Media variant (M1): same connection walk, cooldown,
@@ -674,9 +811,24 @@ pub(crate) async fn send_custom_path(
     parsed: &TtValue,
     media_path: Option<&str>,
     budget: &super::send::WarpHopBudget,
+    disable_fallback: bool,
+    capture: &ProviderCapture,
 ) -> Result<UpstreamReply, Box<ForwardError>> {
     // Media lanes always buffer whole-body.
-    match send_custom_path_live(state, model, parsed, media_path, budget, false).await {
+    match send_custom_path_live(
+        state,
+        model,
+        parsed,
+        media_path,
+        budget,
+        super::send::SendPolicy {
+            live_stream: false,
+            disable_fallback,
+            capture: capture.clone(),
+        },
+    )
+    .await
+    {
         Ok(outcome) => outcome.drain_buffered().await,
         Err(error) => Err(error),
     }
@@ -688,8 +840,13 @@ async fn send_custom_path_live(
     parsed: &TtValue,
     media_path: Option<&str>,
     budget: &super::send::WarpHopBudget,
-    live_stream: bool,
+    policy: super::send::SendPolicy,
 ) -> Result<SendOutcome, Box<ForwardError>> {
+    let super::send::SendPolicy {
+        live_stream,
+        disable_fallback,
+        capture,
+    } = policy;
     let bare = model
         .id
         .strip_prefix(&format!("{}/", model.source))
@@ -721,6 +878,9 @@ async fn send_custom_path_live(
             crate::normalize_gemini_body(&mut parsed, &bare);
         }
     }
+    if media_path.is_none() {
+        parsed = clamp_custom_output(&parsed, model.max_tokens);
+    }
     let payload = if media_path.is_none() && node.node_type == "anthropic-compatible" {
         router_translator::anthropic::chat_request_to_anthropic(&parsed, &bare)
             .to_json_string()
@@ -742,7 +902,11 @@ async fn send_custom_path_live(
         // Chat streams live on both node types
         // (anthropic-compatible normalizes
         // incrementally); media stays buffered.
-        live: live_stream && stream && media_path.is_none(),
+        policy: super::send::SendPolicy {
+            live_stream: live_stream && stream && media_path.is_none(),
+            disable_fallback,
+            capture,
+        },
     };
     walk_connections(state, model, &node, &connections, job, budget).await
 }
@@ -770,6 +934,8 @@ pub(crate) async fn send_custom_multipart(
     parts: &[MultipartPart],
     media_path: &str,
     budget: &super::send::WarpHopBudget,
+    disable_fallback: bool,
+    capture: &ProviderCapture,
 ) -> Result<UpstreamReply, Box<ForwardError>> {
     let bare = model
         .id
@@ -834,7 +1000,11 @@ pub(crate) async fn send_custom_multipart(
         content_type: format!("multipart/form-data; boundary={boundary}"),
         media_path: Some(media_path),
         warp_port: None,
-        live: false,
+        policy: super::send::SendPolicy {
+            live_stream: false,
+            disable_fallback,
+            capture: capture.clone(),
+        },
     };
     match walk_connections(state, model, &node, &connections, job, budget).await {
         Ok(outcome) => outcome.drain_buffered().await,
@@ -857,8 +1027,10 @@ async fn walk_connections(
     // warp.lanes; reactive 429 rotates egress within the
     // per-request GLOBAL hop budget (W3), shared with
     // every outer retry/failover layer.
-    let warp = super::send::warp_lane_port(state, &model.source).await?;
-    let reactive = warp.as_ref().is_some_and(|(_, config)| config.reactive());
+    let warp =
+        super::send::warp_lane_port(state, &model.source, job.policy.disable_fallback).await?;
+    let reactive =
+        !job.policy.disable_fallback && warp.as_ref().is_some_and(|(_, config)| config.reactive());
     job.warp_port = warp.as_ref().map(|(port, _)| *port);
     let mut hop = 0usize;
     loop {
@@ -875,6 +1047,11 @@ async fn walk_connections(
                     "reactive",
                     budget,
                     &model.source,
+                    router_providers::zen_executor::warp_429_reset_unix(
+                        crate::warp::now_unix(),
+                        &reply.headers,
+                        &reply.body,
+                    ),
                 )
                 .await
                 {
@@ -882,7 +1059,7 @@ async fn walk_connections(
                 } else {
                     // Rotation exhausted: verbatim terminal
                     // 429, not a synthetic 502.
-                    reply.warp_429_terminal = true;
+                    reply.warp = crate::WarpMark::Terminal429;
                     return Ok(SendOutcome::Buffered(reply));
                 }
                 hop += 1;
@@ -892,11 +1069,22 @@ async fn walk_connections(
                 if reply.status == 429 && reactive && budget.active() =>
             {
                 // Budget exhausted: verbatim terminal 429.
-                reply.warp_429_terminal = true;
+                reply.warp = crate::WarpMark::Terminal429;
                 return Ok(SendOutcome::Buffered(reply));
             }
             other => return other,
         }
+    }
+}
+
+/// Connection candidates for one walk: all active in
+/// priority order, or only the first under
+/// disable-fallback.
+fn walk_candidates<T>(connections: &[T], disable_fallback: bool) -> &[T] {
+    if disable_fallback {
+        &connections[..connections.len().min(1)]
+    } else {
+        connections
     }
 }
 
@@ -907,12 +1095,16 @@ async fn walk_once(
     connections: &[crate::providers::Connection],
     job: &Job<'_>,
 ) -> Result<SendOutcome, Box<ForwardError>> {
+    // Disable-fallback: first priority connection only,
+    // cooling or not — no cooldown skip to a later one.
+    let connections = walk_candidates(connections, job.policy.disable_fallback);
     // Skip cooling connections unless every active one is
     // cooling or ignores rate limits (then try them all).
     let now = now_ms();
-    let any_ready = connections
-        .iter()
-        .any(|conn| conn.ignore_rate_limit || !is_cooling(state, &conn.id, now));
+    let any_ready = !job.policy.disable_fallback
+        && connections
+            .iter()
+            .any(|conn| conn.ignore_rate_limit || !is_cooling(state, &conn.id, now));
     let mut last_reply: Option<UpstreamReply> = None;
     let mut last_error: Option<Box<ForwardError>> = None;
     for conn in connections {
@@ -929,7 +1121,10 @@ async fn walk_once(
                 last_reply = Some(reply);
             }
             Attempt::Reply(reply) => {
-                if reply.status == 429 || reply.status >= 500 {
+                // 401/403 is this key's rejection, 429 its
+                // quota: next active connection gets the
+                // request (disabled never in the walk).
+                if matches!(reply.status, 401 | 403 | 429) || reply.status >= 500 {
                     if !conn.ignore_rate_limit {
                         mark_cooling(state, &conn.id, now_ms() + cooldown_ms(&reply.headers));
                     }
@@ -942,7 +1137,7 @@ async fn walk_once(
                     continue;
                 }
                 // Success and non-retryable 4xx return at once.
-                return Ok(SendOutcome::Buffered(reply));
+                return Ok(SendOutcome::Buffered(Box::new(reply)));
             }
             Attempt::Failed(error) => {
                 // Network/SSRF/key failure on this connection:
@@ -956,7 +1151,7 @@ async fn walk_once(
         }
     }
     if let Some(reply) = last_reply {
-        return Ok(SendOutcome::Buffered(reply));
+        return Ok(SendOutcome::Buffered(Box::new(reply)));
     }
     Err(last_error.unwrap_or_else(|| {
         forward_error_for(
@@ -970,6 +1165,37 @@ async fn walk_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_custom_output_only_down() {
+        let body = TtValue::parse(
+            r#"{"max_tokens":1000000,"max_completion_tokens":64,"max_output_tokens":999999}"#,
+        )
+        .expect("parse");
+        let clamped = clamp_custom_output(&body, 32_768);
+        assert_eq!(
+            clamped.get("max_tokens").and_then(TtValue::as_f64),
+            Some(32_768.0)
+        );
+        assert_eq!(
+            clamped
+                .get("max_completion_tokens")
+                .and_then(TtValue::as_f64),
+            Some(64.0),
+            "small declared budget untouched"
+        );
+        assert_eq!(
+            clamped.get("max_output_tokens").and_then(TtValue::as_f64),
+            Some(32_768.0)
+        );
+        // Unknown cap (0): verbatim.
+        assert_eq!(
+            clamp_custom_output(&body, 0)
+                .get("max_tokens")
+                .and_then(TtValue::as_f64),
+            Some(1_000_000.0)
+        );
+    }
 
     #[test]
     fn classify_custom_ip_policy() {
@@ -1010,6 +1236,14 @@ mod tests {
             ("example.com".to_string(), 443)
         );
         assert!(base_authority("https://user@example.com/v1").is_err());
+    }
+
+    #[test]
+    fn disable_fallback_walk_candidates_first_only() {
+        let connections = vec!["first", "second"];
+        assert_eq!(walk_candidates(&connections, true), ["first"]);
+        assert_eq!(walk_candidates(&connections, false).len(), 2);
+        assert_eq!(walk_candidates::<&str>(&[], true).len(), 0);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! scores are not prose to mask).
 
 use crate::forward::log_detail::LogDetail;
-use crate::forward::{ForwardRecord, record_forward};
+use crate::forward::{ForwardRecord, caps_of, record_forward};
 use crate::{
     AppState, AuthLane, CallerHeaders, ForwardError, HttpRequest, ModelDef, Response, RtkSavings,
     State, TtValue, UpstreamReply, activity, authenticate, dashboard, error_response, failover,
@@ -342,23 +342,35 @@ async fn dispatch(
     parsed: &TtValue,
     requested: &str,
 ) -> Result<UpstreamReply, Box<ForwardError>> {
-    let queue = resolve_queue(state, lane, requested)?;
+    let mut queue = resolve_queue(state, lane, requested)?;
+    let disable_fallback = crate::forward::attempt::disable_fallback(state);
+    if disable_fallback {
+        queue.truncate(1);
+    }
     // One global warp hop budget for the whole media
     // request, across every queue member (W3).
-    let budget = super::send::WarpHopBudget::for_request(state);
+    let budget = super::send::WarpHopBudget::for_request(state, disable_fallback);
     let mut last_reply: Option<UpstreamReply> = None;
     let mut last_error: Option<Box<ForwardError>> = None;
     for model in &queue {
-        match crate::forward::custom::send_custom_path(
+        let capture: crate::ProviderCapture = crate::new_provider_capture();
+        let mut outcome = crate::forward::custom::send_custom_path(
             state,
             model,
             parsed,
             Some(lane.path),
             &budget,
+            disable_fallback,
+            &capture,
         )
-        .await
-        {
-            Ok(reply) if reply.warp_429_terminal => return Ok(reply),
+        .await;
+        super::send::stamp_warp_reply(
+            &mut outcome,
+            super::send::warp_routed_for(state, &model.source),
+        );
+        super::send::stamp_provider_reply(&mut outcome, &capture);
+        match outcome {
+            Ok(reply) if reply.warp_429_terminal() => return Ok(reply),
             Ok(reply) if reply.status == 429 || reply.status >= 500 => {
                 tracing::warn!(
                     model = %model.id,
@@ -625,6 +637,7 @@ where
     )
     .await
     .map_err(|denial| governance_error(denial, requested))?;
+    let (context_window, max_output_tokens) = caps_of(state, requested, requested);
     let flight = state.activity.lock().map_or(0, |mut store| {
         store.start_request(activity::InFlight {
             id: 0,
@@ -633,6 +646,16 @@ where
             model: requested.to_string(),
             requested_model: requested.to_string(),
             upstream: lane.kind.to_string(),
+            kind: lane.kind.to_string(),
+            api_key_name: api_key_name.clone(),
+            context_window,
+            max_output_tokens,
+            effort: detail.effort.clone(),
+            thinking: detail.thinking.clone(),
+            correlation_id: detail.correlation_id.clone(),
+            request_headers: detail.request_headers.clone(),
+            client_raw_request_payload: detail.client_raw_request_payload.clone(),
+            request_payload: detail.request_payload.clone(),
         })
     });
     let result = dispatch.await;
@@ -806,7 +829,10 @@ mod tests {
             responses_wire: false,
             extra_activity: Vec::new(),
             guardrail_stream_block: false,
-            warp_429_terminal: false,
+            warp: crate::WarpMark::new(false, false),
+            provider_request_payload: String::new(),
+            provider_request_headers: std::collections::BTreeMap::new(),
+            provider_response_payload: String::new(),
         };
         speech_json_wrap(&mut reply);
         assert_eq!(reply.content_type.as_deref(), Some("application/json"));

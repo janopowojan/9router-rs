@@ -238,7 +238,7 @@ pub fn normalize_combos(raw: Option<&Json>) -> Vec<Combo> {
                 continue;
             };
             let trimmed = trim_space(model);
-            // Heal legacy AntigravityCLI prefixes in
+            // Heal legacy Antigravity prefixes in
             // stored combos to canonical `agy/`.
             let healed = ["ag/", "antigravity/", "antigravity-cli/"]
                 .iter()
@@ -267,6 +267,17 @@ pub fn normalize_combos(raw: Option<&Json>) -> Vec<Combo> {
     combos
 }
 
+/// Canonical Caveman v5.1.0 mode from any stored
+/// spelling (legacy lite/full/ultra/wenyan* resolve).
+#[must_use]
+pub fn caveman_level(level: &str) -> &'static str {
+    match level.trim().to_lowercase().as_str() {
+        "ultracave" | "ultra" => "ultracave",
+        "megacave" | "wenyan" | "wenyan-lite" | "wenyan-full" | "wenyan-ultra" => "megacave",
+        _ => "caveman",
+    }
+}
+
 /// Fill plugin defaults: every plugin off/`full` unless explicitly
 /// enabled (`plugins.Normalize`, config only). Unknown keys are
 #[must_use]
@@ -276,13 +287,13 @@ pub fn normalize_plugins(raw: Option<&Json>) -> PluginsConfig {
         let enabled = entry
             .and_then(|value| value.get_field_folded("enabled"))
             .is_some_and(|value| *value == Json::Bool(true));
-        // Lite/full/ultra only (Jayden 2026-12-25): stored
-        // wenyan caveman levels heal to full on load, like
-        // any unknown level.
         let level = match entry.and_then(|value| value.get_field_folded("level")) {
+            // Caveman v5.1.0 modes; legacy resolves.
+            Some(Json::String(level)) if key == "caveman" => caveman_level(level).to_string(),
             Some(Json::String(level)) if matches!(level.as_str(), "lite" | "full" | "ultra") => {
                 level.clone()
             }
+            _ if key == "caveman" => "caveman".to_string(),
             _ => "full".to_string(),
         };
         Plugin { enabled, level }
@@ -292,11 +303,13 @@ pub fn normalize_plugins(raw: Option<&Json>) -> PluginsConfig {
     // placeholder and is ignored; only `enabled` counts.
     let mut rtk = style("rtk");
     rtk.level = "full".to_string();
+    let caveman = style("caveman");
     PluginsConfig {
         rtk,
-        caveman: style("caveman"),
+        caveman,
         ponytail: style("ponytail"),
         adhd: style("adhd"),
+        mr_clean: style("mrClean"),
     }
 }
 
@@ -312,7 +325,8 @@ fn warp_lane_slug(lane: &str) -> String {
 }
 
 /// Warp defaults: OFF, proactive+reactive on, Zen+Kilo
-/// lanes, automatic 3 hops (1..=15) inside a 75s
+/// lanes, automatic 15 hops (1..=15, old default 3
+/// heals to 15) inside a 180s
 /// per-request deadline — rotate bench/keypool
 /// candidates until 200 or the bound, never a 2min
 /// hang — 20 turns/20 min proactive, 45s min
@@ -394,7 +408,12 @@ pub fn normalize_warp(raw: Option<&Json>) -> WarpConfig {
             burnt_ledger,
         },
         lanes,
-        max_hops: clamp_int(field("maxHops"), 3, 1, 15),
+        // Old automatic default 3 died on the 4th burnt
+        // egress; heal it (and absence) to the 15 max.
+        max_hops: match clamp_int(field("maxHops"), 15, 1, 15) {
+            3 => 15,
+            hops => hops,
+        },
         proactive_turns: clamp_int(field("proactiveTurns"), 20, 1, 10_000),
         proactive_minutes: clamp_int(field("proactiveMinutes"), 20, 1, 10_080),
         min_rotate_seconds: clamp_int(field("minRotateSeconds"), 45, 0, 86_400),
@@ -535,16 +554,11 @@ pub(super) fn apply_flat_plugins(object: &Json, plugins: &mut PluginsConfig) {
         }
         if let Some(Json::String(level)) = field(level_key) {
             plugin.level = match (rtk, level.as_str()) {
+                (false, _) if level_key == "cavemanLevel" => caveman_level(level).to_string(),
                 (true, "minimal") => "lite".to_string(),
                 (true, "standard") => "full".to_string(),
                 (true, "aggressive") => "ultra".to_string(),
                 (_, "lite" | "full" | "ultra") => level.clone(),
-                // Lite/full/ultra only: flat wenyan heals to full.
-                (false, "wenyan-lite" | "wenyan" | "wenyan-full" | "wenyan-ultra")
-                    if level_key == "cavemanLevel" =>
-                {
-                    "full".to_string()
-                }
                 _ => plugin.level.clone(),
             };
         }
@@ -568,6 +582,12 @@ pub(super) fn apply_flat_plugins(object: &Json, plugins: &mut PluginsConfig) {
         false,
     );
     flat("adhdEnabled", "adhdLevel", &mut plugins.adhd, false);
+    flat(
+        "mrCleanEnabled",
+        "mrCleanLevel",
+        &mut plugins.mr_clean,
+        false,
+    );
 }
 
 /// JS `String(value)` over a jsonv value (`state.jsString`),

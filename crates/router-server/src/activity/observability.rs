@@ -9,14 +9,18 @@
 //! Keys (all optional; absent = default):
 //! - `observabilityMode`: `full` (default) | `errors_only` |
 //!   `off`. `off` records nothing (zero-trace, as the UI
-//!   promises); `errors_only` records error events only. Both
-//!   therefore also stop usage/quota accounting for the skipped
-//!   requests — that is the operator's explicit choice.
+//!   promises); `errors_only` keeps the diagnostic detail
+//!   row for error events only — the usage ledger, daily
+//!   rollups and analytics still count every request
+//!   (Go `shouldLogRequestDetail` gates the detail row,
+//!   never the usage bundle).
 //! - `retentionDays`: diagnostic detail rows older than this
 //!   are pruned. Default 30 (the pre-existing bound); `0` =
 //!   unlimited.
 //! - `maxRequestRecords`: newest detail rows kept. Default
-//!   1000; `0` = unlimited.
+//!   and hard maximum 1000; `0`, negative, non-integer, and
+//!   over-maximum values heal/clamp to 1000 (there is no
+//!   unlimited setting — detail rows carry payloads).
 //! - `maxStorageMb`: activity DB used-bytes cap (`MiB`) enforced
 //!   by pruning oldest detail rows first. Default `0` =
 //!   unlimited. The usage ledger is never size-pruned
@@ -73,14 +77,13 @@ impl RetentionSettings {
         Self {
             mode: mode.to_string(),
             retention_days: bounded(raw, "retentionDays", 30, 3650),
-            // 5000 was the pre-cap default and settings saves
-            // persisted it into config.json, so an upgraded
-            // install enforces 5000 forever and never drains
-            // to the 1000 maximum (device: 1900+ stored).
-            // Heal that exact legacy value to the current
-            // default; any other explicit value stands.
-            max_rows: match bounded(raw, "maxRequestRecords", 1000, 1_000_000) {
-                5000 => 1000,
+            // 1000 is the hard maximum: the pre-cap default
+            // 5000 persisted into config.json on settings
+            // saves, and `0` was documented as unlimited —
+            // both contradict the cap, so `0` heals to 1000
+            // and anything above clamps to 1000.
+            max_rows: match bounded(raw, "maxRequestRecords", 1000, 1000) {
+                0 => 1000,
                 value => value,
             },
             max_storage_mb: bounded(raw, "maxStorageMb", 0, 1_000_000),
@@ -97,9 +100,11 @@ impl RetentionSettings {
         Some(Self::from_raw(value.as_object()?))
     }
 
-    /// Whether an event with this status is recorded.
+    /// Whether an event with this status keeps its
+    /// diagnostic detail row. The ledger/rollup record is
+    /// separate: only `off` suppresses it.
     #[must_use]
-    pub fn records(&self, status: &str) -> bool {
+    pub fn records_detail(&self, status: &str) -> bool {
         match self.mode.as_str() {
             "off" => false,
             "errors_only" => status != "ok",

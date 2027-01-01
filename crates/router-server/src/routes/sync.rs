@@ -42,6 +42,12 @@ fn target_enabled(state: &AppState, raw: &serde_json::Map<String, Value>, target
     if crate::antigravity::is_provider_id(target) {
         return crate::antigravity::has_active(state);
     }
+    if crate::checkin::MINIMAX_PROVIDERS.contains(&target) {
+        return !crate::checkin::active_accounts(state, &[target]).is_empty();
+    }
+    if crate::qoder::PROVIDERS.contains(&target) {
+        return crate::qoder::has_active(state, target);
+    }
     if router_providers::models_sync::LANES.contains(&target) {
         return crate::dashboard::stub::connection_flags(raw, target).0;
     }
@@ -64,6 +70,16 @@ fn sync_targets(state: &AppState, provider: &str) -> Option<Vec<String>> {
                 .into_iter()
                 .map(|(node, _)| node.id),
         );
+        targets.extend(
+            crate::checkin::MINIMAX_PROVIDERS
+                .iter()
+                .map(|lane| (*lane).to_string()),
+        );
+        targets.extend(
+            crate::qoder::PROVIDERS
+                .iter()
+                .map(|lane| (*lane).to_string()),
+        );
         return Some(targets);
     }
     if matches!(provider.trim(), "kiro" | "kr") {
@@ -71,6 +87,16 @@ fn sync_targets(state: &AppState, provider: &str) -> Option<Vec<String>> {
     }
     if crate::antigravity::is_provider_id(provider.trim()) {
         return Some(vec![crate::antigravity::PROVIDER_ID.to_string()]);
+    }
+    match provider.trim() {
+        "qoder" | "qd" => return Some(vec!["qoder".to_string()]),
+        "qoder-cn" | "qdcn" => return Some(vec!["qoder-cn".to_string()]),
+        "qoder-team" | "qdteam" => return Some(vec!["qoder-team".to_string()]),
+        "minimax-code" | "mmc" => return Some(vec!["minimax-code".to_string()]),
+        "minimax-code-global" | "mmg" => {
+            return Some(vec!["minimax-code-global".to_string()]);
+        }
+        _ => {}
     }
     if let Some(lanes) = crate::dashboard::stub::sync_lanes(provider) {
         return Some(lanes.into_iter().map(str::to_string).collect());
@@ -141,6 +167,19 @@ pub(crate) async fn sync_lane(
     sync_lane_mode(state, lane, None).await
 }
 
+/// Whether a sync target is a real lane/node (cache entry
+/// pre-inserted for it; unknown providers get none).
+fn known_sync_target(state: &AppState, lane: &str) -> bool {
+    lane == "kiro"
+        || crate::qoder::PROVIDERS.contains(&lane)
+        || crate::checkin::MINIMAX_PROVIDERS.contains(&lane)
+        || crate::antigravity::is_provider_id(lane)
+        || router_providers::models_sync::LANES.contains(&lane)
+        || crate::routes::custom::custom_nodes(state)
+            .iter()
+            .any(|(node, _)| node.id == lane)
+}
+
 /// Sync one target in an explicit mode (`Some(true)` =
 /// free models only, `Some(false)` = all latest models) or
 /// the stored mode (`None`, auto/on-create syncs). The mode
@@ -156,7 +195,9 @@ pub(crate) async fn sync_lane_mode(
     // the next manual sync queue 30s behind it (client
     // cancel does not stop the server job) — fail fast
     // named, last-good kept. Other lanes keep 30s.
-    let wait_secs = if matches!(lane, "kiro" | "antigravity-cli" | "antigravity") {
+    let wait_secs = if matches!(lane, "kiro" | "antigravity-cli" | "antigravity")
+        || crate::qoder::PROVIDERS.contains(&lane)
+    {
         10
     } else {
         30
@@ -182,12 +223,7 @@ pub(crate) async fn sync_lane_mode(
     // Pre-insert the cache entry so a custom node's first
     // sync (success or failure) persists under its node id;
     // an unknown provider gets no entry at all.
-    let known = lane == "kiro"
-        || crate::antigravity::is_provider_id(lane)
-        || router_providers::models_sync::LANES.contains(&lane)
-        || crate::routes::custom::custom_nodes(state)
-            .iter()
-            .any(|(node, _)| node.id == lane);
+    let known = known_sync_target(state, lane);
     if known && let Ok(mut store) = state.model_sync.lock() {
         store.providers.entry(lane.to_string()).or_default();
     }
@@ -273,6 +309,10 @@ async fn sync_union_lane(
     let results = match lane {
         "kiro" => crate::kiro::fetch_models_all(state).await,
         "antigravity-cli" | "antigravity" => crate::antigravity::fetch_models_all(state).await,
+        "minimax-code" | "minimax-code-global" => {
+            crate::checkin::minimax_fetch_models_all(state, lane)
+        }
+        "qoder" | "qoder-cn" | "qoder-team" => crate::qoder::fetch_models_all(state, lane).await,
         node_id => fetch_custom_models_all(state, node_id).await,
     };
     if results.is_empty() {
@@ -403,6 +443,16 @@ pub(crate) async fn sync_due_lanes(state: &std::sync::Arc<AppState>) {
         crate::routes::custom::custom_nodes(state)
             .into_iter()
             .map(|(node, _)| node.id),
+    );
+    targets.extend(
+        crate::checkin::MINIMAX_PROVIDERS
+            .iter()
+            .map(|lane| (*lane).to_string()),
+    );
+    targets.extend(
+        crate::qoder::PROVIDERS
+            .iter()
+            .map(|lane| (*lane).to_string()),
     );
     for lane in &targets {
         let enabled = target_enabled(state, &raw, lane);

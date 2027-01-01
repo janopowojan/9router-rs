@@ -50,7 +50,7 @@ fn retention_settings_defaults_and_clamps() {
     let settings = RetentionSettings::from_raw(raw.as_object().unwrap());
     assert_eq!(settings.mode, "full", "typo never stops recording");
     assert_eq!(settings.retention_days, 30, "negative heals to default");
-    assert_eq!(settings.max_rows, 1_000_000);
+    assert_eq!(settings.max_rows, 1000);
     assert_eq!(settings.max_storage_mb, 64);
     assert_eq!(settings.usage_history_retention_days, 90);
     // Legacy persisted default 5000 heals to the 1000 maximum.
@@ -62,7 +62,28 @@ fn retention_settings_defaults_and_clamps() {
     let raw = serde_json::json!({ "maxRequestRecords": 2500 });
     assert_eq!(
         RetentionSettings::from_raw(raw.as_object().unwrap()).max_rows,
-        2500
+        1000
+    );
+    // `0` was documented as unlimited; it heals to the
+    // 1000 hard maximum, as do negative/non-integer.
+    for value in [
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(1.5),
+        serde_json::json!("500"),
+    ] {
+        let raw = serde_json::json!({ "maxRequestRecords": value });
+        assert_eq!(
+            RetentionSettings::from_raw(raw.as_object().unwrap()).max_rows,
+            1000,
+            "{value}"
+        );
+    }
+    // A real smaller cap is kept.
+    let raw = serde_json::json!({ "maxRequestRecords": 250 });
+    assert_eq!(
+        RetentionSettings::from_raw(raw.as_object().unwrap()).max_rows,
+        250
     );
     let json = settings.to_json();
     assert_eq!(json["maxStorageMb"], serde_json::json!(64));
@@ -71,7 +92,14 @@ fn retention_settings_defaults_and_clamps() {
 
 #[test]
 fn observability_mode_gates_recording() {
-    for (mode, ok_kept, err_kept) in [("off", 0, 0), ("errors_only", 0, 1), ("full", 1, 1)] {
+    // (mode, ledger ok, ledger err, detail ok, detail err):
+    // `errors_only` gates the detail row only — analytics
+    // must still count successes, never errors only.
+    for (mode, ok_kept, err_kept, ok_detail, err_detail) in [
+        ("off", 0, 0, 0, 0),
+        ("errors_only", 1, 1, 0, 1),
+        ("full", 1, 1, 1, 1),
+    ] {
         let dir = temp_dir(&format!("obs-mode-{mode}"));
         write_config(&dir, &serde_json::json!({ "observabilityMode": mode }));
         let mut store = Store::open_with_tz(&dir, Tz::fixed(0));
@@ -82,12 +110,23 @@ fn observability_mode_gates_recording() {
         assert_eq!(
             events.iter().filter(|e| e.status == "ok").count(),
             ok_kept,
-            "{mode}"
+            "{mode} ledger ok"
         );
         assert_eq!(
             events.iter().filter(|e| e.status == "error").count(),
             err_kept,
-            "{mode}"
+            "{mode} ledger err"
+        );
+        let details = store.get_detail_events();
+        assert_eq!(
+            details.iter().filter(|e| e.status == "ok").count(),
+            ok_detail,
+            "{mode} detail ok"
+        );
+        assert_eq!(
+            details.iter().filter(|e| e.status == "error").count(),
+            err_detail,
+            "{mode} detail err"
         );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
@@ -188,9 +227,12 @@ fn detail_fields_redacted_and_persisted() {
         store.record(row, now);
     }
     let store = Store::open_with_tz(&dir, Tz::fixed(0));
-    let events = store.get_all_events();
-    assert_eq!(events.len(), 1);
-    let event = &events[0];
+    assert_eq!(store.get_all_events().len(), 1);
+    // Payload stages load on the detail read only.
+    let event = store
+        .get_detail_event(now, "gemini-3-flash")
+        .expect("detail row");
+    let event = &event;
     assert_eq!(event.context_window, Some(1_048_576));
     assert_eq!(event.max_output_tokens, Some(65_536));
     assert_eq!(event.effort, "high");
@@ -238,7 +280,8 @@ fn manual_prune_details_honours_retention_and_keeps_ledger() {
     assert_eq!(report.detail_rows, 3);
     assert_eq!(report.history_rows, 6, "ledger untouched by detail prune");
     assert_eq!(report.last_pruned, 3);
-    // Bounds off (0) prune nothing — no hidden default.
+    // Age/size bounds off (0) and the record cap healed
+    // to 1000 (3 rows kept): nothing prunes.
     write_config(
         &dir,
         &serde_json::json!({ "retentionDays": 0, "maxRequestRecords": 0, "maxStorageMb": 0 }),
@@ -256,6 +299,9 @@ fn detailed_payloads_correlation_ttft_roundtrip_and_prune() {
     row.correlation_id = "req-abc-1".to_string();
     row.connection_id = "antigravity-abc123".to_string();
     row.ttft_ms = Some(123);
+    row.attempt_index = 2;
+    row.started_at_ms = now - 2_000;
+    row.provider_response_payload = r#"{"error":"rate limited"}"#.to_string();
     row.stream_chunks = Some(7);
     row.request_payload = r#"{"model":"m","api_key":"sk-live-1234567890abcdef","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/4AAQSkZJRg"}}]}]}"#
         .to_string();
@@ -267,9 +313,11 @@ fn detailed_payloads_correlation_ttft_roundtrip_and_prune() {
     }
     // Reopen: columns read back, secrets/images never stored.
     let mut store = Store::open_with_tz(&dir, Tz::fixed(0));
-    let events = store.get_all_events();
-    assert_eq!(events.len(), 1);
-    let event = &events[0];
+    assert_eq!(store.get_all_events().len(), 1);
+    let event = store
+        .get_detail_event(now, "gemini-3-flash")
+        .expect("detail row");
+    let event = &event;
     assert_eq!(event.correlation_id, "req-abc-1");
     assert_eq!(event.connection_id, "antigravity-abc123");
     assert_eq!(event.ttft_ms, Some(123));
@@ -278,13 +326,19 @@ fn detailed_payloads_correlation_ttft_roundtrip_and_prune() {
     assert!(!event.request_payload.contains("sk-live"));
     assert!(!event.request_payload.contains("/9j/"));
     assert!(event.response_payload.contains("hello"));
+    assert_eq!(event.attempt_index, 2);
+    assert_eq!(event.started_at_ms, now - 2_000);
+    assert!(event.provider_response_payload.contains("rate limited"));
     // Import path redacts + stores the same fields.
     let mut imported = event.clone();
     imported.id = 99;
     imported.request_payload = r#"{"token":"tok-1234567890"}"#.to_string();
     assert_eq!(store.import_events(vec![imported], false).unwrap(), 1);
-    let events = store.get_all_events();
-    let imported = events.iter().find(|e| e.id == 99).unwrap();
+    let imported = store
+        .get_detail_event(now, "gemini-3-flash")
+        .expect("imported detail row");
+    assert_eq!(imported.id, 99);
+    let imported = &imported;
     assert!(!imported.request_payload.contains("tok-1234567890"));
     assert_eq!(imported.correlation_id, "req-abc-1");
     // Detail pruning drops payloads, keeps ledger facts.
@@ -298,6 +352,11 @@ fn detailed_payloads_correlation_ttft_roundtrip_and_prune() {
     assert_eq!(events.len(), 2, "ledger kept");
     assert!(events.iter().all(|e| e.request_payload.is_empty()));
     assert!(events.iter().all(|e| e.response_payload.is_empty()));
+    assert!(
+        events
+            .iter()
+            .all(|e| e.provider_response_payload.is_empty())
+    );
     assert!(events.iter().all(|e| e.correlation_id == "req-abc-1"));
     assert!(
         events
@@ -413,6 +472,71 @@ fn count_cap_enforced_on_write_not_after_6h() {
         history[3..].iter().map(|e| e.id).collect::<Vec<_>>(),
         "newest rows survive"
     );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn in_flight_off_mode_registers_nothing_and_cap_bounds_leaks() {
+    let dir = temp_dir("obs-inflight-off");
+    write_config(&dir, &serde_json::json!({ "observabilityMode": "off" }));
+    let now = real_now_ms();
+    let mut store = Store::open_with_tz(&dir, Tz::fixed(0));
+    let flight = |ts: i64| InFlight {
+        timestamp: ts,
+        model: "m".to_string(),
+        ..InFlight::default()
+    };
+    // Zero-trace: no pending row, id 0 ends harmlessly.
+    assert_eq!(store.start_request(flight(now)), 0);
+    store.end_request(0);
+    assert_eq!(store.get_in_flight(now).len(), 0);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Leaked flights (never ended) stay bounded.
+    let dir = temp_dir("obs-inflight-cap");
+    let mut store = Store::open_with_tz(&dir, Tz::fixed(0));
+    for i in 0..1500 {
+        store.start_request(flight(now + i));
+    }
+    let live = store.get_in_flight(now + 1500);
+    assert_eq!(live.len(), 1000);
+    assert_eq!(live.first().unwrap().timestamp, now + 500, "oldest evicted");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bulk_reads_payload_free_detail_row_carries_stages() {
+    let dir = temp_dir("obs-payload-free-reads");
+    let mut store = Store::open_with_tz(&dir, Tz::fixed(0));
+    let now = real_now_ms();
+    let mut row = input("ok");
+    row.request_payload = "{\"messages\":[]}".to_string();
+    row.client_raw_request_payload = "{\"raw\":true}".to_string();
+    row.provider_request_payload = "{\"provider\":true}".to_string();
+    store.record(row, now);
+    // Stats/list/ring reads never carry payload stages.
+    for events in [store.get_all_events(), store.get_detail_events()] {
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].request_payload, "");
+        assert_eq!(events[0].client_raw_request_payload, "");
+        assert_eq!(events[0].provider_request_payload, "");
+        assert_eq!(events[0].input_tokens, 10, "counters intact");
+    }
+    assert!(
+        store.recent[0].request_payload.is_empty(),
+        "ring payload-free"
+    );
+    // The one opened detail row loads its stages.
+    let detail = store
+        .get_detail_event(now, "gemini-3-flash")
+        .expect("detail row");
+    assert_eq!(detail.request_payload, "{\"messages\":[]}");
+    assert_eq!(detail.client_raw_request_payload, "{\"raw\":true}");
+    assert_eq!(detail.provider_request_payload, "{\"provider\":true}");
+    assert!(store.get_detail_event(now, "nope").is_none());
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }

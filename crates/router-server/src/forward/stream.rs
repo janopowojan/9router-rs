@@ -33,9 +33,92 @@ use crate::{
 /// first-byte bound extended to the first frame (a
 /// thinking upstream that sends headers/keepalives but
 /// no frame fails over instead of holding the caller).
-/// The 120s wreq total timeout still bounds the whole
-/// stream, buffered parity.
+/// Live streams carry no wreq total timeout (a long
+/// generation past 120s was cut as "upstream ended");
+/// the producer idle/total bounds below govern instead.
+/// Buffered attempts keep the 120s total bound.
 pub(crate) const FIRST_FRAME_SECONDS: u64 = 20;
+/// Disable-fallback first-frame bound: with no other
+/// model/account to fail over to, ending a thinking
+/// upstream (`TokenHarbor`) at 20s only surfaces the
+/// failure — hold for the frame instead.
+pub(crate) const FIRST_FRAME_SECONDS_NO_FALLBACK: u64 = 120;
+
+/// First-frame deadline from dial for one attempt.
+#[must_use]
+pub(crate) fn first_frame_deadline(
+    dial_started: tokio::time::Instant,
+    disable_fallback: bool,
+) -> tokio::time::Instant {
+    dial_started
+        + std::time::Duration::from_secs(if disable_fallback {
+            FIRST_FRAME_SECONDS_NO_FALLBACK
+        } else {
+            FIRST_FRAME_SECONDS
+        })
+}
+
+/// Pre-response connect failures (DNS/TCP/TLS/proxy)
+/// retry on a fresh client this many extra times on
+/// the same model/account/endpoint before surfacing:
+/// one transient dial failure (mobile/VPN egress)
+/// must not end the request or trigger model fallback.
+/// Warp lanes rotate egress instead of same-egress
+/// retry. Post-headers/body failures never retry —
+/// the upstream may already be generating.
+pub(crate) const CONNECT_RETRIES: usize = 2;
+
+/// Backoff before connect retry `attempt` (0-based).
+#[must_use]
+pub(crate) fn connect_retry_delay(attempt: usize) -> std::time::Duration {
+    std::time::Duration::from_millis(if attempt == 0 { 200 } else { 600 })
+}
+
+/// Whether a wreq failure happened before any response
+/// (safe to redial the identical request).
+#[must_use]
+pub(crate) fn is_connect_failure(error: &wreq::Error) -> bool {
+    error.is_connect() || error.is_dns() || error.is_proxy_connect()
+}
+
+/// Transport failure label without the request URL
+/// (custom base URLs are operator-private): the kind
+/// the operator needs to tell DNS from TLS from proxy.
+#[must_use]
+pub(crate) fn transport_label(error: &wreq::Error) -> &'static str {
+    if error.is_dns() {
+        "dns"
+    } else if error.is_proxy_connect() {
+        "proxy connect"
+    } else if error.is_timeout() {
+        "timeout"
+    } else if error.is_connection_reset() {
+        "connection reset"
+    } else if error.is_connect() {
+        "connect"
+    } else {
+        "transport"
+    }
+}
+
+/// Full error chain for public-URL lanes (Zen): the
+/// top string alone ("client error (Connect)") hid
+/// whether DNS, TCP, TLS, or the proxy failed.
+#[must_use]
+pub(crate) fn error_chain(error: &wreq::Error) -> String {
+    use std::error::Error as _;
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !cause_text.is_empty() && !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
 /// Peek cap: buffered `peek_stream_error` scans 64KiB;
 /// a stream with no decisive frame inside the cap
 /// commits as-is (the buffered peek also gives up
@@ -56,7 +139,18 @@ const DRAIN_CAP_BYTES: usize = 32 * 1024 * 1024;
 /// stream past the total bound, ends with the lane
 /// terminal instead of holding client + permit forever.
 /// Keepalive chunks reset the idle bound.
-const PRODUCER_IDLE_SECONDS: u64 = 60;
+/// 180s: thinking pauses (`TokenHarbor`) past 60s were
+/// killed mid-stream despite client keepalives.
+const PRODUCER_IDLE_SECONDS: u64 = 180;
+/// SSE comment keepalive while the upstream stalls
+/// post-commit (`TokenHarbor` thinking pauses): without
+/// bytes the client's own idle timeout drops the
+/// connection and the leg records 499
+/// `client_disconnected` even though the upstream was
+/// still working. Comments are ignored by every SSE
+/// lane encoder/client; they do not reset the upstream
+/// idle bound above.
+const KEEPALIVE_SECONDS: u64 = 15;
 const PRODUCER_TOTAL_SECONDS: u64 = 1800;
 
 /// Upstream chunk stream, errors already flattened to a
@@ -83,13 +177,22 @@ pub(crate) struct LiveReply {
     pub(crate) body: ChunkStream,
     /// Fusion panel legs recorded with the final leg.
     pub(crate) extra_activity: Vec<ActivityLeg>,
+    /// This attempt's provider dial went through the
+    /// Warp egress (stamped at dispatch, `send_once`).
+    pub(crate) warp_routed: bool,
+    /// Exact provider request this attempt dialed.
+    pub(crate) provider_request_payload: String,
+    pub(crate) provider_request_headers: BTreeMap<String, String>,
+    /// Live raw-provider-response capture slot (filled
+    /// by the lane transform wrapper while streaming).
+    pub(crate) provider_capture: Option<crate::ProviderCapture>,
 }
 
 /// One attempt outcome: buffered whole-body (the
 /// historical shape every judge/failover leg consumes)
 /// or a committed live stream.
 pub(crate) enum SendOutcome {
-    Buffered(UpstreamReply),
+    Buffered(Box<UpstreamReply>),
     Live(Box<LiveReply>),
 }
 
@@ -101,7 +204,7 @@ impl SendOutcome {
     /// failure is the buffered 502, never a partial 200.
     pub(crate) async fn drain_buffered(self) -> Result<UpstreamReply, Box<ForwardError>> {
         match self {
-            Self::Buffered(reply) => Ok(reply),
+            Self::Buffered(reply) => Ok(*reply),
             Self::Live(live) => {
                 let LiveReply {
                     status,
@@ -113,6 +216,9 @@ impl SendOutcome {
                     connection_id,
                     mut body,
                     extra_activity,
+                    warp_routed,
+                    provider_request_payload,
+                    provider_request_headers,
                     ..
                 } = *live;
                 let mut collected = prefix;
@@ -127,6 +233,9 @@ impl SendOutcome {
                                 error.model = model_id;
                                 error.source = source;
                                 error.connection_id = connection_id;
+                                error.warp_routed = warp_routed;
+                                error.provider_request_payload = provider_request_payload;
+                                error.provider_request_headers = provider_request_headers;
                                 return Err(error);
                             }
                             collected.extend_from_slice(&chunk);
@@ -137,6 +246,9 @@ impl SendOutcome {
                             error.model = model_id;
                             error.source = source;
                             error.connection_id = connection_id;
+                            error.warp_routed = warp_routed;
+                            error.provider_request_payload = provider_request_payload;
+                            error.provider_request_headers = provider_request_headers;
                             return Err(error);
                         }
                         None => break,
@@ -153,7 +265,10 @@ impl SendOutcome {
                     responses_wire: false,
                     extra_activity,
                     guardrail_stream_block: false,
-                    warp_429_terminal: false,
+                    warp: crate::WarpMark::new(false, warp_routed),
+                    provider_request_payload,
+                    provider_request_headers,
+                    provider_response_payload: String::new(),
                 })
             }
         }
@@ -271,20 +386,29 @@ pub(crate) async fn peek_live_outcome(
             connection_id: connection_id.to_string(),
             body,
             extra_activity: Vec::new(),
+            warp_routed: false,
+            provider_request_payload: String::new(),
+            provider_request_headers: std::collections::BTreeMap::new(),
+            provider_capture: None,
         }))),
-        Peek::Buffered(body) | Peek::ErrorFrame(body) => Ok(SendOutcome::Buffered(UpstreamReply {
-            status,
-            content_type: Some("text/event-stream".to_string()),
-            headers,
-            body,
-            model_id: model_id.to_string(),
-            source: source.to_string(),
-            connection_id: connection_id.to_string(),
-            responses_wire: false,
-            extra_activity: Vec::new(),
-            guardrail_stream_block: false,
-            warp_429_terminal: false,
-        })),
+        Peek::Buffered(body) | Peek::ErrorFrame(body) => {
+            Ok(SendOutcome::Buffered(Box::new(UpstreamReply {
+                status,
+                content_type: Some("text/event-stream".to_string()),
+                headers,
+                body,
+                model_id: model_id.to_string(),
+                source: source.to_string(),
+                connection_id: connection_id.to_string(),
+                responses_wire: false,
+                extra_activity: Vec::new(),
+                guardrail_stream_block: false,
+                warp: crate::WarpMark::new(false, false),
+                provider_request_payload: String::new(),
+                provider_request_headers: std::collections::BTreeMap::new(),
+                provider_response_payload: String::new(),
+            })))
+        }
         Peek::Failed(message) => Err(message),
     }
 }
@@ -373,6 +497,30 @@ pub(crate) fn transform_stream(
         transform,
         pending: std::collections::VecDeque::new(),
         done: false,
+    })
+}
+
+/// Wrap a raw upstream stream so every chunk is also
+/// recorded into the provider capture slot (raw
+/// provider JSON/SSE before lane decoding).
+pub(crate) fn capture_stream(body: ChunkStream, capture: crate::ProviderCapture) -> ChunkStream {
+    struct Captured {
+        inner: ChunkStream,
+        capture: crate::ProviderCapture,
+    }
+    impl Stream for Captured {
+        type Item = Result<bytes::Bytes, String>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let item = self.inner.as_mut().poll_next(cx);
+            if let Poll::Ready(Some(Ok(chunk))) = &item {
+                crate::capture_provider_response(&self.capture, chunk);
+            }
+            item
+        }
+    }
+    Box::pin(Captured {
+        inner: body,
+        capture,
     })
 }
 
@@ -591,6 +739,10 @@ pub(crate) struct LiveOutcome {
     /// Client-bound bytes accumulated up to the store's
     /// payload bound (the store redacts/truncates).
     pub(crate) response_payload: String,
+    /// Provider-stage bytes: raw upstream capture when
+    /// the lane recorded it, else the normalized chat
+    /// SSE fed into the outbound pipeline.
+    pub(crate) provider_response_payload: String,
 }
 
 /// One outbound-pipeline step: bytes to send now and
@@ -733,7 +885,13 @@ pub(crate) fn spawn_live(
     let status = live.status;
     let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
     tokio::spawn(async move {
-        let outcome = produce(live, pipeline, &tx).await;
+        let outcome = produce(
+            live,
+            pipeline,
+            &tx,
+            std::time::Duration::from_secs(KEEPALIVE_SECONDS),
+        )
+        .await;
         drop(tx);
         on_complete(outcome);
     });
@@ -759,7 +917,9 @@ async fn send_pieces(
 /// log; the activity store redacts and truncates to
 /// its payload cap, so a little headroom is enough.
 fn capture_payload(payload: &mut String, bytes: &[u8]) {
-    const CAP: usize = 40_000;
+    // Full out: above the store's 1 Mi bound so its
+    // truncation marker stays truthful.
+    const CAP: usize = 1_100_000;
     if payload.len() < CAP {
         let take = (CAP - payload.len()).min(bytes.len());
         // Never split a multi-byte char at the cap: a
@@ -780,9 +940,21 @@ struct ProduceState {
     scan: FrameScan,
     stream_chunks: i64,
     response_payload: String,
+    provider_response_payload: String,
+    provider_capture: Option<crate::ProviderCapture>,
 }
 
 impl ProduceState {
+    /// Client gone: 499 mid-generation, but ok once the
+    /// finish/[DONE] chunk was queued to it (generation
+    /// complete; only usage/[DONE]/EOF could follow).
+    fn disconnect(self, terminal_sent: bool, blocked: bool) -> LiveOutcome {
+        self.outcome(
+            (!terminal_sent || blocked).then_some((499, "client_disconnected")),
+            blocked,
+        )
+    }
+
     fn outcome(self, error: Option<(i64, &'static str)>, guardrail_block: bool) -> LiveOutcome {
         LiveOutcome {
             usage: self.scan.usage,
@@ -791,29 +963,105 @@ impl ProduceState {
             guardrail_block,
             stream_chunks: self.stream_chunks,
             response_payload: self.response_payload,
+            provider_response_payload: self
+                .provider_capture
+                .as_ref()
+                .and_then(|slot| slot.lock().ok().map(|guard| guard.response.clone()))
+                .filter(|raw| !raw.is_empty())
+                .unwrap_or(self.provider_response_payload),
         }
     }
+}
+
+enum WaitChunk {
+    Chunk(Option<Result<bytes::Bytes, String>>),
+    Disconnected,
+    Timeout,
+}
+
+/// Wait for the next upstream chunk, emitting SSE
+/// comment keepalives so a thinking stall (Harbor)
+/// does not trip the client idle timeout into a 499
+/// `client_disconnected`. Keepalives do not extend
+/// the upstream idle/total deadline.
+async fn wait_chunk(
+    body: &mut ChunkStream,
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    deadline: tokio::time::Instant,
+    keepalive: std::time::Duration,
+) -> WaitChunk {
+    loop {
+        tokio::select! {
+            () = tx.closed() => return WaitChunk::Disconnected,
+            () = tokio::time::sleep_until(deadline) => {
+                return WaitChunk::Timeout;
+            }
+            () = tokio::time::sleep(keepalive) => {
+                if send_pieces(tx, b": keepalive\n\n").await.is_err() {
+                    return WaitChunk::Disconnected;
+                }
+            }
+            chunk = next_chunk(body) => {
+                return WaitChunk::Chunk(chunk);
+            }
+        }
+    }
+}
+
+/// Flush the pipeline terminal to the client
+/// (best-effort: it may already have closed on
+/// [DONE]) and build the completion outcome.
+async fn finish_outcome(
+    mut state: ProduceState,
+    pipeline: &mut Box<dyn LivePipeline>,
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    truncated: bool,
+) -> LiveOutcome {
+    state.scan.finish();
+    let out = pipeline.finish();
+    capture_payload(&mut state.response_payload, &out.bytes);
+    if !out.bytes.is_empty() {
+        let _ = send_pieces(tx, &out.bytes).await;
+    }
+    state.outcome(
+        if out.blocked {
+            Some((451, "guardrail_blocked"))
+        } else if truncated {
+            Some((502, "stream_truncated"))
+        } else {
+            None
+        },
+        out.blocked,
+    )
 }
 
 async fn produce(
     live: LiveReply,
     mut pipeline: Box<dyn LivePipeline>,
     tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    keepalive: std::time::Duration,
 ) -> LiveOutcome {
     let LiveReply {
         prefix,
         prefix_out,
         prefix_pipelined,
         mut body,
+        provider_capture,
         ..
     } = live;
-    let mut state = ProduceState::default();
+    let mut state = ProduceState {
+        provider_capture,
+        ..ProduceState::default()
+    };
     // Prefix first, through the pipeline (the commit
     // stage may already have fed it; then it arrives
     // as pre-pipelined bytes with an empty prefix —
     // see `commit_live`).
     let mut first = true;
     let mut first_chunk = true;
+    // Finish/[DONE] chunk queued to the client (see
+    // `ProduceState::disconnect`).
+    let mut terminal_sent = false;
     let mut pending_prefix = prefix;
     let total_deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(PRODUCER_TOTAL_SECONDS);
@@ -824,18 +1072,21 @@ async fn produce(
             first = false;
             Some(Ok(bytes::Bytes::from(std::mem::take(&mut pending_prefix))))
         } else {
-            tokio::select! {
-                () = tx.closed() => {
-                    return state.outcome(Some((499, "client_disconnected")), false);
-                }
-                () = tokio::time::sleep_until(idle_deadline.min(total_deadline)) => {
+            match wait_chunk(&mut body, tx, idle_deadline.min(total_deadline), keepalive).await {
+                WaitChunk::Chunk(chunk) => chunk,
+                WaitChunk::Disconnected => return state.disconnect(terminal_sent, false),
+                WaitChunk::Timeout => {
+                    if terminal_sent {
+                        // Answer already delivered; the
+                        // upstream just never closed.
+                        return finish_outcome(state, &mut pipeline, tx, false).await;
+                    }
                     state.scan.finish();
                     let terminal = pipeline.fail("upstream stream timeout");
                     capture_payload(&mut state.response_payload, &terminal);
                     let _ = send_pieces(tx, &terminal).await;
                     return state.outcome(Some((502, "stream_timeout")), false);
                 }
-                chunk = next_chunk(&mut body) => chunk,
             }
         };
         idle_deadline =
@@ -848,6 +1099,7 @@ async fn produce(
                 if !chunk.is_empty() || (first_chunk && !prefix_out.is_empty()) {
                     state.stream_chunks += 1;
                 }
+                capture_payload(&mut state.provider_response_payload, &chunk);
                 state.scan.feed(&chunk);
                 let out = if first_chunk && prefix_pipelined {
                     PipelineOut {
@@ -859,15 +1111,31 @@ async fn produce(
                 };
                 capture_payload(&mut state.response_payload, &out.bytes);
                 if !out.bytes.is_empty() && send_pieces(tx, &out.bytes).await.is_err() {
-                    return state.outcome(Some((499, "client_disconnected")), out.blocked);
+                    return state.disconnect(terminal_sent, out.blocked);
                 }
                 first_chunk = false;
                 if out.blocked {
                     state.scan.finish();
                     return state.outcome(Some((451, "guardrail_blocked")), true);
                 }
+                if !out.bytes.is_empty()
+                    && (state.scan.saw_done || !state.scan.finish_reason.is_empty())
+                {
+                    terminal_sent = true;
+                }
+                if state.scan.saw_done {
+                    // [DONE] is terminal: flush the lane
+                    // terminal and complete now. Waiting
+                    // for upstream EOF raced the client
+                    // closing on [DONE] (Harbor holds the
+                    // socket past it) into a false 499.
+                    return finish_outcome(state, &mut pipeline, tx, false).await;
+                }
             }
             Some(Err(_)) => {
+                if terminal_sent {
+                    return finish_outcome(state, &mut pipeline, tx, false).await;
+                }
                 // Committed: no failover is possible, so
                 // the client gets the lane terminal
                 // instead of a silent cut.
@@ -879,15 +1147,16 @@ async fn produce(
             }
             None => {
                 state.scan.finish();
-                let out = pipeline.finish();
-                capture_payload(&mut state.response_payload, &out.bytes);
-                if !out.bytes.is_empty() {
-                    let _ = send_pieces(tx, &out.bytes).await;
-                }
-                return state.outcome(
-                    out.blocked.then_some((451, "guardrail_blocked")),
-                    out.blocked,
-                );
+                // EOF with no [DONE] and no finish_reason
+                // is a truncated upstream stream, not a
+                // clean end: the pipeline still appends
+                // the lane terminal for the client, but
+                // the record names the truncation instead
+                // of logging ok.
+                let truncated = !state.scan.saw_done
+                    && state.scan.finish_reason.is_empty()
+                    && state.stream_chunks > 0;
+                return finish_outcome(state, &mut pipeline, tx, truncated).await;
             }
         }
     }
@@ -1085,7 +1354,11 @@ mod tests {
             connection_id: String::new(),
             body: chunk_stream(chunks),
             extra_activity: Vec::new(),
+            warp_routed: false,
+            provider_request_payload: String::new(),
+            provider_request_headers: BTreeMap::new(),
             prefix_out: Vec::new(),
+            provider_capture: None,
             prefix_pipelined: false,
         }
     }
@@ -1116,6 +1389,43 @@ mod tests {
         assert_eq!(outcome.finish_reason, "stop");
         let usage = outcome.usage.expect("usage");
         assert_eq!((usage.input, usage.output), (3, 2));
+    }
+
+    #[tokio::test]
+    async fn producer_eof_without_done_or_finish_records_truncated() {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let mut response = spawn_live(
+            live_reply(vec![Ok(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"cut\"}}]}\n\n".as_slice(),
+            )]),
+            Box::new(ChatPipeline::default()),
+            move |outcome| {
+                let _ = done_tx.send(outcome);
+            },
+        );
+        let mut body = Vec::new();
+        while let Some(item) =
+            std::future::poll_fn(|cx| Pin::new(&mut response.body).poll_next(cx)).await
+        {
+            body.extend_from_slice(&item.expect("chunk"));
+        }
+        assert!(String::from_utf8_lossy(&body).ends_with("data: [DONE]\n\n"));
+        let outcome = done_rx.await.expect("completion");
+        assert_eq!(outcome.error, Some((502, "stream_truncated")));
+    }
+
+    #[test]
+    fn first_frame_deadline_holds_longer_without_fallback() {
+        let dial = tokio::time::Instant::now();
+        assert_eq!(
+            first_frame_deadline(dial, false) - dial,
+            std::time::Duration::from_secs(FIRST_FRAME_SECONDS)
+        );
+        assert_eq!(
+            first_frame_deadline(dial, true) - dial,
+            std::time::Duration::from_secs(FIRST_FRAME_SECONDS_NO_FALLBACK)
+        );
+        assert!(connect_retry_delay(0) < connect_retry_delay(1));
     }
 
     #[tokio::test]
@@ -1155,6 +1465,135 @@ mod tests {
             .await
             .expect("producer must stop on disconnect")
             .expect("completion");
+        assert_eq!(outcome.error, Some((499, "client_disconnected")));
+    }
+
+    /// Upstream that yields its chunks, then holds the
+    /// socket open forever (Harbor past [DONE]).
+    struct ThenStall(std::collections::VecDeque<&'static [u8]>);
+
+    impl Stream for ThenStall {
+        type Item = Result<bytes::Bytes, String>;
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.0.pop_front() {
+                Some(chunk) => Poll::Ready(Some(Ok(bytes::Bytes::from_static(chunk)))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn producer_done_completes_without_upstream_eof() {
+        // Harbor: finish + usage + [DONE], then the
+        // socket stays open. The producer must flush
+        // and complete ok, not wait for EOF while the
+        // client closes on [DONE] (499 race).
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let mut live = live_reply(vec![]);
+        live.body = Box::pin(ThenStall(
+            [
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n".as_slice(),
+                b"data: [DONE]\n\n".as_slice(),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let mut response = spawn_live(live, Box::new(ChatPipeline::default()), move |outcome| {
+            let _ = done_tx.send(outcome);
+        });
+        let mut body = Vec::new();
+        loop {
+            let item = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                std::future::poll_fn(|cx| Pin::new(&mut response.body).poll_next(cx)),
+            )
+            .await
+            .expect("body must end after [DONE], not wait for upstream EOF");
+            match item {
+                Some(item) => body.extend_from_slice(&item.expect("chunk")),
+                None => break,
+            }
+        }
+        assert!(String::from_utf8_lossy(&body).ends_with("data: [DONE]\n\n"));
+        let outcome = done_rx.await.expect("completion");
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.finish_reason, "stop");
+        assert!(outcome.usage.is_some());
+    }
+
+    #[tokio::test]
+    async fn producer_disconnect_after_finish_records_ok() {
+        // Finish delivered, upstream stalls before
+        // [DONE]/EOF, client closes: completed
+        // request, not 499 client_disconnected.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let mut live = live_reply(vec![]);
+        live.body = Box::pin(ThenStall(
+            [b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".as_slice()]
+                .into_iter()
+                .collect(),
+        ));
+        let mut response = spawn_live(live, Box::new(ChatPipeline::default()), move |outcome| {
+            let _ = done_tx.send(outcome);
+        });
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("finish_reason") {
+            let item = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                std::future::poll_fn(|cx| Pin::new(&mut response.body).poll_next(cx)),
+            )
+            .await
+            .expect("finish frame")
+            .expect("channel open")
+            .expect("chunk");
+            seen.extend_from_slice(&item);
+        }
+        drop(response);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .expect("producer must stop on disconnect")
+            .expect("completion");
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.finish_reason, "stop");
+    }
+
+    #[tokio::test]
+    async fn producer_keepalive_during_upstream_stall() {
+        // Harbor thinking stall post-commit: keepalive
+        // comments reach the client instead of silence
+        // until its idle timeout (499). Direct produce
+        // with a short keepalive; drop ends it.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
+        let mut live = live_reply(vec![]);
+        live.body = Box::pin(Stall);
+        let task = tokio::spawn(async move {
+            produce(
+                live,
+                Box::new(ChatPipeline::default()),
+                &tx,
+                std::time::Duration::from_millis(30),
+            )
+            .await
+        });
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("keepalive within bound")
+                .expect("channel open")
+                .expect("chunk");
+            seen.extend_from_slice(&item);
+        }
+        assert!(
+            String::from_utf8_lossy(&seen).contains(": keepalive"),
+            "{}",
+            String::from_utf8_lossy(&seen)
+        );
+        drop(rx);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("producer stops")
+            .expect("join");
         assert_eq!(outcome.error, Some((499, "client_disconnected")));
     }
 

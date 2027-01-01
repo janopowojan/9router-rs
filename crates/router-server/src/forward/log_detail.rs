@@ -26,6 +26,11 @@ pub(crate) struct LogDetail {
     /// Parsed client body serialized; the store redacts
     /// (secret keys, inline images) and bounds it.
     pub(crate) request_payload: String,
+    /// Exact caller JSON before guardrail masking,
+    /// dialect translation, or context trim
+    /// (`OmniRoute` `clientRawRequest`), bounded here and
+    /// redacted by the store. Empty on internal lanes.
+    pub(crate) client_raw_request_payload: String,
 }
 
 /// Generated correlation id when the caller sent none:
@@ -116,7 +121,17 @@ fn thinking_of(body: &TtValue) -> String {
 const MAX_HEADERS: usize = 32;
 const MAX_HEADER_VALUE_CHARS: usize = 512;
 const MAX_LABEL_CHARS: usize = 64;
-const MAX_PAYLOAD_CHARS: usize = 40_000;
+/// Above the store's 1 Mi bound so the store's
+/// truncation marker (not a silent ingress cut)
+/// marks an over-bound payload.
+const MAX_PAYLOAD_CHARS: usize = 1_100_000;
+
+/// Bounded copy of the exact caller body for the
+/// raw-client stage; routes snapshot this before any
+/// guardrail/translation stage rewrites the body.
+pub(crate) fn bounded_raw_capture(text: &str) -> String {
+    bounded(text.to_string(), MAX_PAYLOAD_CHARS)
+}
 
 fn bounded(text: String, max_chars: usize) -> String {
     if text.chars().count() > max_chars {
@@ -138,6 +153,15 @@ impl LogDetail {
         parsed: &TtValue,
         mode: &str,
     ) -> Self {
+        Self::capture_gated_raw(caller_headers, parsed, mode, "")
+    }
+
+    pub(crate) fn capture_gated_raw(
+        caller_headers: &CallerHeaders,
+        parsed: &TtValue,
+        mode: &str,
+        raw_client_request: &str,
+    ) -> Self {
         if mode == "off" {
             let mut correlation_headers: BTreeMap<String, String> = BTreeMap::new();
             for (name, value) in caller_headers.iter() {
@@ -153,7 +177,9 @@ impl LogDetail {
                 ..Self::default()
             };
         }
-        Self::capture(caller_headers, parsed)
+        let mut detail = Self::capture(caller_headers, parsed);
+        detail.client_raw_request_payload = bounded_raw_capture(raw_client_request);
+        detail
     }
 
     /// Capture from the caller headers + parsed body.
@@ -184,6 +210,7 @@ impl LogDetail {
             request_headers,
             correlation_id,
             request_payload: bounded(parsed.to_json_string(), MAX_PAYLOAD_CHARS),
+            client_raw_request_payload: String::new(),
         }
     }
 }

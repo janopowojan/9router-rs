@@ -554,6 +554,133 @@ pub fn retry_after_ms(retry_after: &str, retry_after_ms_header: &str, msg: &str)
     None
 }
 
+/// Exact per-IP usage reset from a 429 response, as a
+/// unix instant: `Retry-After` / `Retry-After-Ms` /
+/// message wait (Zen sends seconds to its UTC-midnight
+/// reset; Kilo sends seconds to its per-IP hourly
+/// reset), rate-limit reset headers, or body reset
+/// fields (`retry_after`, `resets_at`, `reset_at`,
+/// epoch s/ms or RFC3339). `None` = upstream gave no
+/// exact reset; caller falls back to the provider
+/// window, never a shared day countdown for Kilo.
+#[must_use]
+pub fn warp_429_reset_unix(
+    now: i64,
+    resp_headers: &BTreeMap<String, String>,
+    resp_body: &[u8],
+) -> Option<i64> {
+    let sane = |reset: i64| (reset > now && reset <= now + 31 * 86_400).then_some(reset);
+    // Absolute reset headers (epoch s or ms).
+    for name in [
+        "x-ratelimit-reset",
+        "ratelimit-reset",
+        "x-rate-limit-reset",
+        "x-ratelimit-reset-requests",
+    ] {
+        if let Some(raw) = resp_headers.get(name)
+            && let Ok(value) = raw.trim().parse::<f64>()
+            && value > 0.0
+        {
+            let epoch = if value > 10_000_000_000.0 {
+                value / 1000.0
+            } else {
+                value
+            };
+            if let Some(reset) = sane(saturating_int64(epoch)) {
+                return Some(reset);
+            }
+        }
+    }
+    // Body reset fields, nested under `error` or top.
+    if let Ok(body) = Value::parse_bytes(resp_body) {
+        for holder in [Some(&body), obj_get(&body, "error")] {
+            let Some(holder) = holder else { continue };
+            for field in ["resets_at", "reset_at", "resetAt", "resetsAt"] {
+                match obj_get(holder, field) {
+                    Some(Value::Number(_)) => {
+                        if let Some(value) = obj_get(holder, field).and_then(Value::as_f64) {
+                            let epoch = if value > 10_000_000_000.0 {
+                                value / 1000.0
+                            } else {
+                                value
+                            };
+                            if let Some(reset) = sane(saturating_int64(epoch)) {
+                                return Some(reset);
+                            }
+                        }
+                    }
+                    Some(Value::String(text)) => {
+                        if let Some(reset) = parse_rfc3339_unix(text).and_then(sane) {
+                            return Some(reset);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for field in ["retry_after", "retryAfter", "retry_after_seconds"] {
+                if let Some(secs) = obj_get(holder, field).and_then(Value::as_f64)
+                    && secs > 0.0
+                    && let Some(reset) = sane(now + saturating_int64(secs.ceil()))
+                {
+                    return Some(reset);
+                }
+            }
+        }
+    }
+    // Relative wait headers / message.
+    let body = String::from_utf8_lossy(resp_body).to_lowercase();
+    let wait_ms = retry_after_ms(
+        resp_headers.get("retry-after").map_or("", String::as_str),
+        resp_headers
+            .get("retry-after-ms")
+            .map_or("", String::as_str),
+        &body,
+    )?;
+    sane(now + (wait_ms + 999) / 1000)
+}
+
+/// RFC3339 (`2027-01-01T00:00:00Z`, optional fraction /
+/// offset) to unix seconds; `None` on any other shape.
+fn parse_rfc3339_unix(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (date, rest) = text.split_once('T')?;
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time, offset_secs) = if let Some(time) = rest.strip_suffix('Z') {
+        (time, 0i64)
+    } else if let Some(at) = rest.rfind(['+', '-']) {
+        let (time, offset) = rest.split_at(at);
+        let sign = if offset.starts_with('-') { -1 } else { 1 };
+        let mut digits = offset[1..].split(':');
+        let hours: i64 = digits.next()?.parse().ok()?;
+        let minutes: i64 = digits.next().unwrap_or("0").parse().ok()?;
+        (time, sign * (hours * 3600 + minutes * 60))
+    } else {
+        (rest, 0)
+    };
+    let mut clock = time.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: f64 = clock.next().unwrap_or("0").parse().ok()?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0.0..60.0).contains(&second) {
+        return None;
+    }
+    // Days from civil (Howard Hinnant), proleptic Gregorian.
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted.rem_euclid(400);
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + saturating_int64(second) - offset_secs)
+}
+
 /// Client-facing error mapping for a forward failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientError {
@@ -756,20 +883,25 @@ pub struct ZenOutcome {
 }
 
 /// Outbound gate-shape self-check before any 429 rotation: the
-/// transformed body must carry forced streaming, the `<env>` system
-/// block, and at least the read+shell allowlisted fingerprint
-/// tools. A shape-invalid 429 is our bug, not a burned session —
+/// transformed body must carry forced streaming and at least the
+/// read+shell allowlisted fingerprint tools; the chat wire also
+/// carries the `<env>` system block (the responses transform
+/// never injects it — bansos parity — so requiring it there
+/// classified every responses-wire 429 shape-invalid and no
+/// rotation/hop ever fired, playground included). A
+/// shape-invalid 429 is our bug, not a burned session —
 /// rotating identity cannot fix it and only churns.
 #[must_use]
-pub fn gate_shape_ok(transformed: &Value) -> bool {
+pub fn gate_shape_ok(transformed: &Value, responses_wire: bool) -> bool {
     if obj_get(transformed, "stream") != Some(&Value::Bool(true)) {
         return false;
     }
     let Some(Value::Array(messages)) = obj_get(transformed, "messages") else {
         return false;
     };
-    let has_env = messages.iter().any(|m| {
-        obj_get(m, "role") == Some(&Value::from("system"))
+    let has_env = responses_wire
+        || messages.iter().any(|m| {
+            obj_get(m, "role") == Some(&Value::from("system"))
             && match obj_get(m, "content") {
                 Some(Value::String(s)) => s.contains("</env>"),
                 Some(Value::Array(parts)) => parts.iter().any(|part| {
@@ -777,7 +909,7 @@ pub fn gate_shape_ok(transformed: &Value) -> bool {
                 }),
                 _ => false,
             }
-    });
+        });
     if !has_env {
         return false;
     }
@@ -854,6 +986,99 @@ pub fn rotation_decision(
     }
 }
 
+/// Warp-hop decision for a 429: whether the egress is
+/// quota-burnt, merely worth leaving, or the 429 must
+/// surface untouched. Identity rotation (above) and
+/// egress rotation are different remedies: a daily /
+/// quota 429 is per-egress-/64, so hopping escapes it
+/// and the /64 burns until UTC reset; a session-shaped
+/// or transient-overload 429 says nothing about the
+/// egress quota, so hopping (fresh identity per epoch)
+/// may help but burning the /64 for the day only
+/// shrinks the pool; a shape-invalid 429 is our own
+/// outbound bug and `x-should-retry: false` is the
+/// upstream saying stop — neither burns nor hops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Warp429Decision {
+    /// Quota-shaped: burn the egress, hop.
+    BurnHop,
+    /// Hop to a fresh egress/identity, do not burn.
+    HopNoBurn(&'static str),
+    /// Surface the 429; no burn, no hop.
+    Surface(&'static str),
+}
+
+/// Classify a Zen/Kilo 429 for Warp reactive hops.
+/// `shape_ok` is the outbound gate-shape self-check
+/// (Kilo passes `true`: no gate shape to validate).
+#[must_use]
+pub fn warp_429_decision(
+    shape_ok: bool,
+    resp_headers: &BTreeMap<String, String>,
+    resp_body: &[u8],
+) -> Warp429Decision {
+    if !shape_ok {
+        return Warp429Decision::Surface("shape-invalid");
+    }
+    if resp_headers.get("x-should-retry").map(String::as_str) == Some("false") {
+        return Warp429Decision::Surface("x-should-retry-false");
+    }
+    let body = String::from_utf8_lossy(resp_body).to_lowercase();
+    // Hard quota markers first; generic "rate limit"
+    // after the session check, because a session-shaped
+    // body ("session rate limited") contains it too and
+    // must not burn the egress for an identity limit.
+    let quota_shaped = [
+        "daily",
+        "quota",
+        "limit reached",
+        "free limit",
+        "free tier",
+        "exhausted",
+    ]
+    .iter()
+    .any(|word| body.contains(word));
+    if quota_shaped {
+        return Warp429Decision::BurnHop;
+    }
+    if ["session", "identity", "fingerprint"]
+        .iter()
+        .any(|word| body.contains(word))
+    {
+        return Warp429Decision::HopNoBurn("session-shaped");
+    }
+    if ["rate limit", "rate_limit", "too many requests"]
+        .iter()
+        .any(|word| body.contains(word))
+    {
+        return Warp429Decision::BurnHop;
+    }
+    if ["overload", "capacity", "temporarily", "try again"]
+        .iter()
+        .any(|word| body.contains(word))
+    {
+        return Warp429Decision::HopNoBurn("transient");
+    }
+    let wait = retry_after_ms(
+        resp_headers.get("retry-after").map_or("", String::as_str),
+        resp_headers
+            .get("retry-after-ms")
+            .map_or("", String::as_str),
+        &body,
+    );
+    // A long wait is a quota window on this egress;
+    // a short one is pacing, not a day-long burn.
+    if wait.is_some_and(|ms| ms > 3_600_000) {
+        return Warp429Decision::BurnHop;
+    }
+    if wait.is_some() {
+        return Warp429Decision::HopNoBurn("retry-after-short");
+    }
+    // Unlabelled Zen/Kilo free-lane 429: quota-shaped
+    // in practice (uniform gate response).
+    Warp429Decision::BurnHop
+}
+
 /// One recorded Zen attempt: endpoint, plan and lane flags.
 pub struct ZenAttempt<'a> {
     pub url: &'a str,
@@ -904,7 +1129,7 @@ where
         send(url.to_string(), headers.clone(), plan.outbound.clone()).await?;
     let mut headers = headers;
     let mut rotations = 0;
-    let shape_ok = gate_shape_ok(&plan.transformed);
+    let shape_ok = gate_shape_ok(&plan.transformed, plan.responses_wire);
     while status == 429 && free_auth && !rotation_disabled {
         let wait_ms = match rotation_decision(shape_ok, rotations, &resp_headers, &resp_body) {
             RotationDecision::Rotate { wait_ms } => wait_ms,
@@ -1089,6 +1314,44 @@ mod tests {
     }
 
     #[test]
+    fn warp_429_exact_reset_per_ip() {
+        let now = 1_798_480_000;
+        // Zen: Retry-After counts to its UTC-midnight reset.
+        let zen = BTreeMap::from([("retry-after".to_string(), "18912".to_string())]);
+        assert_eq!(warp_429_reset_unix(now, &zen, b"{}"), Some(now + 18_912));
+        // Kilo: Retry-After counts to its hourly per-IP reset.
+        let kilo = BTreeMap::from([("retry-after".to_string(), "1234".to_string())]);
+        assert_eq!(warp_429_reset_unix(now, &kilo, b"{}"), Some(now + 1_234));
+        // Body absolute reset wins over a relative hint.
+        let body = format!(
+            r#"{{"error":{{"resets_at":{},"retry_after":60}}}}"#,
+            now + 7_200
+        );
+        assert_eq!(
+            warp_429_reset_unix(now, &zen, body.as_bytes()),
+            Some(now + 7_200)
+        );
+        // RFC3339 + epoch-ms header forms.
+        let rfc = br#"{"error":{"reset_at":"2027-01-01T00:00:00Z"}}"#;
+        assert_eq!(
+            warp_429_reset_unix(now, &BTreeMap::new(), rfc),
+            Some(1_798_761_600)
+        );
+        let header = BTreeMap::from([(
+            "x-ratelimit-reset".to_string(),
+            ((now + 900) * 1000).to_string(),
+        )]);
+        assert_eq!(warp_429_reset_unix(now, &header, b"{}"), Some(now + 900));
+        // No exact signal / stale reset: caller window fallback.
+        assert_eq!(
+            warp_429_reset_unix(now, &BTreeMap::new(), b"rate limit"),
+            None
+        );
+        let stale = BTreeMap::from([("retry-after".to_string(), "0".to_string())]);
+        assert_eq!(warp_429_reset_unix(now, &stale, b"{}"), None);
+    }
+
+    #[test]
     fn provider_auth_becomes_retryable_503() {
         let error = client_error(401, "", "no", 0);
         assert_eq!(error.status, 503);
@@ -1164,8 +1427,56 @@ mod tests {
             parse_request_body(r#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#)
                 .expect("parse");
         let plan = attempt_plan(&body, "m1", "chat", 0, false, "ses_1");
-        assert!(gate_shape_ok(&plan.transformed));
-        assert!(!gate_shape_ok(&body));
+        assert!(gate_shape_ok(&plan.transformed, false));
+        assert!(!gate_shape_ok(&body, false));
+        // Responses wire: no <env> injection (bansos parity),
+        // shape must still pass or 429s never rotate/hop.
+        let plan = attempt_plan(&body, "m1", "responses", 0, false, "ses_1");
+        assert!(gate_shape_ok(&plan.transformed, true));
+    }
+
+    #[test]
+    fn warp_429_classification() {
+        let none = BTreeMap::new();
+        // Quota/daily burns + hops (per-/64 window).
+        assert_eq!(
+            warp_429_decision(true, &none, b"daily limit reached"),
+            Warp429Decision::BurnHop
+        );
+        assert_eq!(
+            warp_429_decision(true, &none, b"rate limit exceeded"),
+            Warp429Decision::BurnHop
+        );
+        // Session/transient hops without burning the /64.
+        assert_eq!(
+            warp_429_decision(true, &none, b"session rate limited"),
+            Warp429Decision::HopNoBurn("session-shaped")
+        );
+        assert_eq!(
+            warp_429_decision(true, &none, b"model overloaded, try again"),
+            Warp429Decision::HopNoBurn("transient")
+        );
+        // Shape-invalid / upstream no-retry surfaces.
+        assert_eq!(
+            warp_429_decision(false, &none, b"daily limit reached"),
+            Warp429Decision::Surface("shape-invalid")
+        );
+        let no = BTreeMap::from([("x-should-retry".to_string(), "false".to_string())]);
+        assert_eq!(
+            warp_429_decision(true, &no, b"daily limit reached"),
+            Warp429Decision::Surface("x-should-retry-false")
+        );
+        // Long Retry-After = quota window; short = pacing.
+        let long = BTreeMap::from([("retry-after".to_string(), "7200".to_string())]);
+        assert_eq!(
+            warp_429_decision(true, &long, b"slow down"),
+            Warp429Decision::BurnHop
+        );
+        let short = BTreeMap::from([("retry-after".to_string(), "30".to_string())]);
+        assert_eq!(
+            warp_429_decision(true, &short, b"slow down"),
+            Warp429Decision::HopNoBurn("retry-after-short")
+        );
     }
 
     #[test]

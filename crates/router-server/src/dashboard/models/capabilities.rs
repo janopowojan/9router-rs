@@ -187,8 +187,12 @@ pub(super) fn synced_overlay(model: &ModelDef, synced: &SyncedPricing) -> (CapsF
 }
 
 /// One resolved caps view: listing -> models.dev overlay
-/// -> manual custom row -> per-model override. Manual
-/// wins over listing/synced; override wins over all.
+/// -> manual custom row -> per-model override. A valid
+/// manual declaration wins over listing/synced; a
+/// contradictory imported snapshot (max output above its
+/// context window — the edit modal refuses to save that)
+/// does not, so the synced listing heals it. Override
+/// wins over all.
 /// Every surface (caps, /v1/models, inventory, meta)
 /// resolves through here so they cannot disagree.
 #[derive(Clone, Debug)]
@@ -231,9 +235,23 @@ impl ResolvedCaps {
         };
         self.flags = self.flags.with(flag, value);
     }
-    fn apply_object(&mut self, caps: &Map<String, Value>, limits: Option<&Map<String, Value>>) {
+    fn apply_object(
+        &mut self,
+        caps: &Map<String, Value>,
+        limits: Option<&Map<String, Value>>,
+        manual: bool,
+    ) {
         for field in ["vision", "search", "reasoning", "tools", "free"] {
             if let Some(value) = caps.get(field).and_then(Value::as_bool) {
+                // A manual row's imported caps snapshot only
+                // turns flags on (Go mergeDeclaredCaps is
+                // additive): a stale `vision: false` baked at
+                // import must not erase listing recognition.
+                // Tools stays explicit — declaring no tools
+                // for an endpoint is a real operator pin.
+                if manual && field != "tools" && !value {
+                    continue;
+                }
                 self.set(field, value);
             }
         }
@@ -243,7 +261,11 @@ impl ResolvedCaps {
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect();
-            if !levels.is_empty() {
+            // A baked generic ladder is not a declaration:
+            // exact listing efforts outrank it.
+            let generic =
+                levels.iter().map(String::as_str).collect::<Vec<_>>() == REASONING_LEVELS.to_vec();
+            if !(levels.is_empty() || (manual && generic && !self.efforts.is_empty())) {
                 self.efforts = levels;
             }
         }
@@ -302,26 +324,72 @@ pub fn resolve_caps(
         if alias_source != model.source || (id != bare && id != model.id) {
             continue;
         }
+        // Contradictory limits (output above context) are
+        // an imported snapshot of a once-wrong envelope,
+        // never an operator declaration — the edit modal
+        // refuses that pair. The next import generation
+        // baked the raised envelope instead (context ==
+        // output == listing context, device 2027-01-01
+        // ctx=out on e12ec35): an equal pair matching the
+        // listing context while the listing declares a
+        // smaller output is that snapshot, not a pin (a
+        // real equal pin goes through modelCapsOverrides,
+        // which wins over all). Skip both sides so the
+        // synced listing values stand; flags still merge.
+        let row_context = row
+            .get("contextWindow")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        let row_output = row
+            .get("maxOutput")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        let contradictory = row_context > 0 && row_output > row_context;
+        let baked_equal = row_context > 0
+            && row_context == row_output
+            && row_context == model.context_window
+            && model.max_tokens > 0
+            && model.max_tokens < row_output;
+        let contradictory = contradictory || baked_equal;
+        let empty = Map::new();
+        let limits = if contradictory { &empty } else { row };
         if let Some(caps) = row.get("caps").and_then(Value::as_object) {
-            resolved.apply_object(caps, Some(row));
+            resolved.apply_object(caps, Some(limits), true);
         } else {
-            resolved.apply_object(row, Some(row));
+            resolved.apply_object(row, Some(limits), true);
         }
     }
     // Per-model override wins over everything.
     if let Some(all) = raw_object(raw, "modelCapsOverrides") {
         let canonical = canonical_provider(&model.source);
-        for spelling in [model.source.as_str(), canonical.as_str()] {
-            let Some(models) = all.get(spelling).and_then(Value::as_object) else {
+        let mut spellings = vec![model.source.clone(), canonical];
+        spellings.extend(
+            model
+                .aliases
+                .iter()
+                .filter_map(|a| a.split('/').next().map(str::to_string)),
+        );
+        if let Some(nodes) = raw.get("providerNodes").and_then(Value::as_array) {
+            spellings.extend(nodes.iter().filter_map(|n| {
+                (n.get("prefix").and_then(Value::as_str) == Some(model.source.as_str()))
+                    .then(|| n.get("id").and_then(Value::as_str).map(str::to_string))
+                    .flatten()
+            }));
+        }
+        for spelling in &spellings {
+            let Some(models) = all.get(spelling.as_str()).and_then(Value::as_object) else {
                 continue;
             };
             for key in [model.id.as_str(), bare] {
                 if let Some(over) = models.get(key).and_then(Value::as_object) {
-                    resolved.apply_object(over, None);
+                    resolved.apply_object(over, None, false);
                 }
             }
         }
     }
+    // Output is drawn from the same window; never publish
+    // context below max output, whatever layer declared it.
+    resolved.context = resolved.context.max(resolved.output);
     if resolved.efforts.is_empty() && resolved.reasoning() {
         resolved.efforts = REASONING_LEVELS.iter().map(|l| (*l).to_string()).collect();
     }

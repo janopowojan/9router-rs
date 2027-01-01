@@ -12,9 +12,10 @@ fn plugins() -> PluginsConfig {
     };
     PluginsConfig {
         rtk: plugin(true, "lite"),
-        caveman: plugin(true, "ultra"),
+        caveman: plugin(true, "ultracave"),
         ponytail: plugin(false, "full"),
         adhd: plugin(true, "full"),
+        mr_clean: plugin(true, "full"),
     }
 }
 
@@ -100,10 +101,11 @@ fn settings_overlay_strips_secrets_and_round_trips_unknown() {
     assert_eq!(view["rtkEnabled"], json!(true));
     assert_eq!(view["rtkIntensity"], json!("standard")); // deprecated compat (R6)
     assert_eq!(view["cavemanEnabled"], json!(true));
-    assert_eq!(view["cavemanLevel"], json!("ultra"));
+    assert_eq!(view["cavemanLevel"], json!("ultracave"));
     assert_eq!(view["ponytailEnabled"], json!(false));
     assert_eq!(view["ponytailLevel"], json!("full"));
     assert_eq!(view["adhdEnabled"], json!(true));
+    assert_eq!(view["mrCleanEnabled"], json!(true));
     assert_eq!(view["requireApiKey"], json!(false));
     assert_eq!(view["requireLogin"], json!(false));
     assert_eq!(view["hasPassword"], json!(false));
@@ -335,7 +337,7 @@ fn catalog_shape() {
     // (Harry recategorize, OmniRoute/9router parity).
     assert_eq!(sections[2]["key"], json!("oauth"));
     assert_eq!(sections[2]["label"], json!("OAuth Providers"));
-    assert_eq!(sections[2]["count"], json!(4));
+    assert_eq!(sections[2]["count"], json!(6));
     let auth = sections[2]["providers"].as_array().expect("auth");
     assert_eq!(auth[0]["id"], json!("kiro"));
     assert_eq!(auth[0]["category"], json!("oauth"));
@@ -352,9 +354,11 @@ fn catalog_shape() {
     assert_eq!(auth[1]["modelPrefix"], json!("agy"));
     assert_eq!(auth[1]["alias"], json!("agy"));
     assert_eq!(auth[1]["aliases"], json!(["antigravity", "ag", "agy"]));
-    assert_eq!(auth[1]["name"], json!("AntigravityCLI"));
+    assert_eq!(auth[1]["name"], json!("Antigravity"));
     assert_eq!(auth[2]["id"], json!("qoder"));
-    assert_eq!(auth[3]["id"], json!("copilot"));
+    assert_eq!(auth[3]["id"], json!("minimax-code"));
+    assert_eq!(auth[4]["id"], json!("minimax-code-global"));
+    assert_eq!(auth[5]["id"], json!("copilot"));
     assert!(providers.iter().all(|p| p["category"] == json!("free")));
     assert_eq!(view["noAuth"].as_array().map(Vec::len), Some(2));
     assert_eq!(view["kinds"]["llm"], json!("LLM"));
@@ -465,6 +469,8 @@ fn client_includes_oauth_quota_rows() {
         json!({"id": "antigravity-def", "provider": "antigravity",
                "authType": "oauth", "name": "AG", "isActive": 1,
                "isEffectivelyActive": true}),
+        json!({"id": "qoder-mno", "provider": "qoder-cn", "authType": "oauth",
+               "name": "Qoder CN", "isActive": 1, "isEffectivelyActive": true}),
         json!({"id": "claude-ghi", "provider": "claude", "authType": "oauth",
                "name": "Claude", "isActive": 1, "isEffectivelyActive": true}),
         json!({"id": "openai-jkl", "provider": "openai", "authType": "apikey",
@@ -473,9 +479,16 @@ fn client_includes_oauth_quota_rows() {
     let view = providers_client_view_extra(&Map::new(), &[], &[], extra, &query, 0);
     assert_eq!(
         view["providerOptions"],
-        json!(["antigravity-cli", "kilocode", "kiro", "openai", "opencode"])
+        json!([
+            "antigravity-cli",
+            "kilocode",
+            "kiro",
+            "openai",
+            "opencode",
+            "qoder-cn"
+        ])
     );
-    assert_eq!(view["totals"]["eligibleConnections"], json!(5));
+    assert_eq!(view["totals"]["eligibleConnections"], json!(6));
     let ids: Vec<&str> = view["connections"]
         .as_array()
         .expect("connections")
@@ -484,6 +497,7 @@ fn client_includes_oauth_quota_rows() {
         .collect();
     assert!(ids.contains(&"kiro-abc"), "{ids:?}");
     assert!(ids.contains(&"antigravity-def"), "{ids:?}");
+    assert!(ids.contains(&"qoder-mno"), "{ids:?}");
     assert!(!ids.contains(&"claude-ghi"), "{ids:?}");
     assert!(ids.contains(&"openai-jkl"), "{ids:?}");
 }

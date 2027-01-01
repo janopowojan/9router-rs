@@ -150,6 +150,7 @@ fn retry_budget_and_backoff() {
             x_should_retry,
             retry_after,
             retry_after_ms_header: "",
+            retry_after_body: "",
             retry_index,
             waited_ms: 0,
             max_timeout_seconds: 15,
@@ -160,6 +161,21 @@ fn retry_budget_and_backoff() {
     assert_eq!(decide(true, 429, Some("false"), "", 0), None);
     assert_eq!(decide(true, 429, None, "30", 0), None);
     assert_eq!(decide(false, 429, None, "", 0), None);
+    // Body-only wait (Adaption "retry after 60 seconds",
+    // no header): 60s exceeds the 15s budget, so no
+    // same-model redial inside the rate-limit window.
+    let body_wait = retry_decision(RetryInput {
+        allowed: true,
+        status: 429,
+        x_should_retry: None,
+        retry_after: "",
+        retry_after_ms_header: "",
+        retry_after_body: "Inference rate limit reached for this user; retry after 60 seconds",
+        retry_index: 0,
+        waited_ms: 0,
+        max_timeout_seconds: 15,
+    });
+    assert_eq!(body_wait, None);
 }
 
 #[test]
@@ -246,6 +262,34 @@ fn custom_resolve_exact_only_and_combo_member() {
     assert!(resolve_entry(&catalog, "mine/nope").is_none());
     assert!(resolve_entry(&catalog, "other/model-a").is_none());
     assert!(resolve_entry(&catalog, "free").is_some(), "kilo suffix");
+    // Node-id spelling routes: alias exact when prefix
+    // differs from suffix, family-strip when equal.
+    let mut aliased = model("mine/model-a", "mine", 100);
+    aliased.aliases = vec!["openai-compatible-chat-abc123/model-a".to_string()];
+    let with_alias = vec![aliased];
+    assert_eq!(
+        resolve_entry(&with_alias, "openai-compatible-chat-abc123/model-a").map(|m| m.id.as_str()),
+        Some("mine/model-a")
+    );
+    let auto = vec![model(
+        "adaptionlabs-ai/deepseek-v4.1-flash-1017",
+        "adaptionlabs-ai",
+        100,
+    )];
+    assert!(
+        resolve_entry(
+            &auto,
+            "openai-compatible-chat-adaptionlabs-ai/deepseek-v4.1-flash-1017"
+        )
+        .is_some()
+    );
+    assert!(
+        resolve_entry(
+            &auto,
+            "openai-compatible-chat-other/deepseek-v4.1-flash-1017"
+        )
+        .is_none()
+    );
     assert_eq!(model_key(&catalog[2]), "mine/model-a");
     // Combo member custom resolves and dedupes by that key;
     // combo failover may advance onto it (paid included).

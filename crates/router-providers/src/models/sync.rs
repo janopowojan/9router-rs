@@ -263,6 +263,7 @@ pub fn listing_reasoning(entry: &Value, id: &str, name: &str) -> bool {
         || bare.starts_with("gpt-oss")
         || bare.starts_with("glm-5")
         || bare.starts_with("qwen3")
+        || bare.starts_with("qwen4")
         || bare.starts_with("kimi-k")
         || bare.starts_with("deepseek")
         || bare.starts_with("minimax-m2")
@@ -286,6 +287,11 @@ fn listing_vision(entry: &Value, id: &str) -> bool {
         || bare.contains("vision")
         || bare.starts_with("llama-4-scout")
         || bare.starts_with("gemma-3")
+        || bare.starts_with("gemma-4")
+        || bare.starts_with("deepseek-v4.1-flash")
+        || bare.starts_with("qwen3.5")
+        || bare.starts_with("qwen4-35b")
+        || bare.starts_with("qwen-sea-lion")
         || bare.starts_with("mistral-small-3.1")
         || matches!(bare.as_str(), "glm-5.4" | "glm-5.3-flash")
 }
@@ -293,13 +299,19 @@ fn listing_vision(entry: &Value, id: &str) -> bool {
 /// Per-model reasoning effort levels from listing shapes:
 /// `reasoning.supported_efforts`, `supported_efforts`, or
 /// `reasoning_efforts` string arrays. Empty = generic ladder.
-fn listing_efforts(entry: &Value) -> Vec<String> {
+/// Adaption's listing carries no effort field; its docs/plugin
+/// declare exact levels for these ids, so recognition fills
+/// them instead of inventing the generic ladder.
+fn listing_efforts(entry: &Value, id: &str) -> Vec<String> {
     let reasoning_node = js_opt_prop(entry, "reasoning");
     for node in [
         js_opt_prop(&reasoning_node, "supported_efforts"),
         js_opt_prop(entry, "supported_efforts"),
         js_opt_prop(entry, "reasoning_efforts"),
         js_opt_prop(entry, "thinking_levels"),
+        js_opt_prop(entry, "thinkingLevels"),
+        js_opt_prop(entry, "efforts"),
+        js_opt_prop(entry, "supported_reasoning_levels"),
     ] {
         if let Value::Array(items) = node {
             let efforts: Vec<String> = items
@@ -312,7 +324,50 @@ fn listing_efforts(entry: &Value) -> Vec<String> {
             }
         }
     }
-    Vec::new()
+    let bare = id
+        .rsplit('/')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches(":free")
+        .to_ascii_lowercase();
+    let known: &[&str] = if bare.starts_with("deepseek-v4.1-flash") {
+        &["low", "high", "max"]
+    } else if bare.starts_with("qwen4-35b") {
+        &["low", "high", "xhigh"]
+    } else if bare == "glm-5.2" {
+        &["high", "max"]
+    } else if bare == "glm-5.3-flash" {
+        &["low", "high", "max"]
+    } else {
+        &[]
+    };
+    known.iter().map(|level| (*level).to_string()).collect()
+}
+
+/// Exact output cap for Adaption hosted ids (docs Models
+/// table: every hosted model caps output at 32,768). Only
+/// fills a listing that omits output or declares the whole
+/// context window as output (ctx=out, device 2027-01-01);
+/// a plausible smaller listing value always stands.
+fn known_output_cap(id: &str) -> i64 {
+    let bare = id
+        .rsplit('/')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches(":free")
+        .to_ascii_lowercase();
+    match bare.as_str() {
+        "gemma-4-31b-it"
+        | "glm-5.2"
+        | "qwen3.5-397b"
+        | "gemma-4-26b-a4b-it"
+        | "qwen4-35b-a3b"
+        | "deepseek-v4.1-flash-1017"
+        | "glm-5.3-flash"
+        | "nemotron-sea-lion-v4.8-120b-a12b"
+        | "qwen-sea-lion-v5-397b-a17b-plus" => 32_768,
+        _ => 0,
+    }
 }
 
 /// Tool-call support evidence: explicit flags, a
@@ -454,28 +509,47 @@ pub fn parse_generic_listing(
             }
             0
         };
-        let context = limit(&[
+        let declared_context = limit(&[
             "context_length",
             "contextWindow",
             "context_window",
             "max_context_tokens",
+            "max_context_length",
             "maxInputTokens",
+            "max_input_tokens",
             "inputTokenLimit",
             "context",
             "max_model_len",
         ]);
-        let max_tokens = limit(&[
+        let listed_output = limit(&[
             "max_output_tokens",
             "maxOutputTokens",
             "max_completion_tokens",
             "max_tokens",
             "maxOutput",
+            "max_output",
             "outputTokenLimit",
             "output",
         ]);
+        // A listing declaring the whole window as output
+        // (or none) for a known-cap id publishes the exact
+        // docs cap instead of ctx=out.
+        let known_cap = known_output_cap(&id);
+        let max_tokens = if known_cap > 0
+            && (listed_output == 0 || (declared_context > 0 && listed_output >= declared_context))
+        {
+            known_cap
+        } else {
+            listed_output
+        };
+        // Output is drawn from the same window: a listing
+        // declaring max output above (or without) its context
+        // cannot publish context < output (Adaption screenshot:
+        // 128k ctx · 786k out). Context is at least output.
+        let context = declared_context.max(max_tokens);
         let input = listing_input(entry, &id);
         let paid = !listing_is_free(entry, &id);
-        let efforts = listing_efforts(entry);
+        let efforts = listing_efforts(entry, &id);
         let reasoning = listing_reasoning(entry, &id, &name) || !efforts.is_empty();
         models.push(ModelDef {
             paid,
@@ -906,6 +980,74 @@ mod tests {
         let models = parse_generic_listing(200, body, "local").expect("kinds");
         let kinds: Vec<&str> = models.iter().map(|m| m.kind.as_str()).collect();
         assert_eq!(kinds, ["image", "image", "tts", "tts", "stt", ""]);
+    }
+
+    #[test]
+    fn adaption_listing_exact_caps_recognition() {
+        // Adaption hosted listing shape (plugin source):
+        // max_input_tokens is the context window,
+        // max_output_tokens the output cap; no modality or
+        // effort fields. Docs exact caps must recognize:
+        // vision, reasoning, effort levels per model.
+        let body = r#"{"data":[
+            {"id":"glm-5.2","display_name":"GLM 5.2",
+             "max_input_tokens":786432,"max_output_tokens":32768},
+            {"id":"deepseek-v4.1-flash-1017",
+             "max_input_tokens":1048576,"max_output_tokens":32768},
+            {"id":"gemma-4-31b-it",
+             "max_input_tokens":256000,"max_output_tokens":32768},
+            {"id":"glm-5.3-flash",
+             "max_input_tokens":1048576,"max_output_tokens":32768},
+            {"id":"qwen4-35b-a3b",
+             "max_input_tokens":1048576,"max_output_tokens":32768},
+            {"id":"output-only","max_output_tokens":786432},
+            {"id":"qwen3.5-397b","max_input_tokens":131072,
+             "max_output_tokens":131072},
+            {"id":"nemotron-SEA-LION-v4.8-120b-a12b",
+             "max_input_tokens":262144}
+        ]}"#;
+        let models = parse_generic_listing(200, body, "adaptionlabs-ai").expect("adaption");
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).expect(id);
+        let glm = by_id("glm-5.2");
+        assert_eq!((glm.context_window, glm.max_tokens), (786_432, 32_768));
+        assert!(glm.reasoning && !glm.input.iter().any(|i| i == "image"));
+        assert_eq!(glm.efforts, ["high", "max"]);
+        let deepseek = by_id("deepseek-v4.1-flash-1017");
+        assert_eq!(
+            (deepseek.context_window, deepseek.max_tokens),
+            (1_048_576, 32_768)
+        );
+        assert!(deepseek.reasoning && deepseek.input.iter().any(|i| i == "image"));
+        assert_eq!(deepseek.efforts, ["low", "high", "max"]);
+        let gemma = by_id("gemma-4-31b-it");
+        assert_eq!((gemma.context_window, gemma.max_tokens), (256_000, 32_768));
+        assert!(!gemma.reasoning && gemma.input.iter().any(|i| i == "image"));
+        let flash = by_id("glm-5.3-flash");
+        assert!(flash.reasoning && flash.input.iter().any(|i| i == "image"));
+        assert_eq!(flash.efforts, ["low", "high", "max"]);
+        let qwen = by_id("qwen4-35b-a3b");
+        assert!(qwen.reasoning && qwen.input.iter().any(|i| i == "image"));
+        assert_eq!(qwen.efforts, ["low", "high", "xhigh"]);
+        // Output without context: context is at least output,
+        // never the 128k default below it.
+        let output_only = by_id("output-only");
+        assert_eq!(
+            (output_only.context_window, output_only.max_tokens),
+            (786_432, 786_432)
+        );
+        // Listing declaring ctx=out, or omitting output, for
+        // a known-cap id publishes the docs cap, not ctx=out
+        // (device e12ec35 still ctx=out).
+        let qwen35 = by_id("qwen3.5-397b");
+        assert_eq!(
+            (qwen35.context_window, qwen35.max_tokens),
+            (131_072, 32_768)
+        );
+        let nemotron = by_id("nemotron-SEA-LION-v4.8-120b-a12b");
+        assert_eq!(
+            (nemotron.context_window, nemotron.max_tokens),
+            (262_144, 32_768)
+        );
     }
 
     #[test]

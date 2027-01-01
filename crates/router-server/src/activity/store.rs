@@ -317,14 +317,22 @@ impl Store {
 
     /// Record one completed request; the store owns id and
     /// timestamp (`now_ms` is the completion time).
-    pub fn record(&mut self, input: Input, now_ms: i64) {
+    /// Returns the main row id when retained, so a lane
+    /// that renders the final client body after recording
+    /// can stamp the exact sent payload onto the row.
+    pub fn record(&mut self, input: Input, now_ms: i64) -> Option<i64> {
         let retention_changed = self.refresh_retention(now_ms);
-        if !self.retention.records(&input.status) {
+        // `off` is zero-trace. `errors_only` gates only the
+        // diagnostic detail row: ledger, rollups and
+        // analytics count successes too, or Usage Analytics
+        // shows errors only (Go parity).
+        if self.retention.mode == "off" {
             if retention_changed {
                 self.retention_pass(now_ms);
             }
-            return;
+            return None;
         }
+        let keep_detail = self.retention.records_detail(&input.status);
         let mut event = Event {
             id: self.next_id,
             timestamp: now_ms,
@@ -366,16 +374,28 @@ impl Store {
             stream_chunks: input.stream_chunks,
             request_payload: input.request_payload,
             response_payload: input.response_payload,
+            client_raw_request_payload: input.client_raw_request_payload,
+            client_response_payload: input.client_response_payload,
+            attempt_index: input.attempt_index,
+            started_at_ms: input.started_at_ms,
+            provider_request_payload: input.provider_request_payload,
+            provider_response_payload: input.provider_response_payload,
+            provider_request_headers: input.provider_request_headers,
+            warp_routed: input.warp_routed,
         };
         super::redact::redact_event(&mut event);
         self.next_id += 1;
-        self.recent.push(event.clone());
+        // Ring copy is payload-free: 2000 retained rows at
+        // the 1 Mi-char stage cap would pin gigabytes.
+        let mut ring_event = event.clone();
+        ring_event.strip_payloads();
+        self.recent.push(ring_event);
         if self.recent.len() > 2 * RECENT_CAP {
             // Amortized trim, as in the original.
             self.recent = self.recent.split_off(self.recent.len() - RECENT_CAP);
         }
         self.add_to_rollup(&event);
-        self.db_insert(&event);
+        self.db_insert(&event, keep_detail);
         self.save_rollups();
         // Count cap is enforced on write, not just every 6h:
         // otherwise steady traffic sits over
@@ -385,9 +405,29 @@ impl Store {
         // and a backlog keeps draining on later writes.
         if retention_changed
             || now_ms.saturating_sub(self.last_retention_ms) >= RETENTION_INTERVAL_MS
-            || self.detail_over_count_cap()
+            || self.detail_over_cap()
         {
             self.retention_pass(now_ms);
+        }
+        // Id only when a detail row exists to stamp.
+        keep_detail.then_some(event.id)
+    }
+
+    /// Stamp the exact final client body onto a retained
+    /// detail row (buffered lanes render after the record
+    /// stage). Redacted/bounded like every payload; a
+    /// pruned/absent row is a no-op.
+    pub fn update_client_response(&mut self, id: i64, payload: &str) {
+        if id <= 0 || payload.is_empty() {
+            return;
+        }
+        let payload = super::redact::redact_payload(payload);
+        // DB only: the recent ring stays payload-free.
+        if let Some(conn) = &self.db {
+            let _ = conn.execute(
+                "UPDATE requestDetails SET clientResponsePayload=?1 WHERE id=?2",
+                rusqlite::params![payload, id.to_string()],
+            );
         }
     }
 }

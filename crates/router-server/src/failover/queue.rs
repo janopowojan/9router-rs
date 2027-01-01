@@ -36,7 +36,10 @@ pub fn find_combo<'a>(
 /// never suffix-match into a custom node.
 #[must_use]
 pub fn resolve_model<'a>(catalog: &'a [ModelDef], id: &str) -> Option<&'a ModelDef> {
-    if let Some(model) = catalog.iter().find(|m| m.id == id) {
+    if let Some(model) = catalog
+        .iter()
+        .find(|m| m.id == id || m.aliases.iter().any(|alias| alias == id))
+    {
         return Some(model);
     }
     let suffix = format!("/{id}");
@@ -63,6 +66,8 @@ pub fn resolve_entry<'a>(catalog: &'a [ModelDef], entry: &str) -> Option<&'a Mod
             "kc" | "kilocode" | "kilo" => Some("kilo"),
             "kr" | "kiro" => Some("kiro"),
             "agy" | "ag" | "antigravity" | "antigravity-cli" => Some("antigravity-cli"),
+            "mmc" | "minimax-code" => Some("minimax-code"),
+            "mmg" | "minimax-code-global" => Some("minimax-code-global"),
             _ => None,
         };
         if let Some(source) = source {
@@ -91,7 +96,30 @@ pub fn resolve_entry<'a>(catalog: &'a [ModelDef], entry: &str) -> Option<&'a Mod
             return lane.into_iter().find(|m| m.id.ends_with(&suffix));
         }
     }
-    resolve_model(catalog, entry)
+    if let Some(model) = resolve_model(catalog, entry) {
+        return Some(model);
+    }
+    // Node-id spelling without a catalog alias (catalog
+    // built outside `catalog_snapshot`): strip the node
+    // family literal, suffix is the prefix/source when
+    // auto-assigned (`openai-compatible-chat-<prefix>/
+    // <bare>`), exact source+id match only.
+    let (prefix, rest) = entry.split_once('/')?;
+    let suffix = [
+        "openai-compatible-chat-",
+        "openai-compatible-responses-",
+        "openai-compatible-custom-json-",
+        "anthropic-compatible-",
+        "custom-embedding-",
+    ]
+    .iter()
+    .find_map(|family| prefix.strip_prefix(family))?;
+    if suffix.is_empty() || rest.is_empty() {
+        return None;
+    }
+    catalog
+        .iter()
+        .find(|m| m.source == suffix && m.id == format!("{suffix}/{rest}"))
 }
 
 /// Canonical identity key: Go modelbreaker shape
@@ -410,6 +438,12 @@ pub struct RetryInput<'a> {
     pub x_should_retry: Option<&'a str>,
     pub retry_after: &'a str,
     pub retry_after_ms_header: &'a str,
+    /// Upstream error message: some providers (Adaption)
+    /// state the wait only in the body ("retry after 60
+    /// seconds") with no header; ignoring it redialed at
+    /// 1s/2s inside the window, spending more of the
+    /// per-user RPM/TPM budget on guaranteed 429s.
+    pub retry_after_body: &'a str,
     pub retry_index: i64,
     pub waited_ms: i64,
     pub max_timeout_seconds: i64,
@@ -423,6 +457,7 @@ pub fn retry_decision(input: RetryInput<'_>) -> Option<(i64, i64)> {
         x_should_retry,
         retry_after,
         retry_after_ms_header,
+        retry_after_body,
         retry_index,
         waited_ms,
         max_timeout_seconds,
@@ -431,14 +466,15 @@ pub fn retry_decision(input: RetryInput<'_>) -> Option<(i64, i64)> {
     if !retryable {
         return None;
     }
-    let retry_ms = retry_after_ms(retry_after, retry_after_ms_header, "").unwrap_or_else(|| {
-        // Go: min(int64(1000)<<retry, 8000); retry is bounded by
-        // NormalizeRetry (<=10), the shift cannot overflow there.
-        let shifted = 1000_i64
-            .checked_shl(u32::try_from(retry_index).unwrap_or(63))
-            .unwrap_or(i64::MAX);
-        shifted.min(8000)
-    });
+    let retry_ms = retry_after_ms(retry_after, retry_after_ms_header, retry_after_body)
+        .unwrap_or_else(|| {
+            // Go: min(int64(1000)<<retry, 8000); retry is bounded by
+            // NormalizeRetry (<=10), the shift cannot overflow there.
+            let shifted = 1000_i64
+                .checked_shl(u32::try_from(retry_index).unwrap_or(63))
+                .unwrap_or(i64::MAX);
+            shifted.min(8000)
+        });
     if waited_ms + retry_ms > max_timeout_seconds * 1000 {
         return None;
     }

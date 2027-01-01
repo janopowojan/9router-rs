@@ -82,8 +82,16 @@ pub(crate) struct AttemptOpts {
     /// `send_once`). Fusion panel legs never set it;
     /// the final judge/single-answer leg does.
     pub(crate) live_stream: bool,
-    /// Disable fallback: first queue model only, its error surfaces.
+    /// Disable fallback: stored head model only, one
+    /// account/connection/host/endpoint inside its lane,
+    /// no Warp/Zen rotation; its error surfaces.
     pub(crate) disable_fallback: bool,
+}
+
+impl AttemptOpts {
+    pub(crate) fn send_policy(&self) -> crate::forward::send::SendPolicy {
+        crate::forward::send::SendPolicy::new(self.live_stream, self.disable_fallback)
+    }
 }
 
 pub(crate) fn clear_smart_pin(state: &AppState, opts: &AttemptOpts, current: &ModelDef) {
@@ -137,7 +145,11 @@ pub(crate) fn model_disabled(raw: &serde_json::Map<String, Value>, model: &Model
                 .id
                 .strip_prefix(&format!("{prefix}/"))
                 .unwrap_or(&model.id);
-            return disabled_bare_ids(raw, &[prefix]).contains(bare);
+            let mut keys = vec![prefix];
+            keys.extend(model.aliases.iter().filter_map(|a| a.split('/').next()));
+            let disabled = disabled_bare_ids(raw, &keys);
+            return disabled.contains(bare)
+                || model.aliases.iter().any(|a| disabled.contains(a.as_str()));
         }
     };
     disabled_bare_ids(raw, spellings).contains(&model.id)
@@ -177,8 +189,12 @@ pub(crate) fn attach_legs_outcome(
             live.extra_activity = extra;
             Ok(SendOutcome::Live(live))
         }
-        Ok(SendOutcome::Buffered(reply)) => attach_legs(Ok(reply), legs).map(SendOutcome::Buffered),
-        Err(error) => attach_legs(Err(error), legs).map(SendOutcome::Buffered),
+        Ok(SendOutcome::Buffered(reply)) => {
+            attach_legs(Ok(*reply), legs).map(|reply| SendOutcome::Buffered(Box::new(reply)))
+        }
+        Err(error) => {
+            attach_legs(Err(error), legs).map(|reply| SendOutcome::Buffered(Box::new(reply)))
+        }
     }
 }
 
@@ -316,6 +332,7 @@ async fn run_panel_legs(
         catalog: _,
         hook_run,
         warp_budget,
+        disable_fallback,
     } = ctx;
     let panel_body = crate::forward::executor::panel_body(body);
     let mut joinset = tokio::task::JoinSet::new();
@@ -338,7 +355,7 @@ async fn run_panel_legs(
                 leg_body,
                 &leg_hooks,
                 &leg_budget,
-                false,
+                crate::forward::send::SendPolicy::new(false, disable_fallback),
             )
             .await
             {
@@ -411,6 +428,21 @@ type LegSummary = (
     Option<(usize, UpstreamReply)>,
 );
 
+/// Detailed-log leg for a panel member that never settled.
+fn unsettled_leg(model: &ModelDef, index: usize, elapsed_ms: i64) -> ActivityLeg {
+    ActivityLeg {
+        model: model.id.clone(),
+        upstream: model.source.clone(),
+        duration_ms: elapsed_ms,
+        status: "error".to_string(),
+        context_window: (model.context_window > 0).then_some(model.context_window),
+        max_output_tokens: (model.max_tokens > 0).then_some(model.max_tokens),
+        upstream_error: "panel leg did not settle".to_string(),
+        attempt_index: i64::try_from(index + 1).unwrap_or(0),
+        ..Default::default()
+    }
+}
+
 fn summarize_legs(
     state: &std::sync::Arc<AppState>,
     panel: &[ModelDef],
@@ -463,6 +495,27 @@ fn summarize_legs(
                         Ok(reply) => reply.headers.clone(),
                         Err(_) => BTreeMap::new(),
                     },
+                    attempt_index: i64::try_from(index + 1).unwrap_or(0),
+                    warp_routed: match &leg.outcome {
+                        Ok(reply) => reply.warp_routed(),
+                        Err(error) => error.warp_routed,
+                    },
+                    provider_request_payload: match &leg.outcome {
+                        Ok(reply) => reply.provider_request_payload.clone(),
+                        Err(error) => error.provider_request_payload.clone(),
+                    },
+                    provider_response_payload: match &leg.outcome {
+                        Ok(reply) => {
+                            String::from_utf8_lossy(&reply.body[..reply.body.len().min(1_100_000)])
+                                .into_owned()
+                        }
+                        Err(_) => String::new(),
+                    },
+                    provider_request_headers: match &leg.outcome {
+                        Ok(reply) => reply.provider_request_headers.clone(),
+                        Err(error) => error.provider_request_headers.clone(),
+                    },
+                    ..Default::default()
                 });
                 if hook_refusal.is_none()
                     && let Err(error) = &leg.outcome
@@ -478,22 +531,7 @@ fn summarize_legs(
                     }
                 }
             }
-            None => legs.push(ActivityLeg {
-                model: model.id.clone(),
-                upstream: model.source.clone(),
-                connection_id: String::new(),
-                input_tokens: 0,
-                output_tokens: 0,
-                cached_tokens: 0,
-                cost: 0.0,
-                duration_ms: elapsed_ms,
-                status: "error".to_string(),
-                status_code: None,
-                context_window: (model.context_window > 0).then_some(model.context_window),
-                max_output_tokens: (model.max_tokens > 0).then_some(model.max_tokens),
-                upstream_error: "panel leg did not settle".to_string(),
-                response_headers: BTreeMap::new(),
-            }),
+            None => legs.push(unsettled_leg(model, index, elapsed_ms)),
         }
     }
     (legs, answers, answer_models, hook_refusal, single_reply)
@@ -535,7 +573,9 @@ pub(crate) async fn fusion_driver(
         if let Some((index, reply)) = single_reply {
             legs.remove(index);
             return attach_legs_outcome(
-                Ok(crate::forward::stream::SendOutcome::Buffered(reply)),
+                Ok(crate::forward::stream::SendOutcome::Buffered(Box::new(
+                    reply,
+                ))),
                 legs,
             );
         }
@@ -698,6 +738,7 @@ async fn evaluate_smart(
         catalog,
         hook_run: _,
         warp_budget: _,
+        disable_fallback: _,
     } = ctx;
     let router_id = if cfg.router_model.is_empty() {
         crate::forward::executor::SMART_DEFAULT_ROUTER
@@ -798,6 +839,7 @@ pub(crate) async fn smart_order_with(
         catalog: _,
         hook_run: _,
         warp_budget: _,
+        disable_fallback: _,
     } = ctx;
     if queue.len() <= 1 {
         return (queue, None);

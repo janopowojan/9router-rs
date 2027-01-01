@@ -132,6 +132,17 @@ const ICON_ALIASES: Record<string, string> = {
   // accepted spelling of the cloud row, so it wears the same mark too.
   'ollama-local': 'ollama',
   'ollama-cloud': 'ollama',
+  // MiniMax ships one mark (`minimax.svg`) for every seat: the API rows
+  // (`minimax`/`minimax-cn`) and MiniMax Code CN/Global (`minimax-code`
+  // alias `mmc`, `minimax-code-global` alias `mmg`). None shipped
+  // artwork, so every tile asked for an unshipped `.png` and 404'd to
+  // the initials badge.
+  minimax: 'minimax',
+  'minimax-cn': 'minimax',
+  'minimax-code': 'minimax',
+  mmc: 'minimax',
+  'minimax-code-global': 'minimax',
+  mmg: 'minimax',
 }
 
 const SHIPPED_SVG_ICONS = new Set([
@@ -144,6 +155,7 @@ const SHIPPED_SVG_ICONS = new Set([
   'kilo-gateway',
   'kilocode',
   'kiro',
+  'minimax',
   'ollama',
   'openai',
   'opencode',
@@ -155,7 +167,7 @@ const SHIPPED_SVG_ICONS = new Set([
 
 export function getIconPath(id?: string | null, apiType?: string): string {
   if (!id) return '/providers/oai-cc.svg'
-  const clean = id.trim()
+  const clean = id.trim().toLowerCase()
   if (clean.startsWith('openai-compatible')) {
     return apiType === 'responses' ? '/providers/oai-r.svg' : '/providers/oai-cc.svg'
   }
@@ -203,7 +215,7 @@ export function getProviderStats(
   providerId: string,
   authTypes?: string[]
 ): ProviderStats {
-  // Legacy AntigravityCLI rows count under the canonical id (and back).
+  // Legacy Antigravity rows count under the canonical id (and back).
   const canonical = (id: string) =>
     id === 'antigravity' || id === 'ag' || id === 'agy' ? 'antigravity-cli' : id
   const list = connections.filter((c) => {

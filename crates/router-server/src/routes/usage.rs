@@ -99,13 +99,18 @@ pub(crate) async fn api_request_details(State(state): State, uri: Uri) -> Json<V
     // auto-pruned, so listing it kept the total above the
     // maxRequestRecords cap forever.
     let events = detail_snapshot(&state);
+    let in_flight = state
+        .activity
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut store| store.get_in_flight(now));
     let limit = query_opt(uri.query(), "limit");
     let offset = query_opt(uri.query(), "offset");
     let period = dashboard::query_get(uri.query(), "period");
     let q = dashboard::query_get(uri.query(), "q");
     let status = dashboard::query_get(uri.query(), "status");
-    Json(crate::dashboard::usage::request_details_filtered(
+    Json(crate::dashboard::usage::request_details_with_pending(
         &events,
+        &in_flight,
         &crate::dashboard::usage::DetailsQuery {
             limit: limit.as_deref(),
             offset: offset.as_deref(),
@@ -120,7 +125,30 @@ pub(crate) async fn api_request_details(State(state): State, uri: Uri) -> Json<V
 
 pub(crate) async fn api_request_detail(State(state): State, path: web::Path<String>) -> Response {
     let id = path.into_inner();
-    let events = detail_snapshot(&state);
+    if id.starts_with("pending-") {
+        let in_flight = state
+            .activity
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut store| store.get_in_flight(now_ms()));
+        if let Some(view) = crate::dashboard::usage::pending_detail_view(&in_flight, &id, now_ms())
+        {
+            return reply_response(200, Some("application/json"), view.to_string().into_bytes());
+        }
+    }
+    // Detail key is `{timestamp_ms}-{model}`: resolve and
+    // load payload stages for that one row only — the
+    // list snapshot is payload-free by design.
+    let events = id
+        .split_once('-')
+        .and_then(|(stamp, model)| stamp.parse::<i64>().ok().map(|ts| (ts, model.to_string())))
+        .and_then(|(ts, model)| {
+            state
+                .activity
+                .lock()
+                .ok()
+                .and_then(|store| store.get_detail_event(ts, &model))
+        })
+        .map_or_else(|| detail_snapshot(&state), |event| vec![event]);
     let (status, view) = crate::dashboard::usage::request_detail_view(&events, &id);
     reply_response(
         status,
@@ -144,6 +172,12 @@ pub(crate) async fn api_connection_usage(State(state): State, path: web::Path<St
         Some("kiro") => Some(crate::kiro::usage_for(&state, Some(&connection_id)).await),
         Some("antigravity-cli" | "antigravity") => {
             Some(crate::antigravity::usage_for(&state, Some(&connection_id)).await)
+        }
+        Some("minimax-code" | "minimax-code-global") => {
+            Some(crate::minimax_usage::minimax_usage_for(&state, &connection_id).await)
+        }
+        Some("qoder" | "qoder-cn" | "qoder-team") => {
+            Some(crate::qoder::usage_for(&state, &connection_id).await)
         }
         _ => None,
     };
@@ -297,17 +331,66 @@ pub(crate) async fn api_usage_stream(State(state): State) -> Response {
     sse_response(rx)
 }
 
-/// `MiniMax` check-in ledger: no background loop in this build, so the
-/// quota UI poll answers 200 empty instead of 404 spam (Harry logs).
-pub(crate) async fn api_minimax_checkins() -> Json<Value> {
-    Json(serde_json::json!({"checkins": {}}))
+pub(crate) async fn api_minimax_checkins(State(state): State) -> Json<Value> {
+    Json(crate::checkin::ledger_view(&state.data_dir, "minimax"))
 }
 
-pub(crate) async fn api_minimax_checkin_now(path: web::Path<String>) -> Json<Value> {
-    Json(serde_json::json!({
-        "outcome": "ineligible", "credit": 0, "streak": 0,
-        "message": "MiniMax check-in is not available in this build",
-        "provider": "minimax", "account": path.as_str(), "accountId": path.as_str(),
-        "checkedAt": crate::keys::rfc3339_utc(crate::now_ms()),
-    }))
+pub(crate) async fn api_qoder_checkins(State(state): State) -> Json<Value> {
+    Json(crate::checkin::ledger_view(&state.data_dir, "qoder"))
+}
+
+pub(crate) async fn api_minimax_checkin_now(
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    checkin_now(&state, &path, &crate::checkin::MINIMAX_PROVIDERS).await
+}
+
+pub(crate) async fn api_qoder_checkin_now(
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    checkin_now(&state, &path, &crate::checkin::QODER_PROVIDERS).await
+}
+
+async fn checkin_now(
+    state: &std::sync::Arc<crate::state::AppState>,
+    id: &str,
+    providers: &[&str],
+) -> Response {
+    let Some(creds) = crate::checkin::account_by_id(state, id) else {
+        return crate::reply_response(
+            404,
+            Some("application/json"),
+            br#"{"error":"connection not found"}"#.to_vec(),
+        );
+    };
+    if !providers.contains(&creds.provider.as_str()) {
+        return crate::reply_response(
+            400,
+            Some("application/json"),
+            br#"{"error":"not a check-in provider connection"}"#.to_vec(),
+        );
+    }
+    if !creds.active {
+        return crate::reply_response(
+            400,
+            Some("application/json"),
+            br#"{"error":"connection is disabled"}"#.to_vec(),
+        );
+    }
+    let entry = if providers == crate::checkin::MINIMAX_PROVIDERS {
+        if creds.auth_type != "oauth" {
+            return crate::reply_response(400, Some("application/json"),
+                br#"{"error":"check-in needs an OAuth sign-in; a desktop lease has no stored token"}"#.to_vec());
+        }
+        crate::checkin::check_minimax(state, &creds).await
+    } else {
+        crate::checkin::check_qoder(state, &creds).await
+    };
+    crate::reply_response(
+        200,
+        Some("application/json"),
+        entry.to_string().into_bytes(),
+    )
 }

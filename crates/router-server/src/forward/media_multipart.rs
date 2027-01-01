@@ -305,15 +305,33 @@ async fn dispatch(
     parts: &[MultipartPart],
     requested: &str,
 ) -> Result<UpstreamReply, Box<ForwardError>> {
-    let queue = resolve_queue(state, lane, requested)?;
-    let budget = super::send::WarpHopBudget::for_request(state);
+    let mut queue = resolve_queue(state, lane, requested)?;
+    let disable_fallback = crate::forward::attempt::disable_fallback(state);
+    if disable_fallback {
+        queue.truncate(1);
+    }
+    let budget = super::send::WarpHopBudget::for_request(state, disable_fallback);
     let mut last_reply: Option<UpstreamReply> = None;
     let mut last_error: Option<Box<ForwardError>> = None;
     for model in &queue {
-        match crate::forward::custom::send_custom_multipart(state, model, parts, lane.path, &budget)
-            .await
-        {
-            Ok(reply) if reply.warp_429_terminal => return Ok(reply),
+        let capture: crate::ProviderCapture = crate::new_provider_capture();
+        let mut outcome = crate::forward::custom::send_custom_multipart(
+            state,
+            model,
+            parts,
+            lane.path,
+            &budget,
+            disable_fallback,
+            &capture,
+        )
+        .await;
+        super::send::stamp_warp_reply(
+            &mut outcome,
+            super::send::warp_routed_for(state, &model.source),
+        );
+        super::send::stamp_provider_reply(&mut outcome, &capture);
+        match outcome {
+            Ok(reply) if reply.warp_429_terminal() => return Ok(reply),
             Ok(reply) if reply.status == 429 || reply.status >= 500 => {
                 tracing::warn!(
                     model = %model.id,

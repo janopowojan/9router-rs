@@ -299,8 +299,16 @@ pub(crate) async fn models(req: HttpRequest, State(state): State) -> Response {
             // Go /v1/models entry: capabilities +
             // context_length/max_completion_tokens mirrors,
             // synced snapshot overlaid fill-only.
-            let (caps, context, output) =
-                crate::dashboard::models::model_capabilities_value(m, &synced);
+            let resolved = crate::dashboard::models::resolve_caps(m, &raw, &synced);
+            let caps = crate::dashboard::models::resolved_capabilities_value(&resolved);
+            let (context, output) = (resolved.context, resolved.output);
+            let mut modalities = m.input.clone();
+            if resolved.vision() && !modalities.iter().any(|x| x == "image") {
+                modalities.push("image".into());
+            }
+            if !resolved.vision() {
+                modalities.retain(|x| x != "image");
+            }
             // omp (oh-my-pi) discovery fields: name/
             // display_name, supported_endpoint_types for
             // `discovery.type: proxy`, reasoning ladder,
@@ -315,9 +323,9 @@ pub(crate) async fn models(req: HttpRequest, State(state): State) -> Response {
                 "name": name,
                 "display_name": name,
                 "supported_endpoint_types": ["openai", "anthropic"],
-                "reasoning": m.reasoning,
+                "reasoning": resolved.reasoning(),
                 "architecture": {
-                    "input_modalities": m.input,
+                    "input_modalities": modalities,
                     "output_modalities": ["text"],
                 },
                 "capabilities": caps,
@@ -329,12 +337,17 @@ pub(crate) async fn models(req: HttpRequest, State(state): State) -> Response {
                 },
                 "top_provider": { "max_completion_tokens": output },
             });
-            if m.reasoning {
-                object["thinking_levels"] =
-                    json!(["none", "low", "medium", "high", "xhigh", "max"]);
-                object["supported_reasoning_levels"] =
-                    json!(["none", "low", "medium", "high", "xhigh", "max"]);
-                object["default_reasoning_level"] = json!("medium");
+            if resolved.reasoning() {
+                object["thinking_levels"] = json!(resolved.efforts);
+                object["supported_reasoning_levels"] = json!(resolved.efforts);
+                object["default_reasoning_level"] = json!(
+                    resolved
+                        .efforts
+                        .iter()
+                        .find(|e| *e == "medium")
+                        .cloned()
+                        .unwrap_or_else(|| resolved.efforts.first().cloned().unwrap_or_default())
+                );
             }
             if let Some(pricing) = crate::dashboard::models::model_pricing_value(
                 &router_core::pricing::canonical_provider(&m.source),
@@ -404,7 +417,7 @@ pub(crate) struct RtkSavings {
 /// the judge row; requested model is the combo, model is the
 /// leg). Cost is priced at leg completion so dashboard totals
 /// sum legs + judge while client usage stays judge-only.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct ActivityLeg {
     pub(crate) model: String,
     pub(crate) upstream: String,
@@ -422,6 +435,133 @@ pub(crate) struct ActivityLeg {
     pub(crate) max_output_tokens: Option<i64>,
     pub(crate) upstream_error: String,
     pub(crate) response_headers: BTreeMap<String, String>,
+    /// 1-based attempt index in the turn; 0 = unnumbered
+    /// (record path numbers legs in order when unset).
+    pub(crate) attempt_index: i64,
+    /// Wall-clock attempt start (epoch ms); 0 = unknown.
+    pub(crate) started_at_ms: i64,
+    /// Provider-side capture where the lane has it;
+    /// empty = not captured (never the client payload).
+    pub(crate) provider_request_payload: String,
+    pub(crate) provider_response_payload: String,
+    pub(crate) provider_request_headers: BTreeMap<String, String>,
+    /// This attempt's provider dial went through the
+    /// Warp egress (stamped at dispatch, `send_once`).
+    pub(crate) warp_routed: bool,
+}
+
+/// Exact 9router->provider request capture for one
+/// attempt (full in, `OmniRoute` pipeline): the lane
+/// records the body/headers it actually dialed into
+/// this slot; dispatch stamps it onto the outcome.
+/// Headers are redacted by the activity store on
+/// record, never stored verbatim.
+#[derive(Clone, Default)]
+pub(crate) struct ProviderCaptureSlot {
+    pub(crate) request: Option<(String, BTreeMap<String, String>)>,
+    /// Raw provider response body/stream as dialed,
+    /// before lane decoding to chat shape.
+    pub(crate) response: String,
+}
+
+pub(crate) type ProviderCapture = std::sync::Arc<std::sync::Mutex<ProviderCaptureSlot>>;
+
+pub(crate) fn new_provider_capture() -> ProviderCapture {
+    std::sync::Arc::new(std::sync::Mutex::new(ProviderCaptureSlot::default()))
+}
+
+/// Record one dial's exact provider request.
+pub(crate) fn capture_provider_request(
+    slot: &ProviderCapture,
+    body: &[u8],
+    headers: BTreeMap<String, String>,
+) {
+    // Above the store's 1 Mi bound so its truncation
+    // marker stays truthful; never split a char.
+    const CAP: usize = 1_100_000;
+    let slice = &body[..body.len().min(CAP)];
+    let valid = match std::str::from_utf8(slice) {
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        _ => slice.len(),
+    };
+    if let Ok(mut guard) = slot.lock() {
+        guard.request = Some((
+            String::from_utf8_lossy(&slice[..valid]).into_owned(),
+            headers,
+        ));
+        // A redial replaces the prior attempt's response.
+        guard.response.clear();
+    }
+}
+
+/// Record one dial whose headers are name/value pairs
+/// (Kiro/Antigravity inference headers).
+pub(crate) fn capture_provider_request_pairs(
+    slot: &ProviderCapture,
+    body: &[u8],
+    headers: &[(String, String)],
+) {
+    capture_provider_request(slot, body, headers.iter().cloned().collect());
+}
+
+/// Record/append the raw provider response (buffered
+/// body or live stream chunks), bounded like the
+/// request capture.
+pub(crate) fn capture_provider_response(slot: &ProviderCapture, body: &[u8]) {
+    const CAP: usize = 1_100_000;
+    if let Ok(mut guard) = slot.lock() {
+        if guard.response.len() >= CAP {
+            return;
+        }
+        let take = (CAP - guard.response.len()).min(body.len());
+        let slice = &body[..take];
+        let valid = match std::str::from_utf8(slice) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => slice.len(),
+        };
+        guard
+            .response
+            .push_str(&String::from_utf8_lossy(&slice[..valid]));
+    }
+}
+
+/// Warp egress mark on one attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WarpMark {
+    /// Dialed direct (or egress unknown).
+    #[default]
+    Direct,
+    /// Dialed through the Warp egress.
+    Routed,
+    /// Warp-routed and the reactive-hop budget is
+    /// exhausted on this 429 (terminal verbatim).
+    Terminal429,
+}
+
+impl WarpMark {
+    pub(crate) fn new(terminal_429: bool, routed: bool) -> Self {
+        if terminal_429 {
+            Self::Terminal429
+        } else if routed {
+            Self::Routed
+        } else {
+            Self::Direct
+        }
+    }
+
+    pub(crate) fn routed(self) -> bool {
+        self != Self::Direct
+    }
+
+    pub(crate) fn terminal_429(self) -> bool {
+        self == Self::Terminal429
+    }
+
+    pub(crate) fn mark_routed(&mut self) {
+        if *self == Self::Direct {
+            *self = Self::Routed;
+        }
+    }
 }
 
 /// A buffered upstream reply, before wire translation.
@@ -443,10 +583,31 @@ pub(crate) struct UpstreamReply {
     /// released settled prefix (chat-shape SSE); lane
     /// transforms append their block terminal frame.
     pub(crate) guardrail_stream_block: bool,
-    /// Warp reactive-hop budget exhausted on this 429:
-    /// terminal verbatim reply — outer retry/failover
-    /// layers must not re-dial or rotate again.
-    pub(crate) warp_429_terminal: bool,
+    /// Warp egress mark for this attempt (stamped at
+    /// dispatch, `send_once`; media lanes stamp at
+    /// their custom dial). `Terminal429` is the Warp
+    /// reactive-hop budget exhausted on a 429: terminal
+    /// verbatim reply — outer retry/failover layers
+    /// must not re-dial or rotate again.
+    pub(crate) warp: WarpMark,
+    /// Exact provider request this attempt dialed
+    /// (full in); empty when the lane did not capture.
+    pub(crate) provider_request_payload: String,
+    pub(crate) provider_request_headers: BTreeMap<String, String>,
+    /// Raw provider response captured at the dial;
+    /// empty = lane did not capture (record falls back
+    /// to the normalized reply body).
+    pub(crate) provider_response_payload: String,
+}
+
+impl UpstreamReply {
+    pub(crate) fn warp_routed(&self) -> bool {
+        self.warp.routed()
+    }
+
+    pub(crate) fn warp_429_terminal(&self) -> bool {
+        self.warp.terminal_429()
+    }
 }
 
 pub(crate) struct ForwardError {
@@ -460,6 +621,18 @@ pub(crate) struct ForwardError {
     pub(crate) source: String,
     pub(crate) connection_id: String,
     pub(crate) extra_activity: Box<[ActivityLeg]>,
+    /// The failed attempt's provider dial went through
+    /// the Warp egress (stamped at dispatch).
+    pub(crate) warp_routed: bool,
+    /// Exact provider request the failed attempt
+    /// dialed (full in); empty when not captured.
+    pub(crate) provider_request_payload: String,
+    pub(crate) provider_request_headers: BTreeMap<String, String>,
+    pub(crate) provider_response_payload: String,
+    /// Retained activity row id for this turn (0 when
+    /// unrecorded); lanes stamp the exact final client
+    /// error body onto it after rendering.
+    pub(crate) activity_id: i64,
     /// Outbound guardrail block (451): lanes answer the exact
     /// Go envelope instead of their lane error shape, and the
     /// failure is non-retryable by construction (the scan runs
@@ -494,6 +667,11 @@ pub(crate) fn governance_error(denial: governance::Denial, requested: &str) -> B
         source: String::new(),
         connection_id: String::new(),
         extra_activity: Box::default(),
+        warp_routed: false,
+        provider_request_payload: String::new(),
+        provider_request_headers: BTreeMap::new(),
+        provider_response_payload: String::new(),
+        activity_id: 0,
         guardrail_blocked: false,
         guardrail_stream_precommit: false,
         hook: None,
@@ -563,6 +741,11 @@ pub(crate) fn forward_error(status: i64, message: String) -> Box<ForwardError> {
         source: String::new(),
         connection_id: String::new(),
         extra_activity: Box::default(),
+        warp_routed: false,
+        provider_request_payload: String::new(),
+        provider_request_headers: BTreeMap::new(),
+        provider_response_payload: String::new(),
+        activity_id: 0,
         guardrail_blocked: false,
         guardrail_stream_precommit: false,
         hook: None,
@@ -596,6 +779,13 @@ pub(crate) fn guardrail_block_error(
     error.source.clone_from(&reply.source);
     error.connection_id.clone_from(&reply.connection_id);
     error.extra_activity = std::mem::take(&mut reply.extra_activity).into_boxed_slice();
+    error.warp_routed = reply.warp_routed();
+    error
+        .provider_request_payload
+        .clone_from(&reply.provider_request_payload);
+    error
+        .provider_request_headers
+        .clone_from(&reply.provider_request_headers);
     error.guardrail_blocked = true;
     error.guardrail_stream_precommit = stream_precommit;
     error

@@ -15,13 +15,118 @@ model providers, with an embedded dashboard, for coding tools.
 
 ### Added
 
-- **AntigravityCLI canonical naming:** provider id
+- **Caveman v5.1.0 exact:** Token Saver modes are now
+  Caveman / Ultracave / Megacave with the upstream
+  [JuliusBrussee/caveman](https://github.com/JuliusBrussee/caveman)
+  v5.1.0 skill prompts embedded verbatim builtin (no
+  external runtime); legacy lite/full/ultra/wenyan*
+  settings resolve to the new modes.
+
+- **Mr.Clean plugin** (Token Saver, default off):
+  [rawwff/mr-clean](https://github.com/rawwff/mr-clean)
+  lean Clean Code core injected on coding requests only
+  (non-coding turns inject nothing); the GoF catalog and
+  review checklist append only on explicit design-pattern
+  or code-review asks. Unmeasured style prompt, no savings
+  counted.
+
+- **Request Logs: Warp marker + full in/out.** Rows and
+  attempt legs that egressed through Warp carry a Warp chip
+  (search `warp` filters to them; pending rows stay unmarked
+  until the dial is known). The detail Pipeline now records
+  all four payloads — client request/response and the exact
+  provider request (body + redacted headers) and provider
+  response for every lane (Zen, Kilo, custom, Kiro,
+  Antigravity, MiniMax, media) — up to 1 MiB each instead of
+  32 KiB, so agent-sized prompts are no longer truncated;
+  retention (max 1000 detail rows) still bounds the total.
+
+- **Sidebar categories by task:** Gateway (Endpoint & Keys,
+  Providers, Models, Combos), Monitoring (Usage, Quotas,
+  Request Logs, Console Logs), Tools (Playground, Token Saver,
+  Evals), System (Security, Circuit Breakers, Settings).
+  Shorter consistent names; the command palette still matches
+  the former names (Quota Tracker, Combo & Vision Adapter,
+  Model Breakers) and shows each entry's category.
+
+- **Qoder + MiniMax Code daily check-in** loops (30-minute,
+  Settings toggles) claim per stored account with ledgers
+  and check-in-now routes; **MiniMax Code / Global**
+  provider: device OAuth, static models, Anthropic chat
+  lane, signed usage credits. Sites never share credentials.
+
+- **Transport resilience (all providers):** a pre-response
+  connect failure (DNS/TCP/TLS/proxy, e.g. OpenCode Zen
+  `client error (Connect)`) redials the identical request on
+  a fresh connection before surfacing or falling over to
+  another model (Warp lanes rotate egress instead); the
+  error names the failure kind, and Zen surfaces the full
+  cause chain. Live streams are no longer cut by a 120s
+  total timeout mid-generation, thinking pauses get a 180s
+  upstream-idle bound with client keepalives, and a stream
+  that ends without `[DONE]`/finish records
+  `stream_truncated` instead of ok. MiniMax chat gets the
+  standard 120s buffered bound (was 20s) and a mid-body cut
+  is a named 502, never a silently truncated reply.
+
+- **Disable Fallback** is complete: one model/account/endpoint
+  per request (identical-request connect redial and the
+  same-endpoint bare-429 shape repair only) —
+  stored first combo model (no round-robin/smart/fusion
+  ordering), first-priority account/connection even if
+  cooling down, one host/endpoint, no auth moved-system or
+  forced-refresh redial, no Warp reactive/proactive
+  rotation, no Zen identity rotation; media likewise first
+  model/connection only, and the error surfaces as-is.
+  Dead routing controls (connection fallback strategy,
+  force fallback, combo member attempt cap) are removed;
+  request logs cap at a hard maximum of 1000 detail records
+  (`maxRequestRecords` 1–1000; 0/over-max heals to 1000, the
+  usage ledger is never auto-pruned, Off records nothing)
+  with pause/new-rows and confirmed Clean; compression
+  analytics lists the latest 20 requests newest-first with
+  per-filter counts and separates RTK/dedup/compact/Headroom
+  savings instead of labelling everything RTK; dead Headroom
+  extras toggles are removed; Request Logs shows
+  running requests as pending rows, provider attempts as
+  numbered legs with provider/connection/status, and refreshes
+  live without blanking the table; custom models
+  route by node-id spelling as well as prefix, and disabled
+  models / caps overrides keyed by node id apply.
+  Request Logs follows the OmniRoute layout: Live/Paused pill
+  with stat badges (stored/running/ok/err/combo/keys),
+  refresh-cadence picker (2/5/10/30s), provider/model/API-key
+  facet filters and provider quick chips driving the server
+  query, correlation-ID filter with grouped latest-per-group
+  view and healed/failed group badges, sort menu, status-code
+  column, decluttered row chips, shown-rows totals footer,
+  and a TTFT-vs-generation timeline in the detail view.
+
+- **Antigravity canonical naming:** provider id
   `antigravity-cli`, models as `agy/…`. Legacy
   `antigravity`/`ag/…` spellings still route and stored
   accounts, combos and model lists heal to canonical.
   Permission (403) failures surface as 403 instead of a
   misleading credential-rejected 401, and failed attempts
   that fall over to a fallback now appear in request logs.
+  This is a direct Google sign-in lane, not the `agy` CLI.
+  Account failover now covers quota (429) as well as auth
+  (401/403) on Antigravity and Kiro, and key rejection /
+  quota on custom connections: a disabled or exhausted
+  first account/key no longer terminally fails a request
+  another active account can serve. Token Saver page
+  loading forever and Usage ⇄ Request Logs navigation
+  desync are fixed. A bare Antigravity 429
+  (`RESOURCE_EXHAUSTED` with no quota marker — a refusal
+  of the request content, e.g. a third-party agent system
+  prompt, at full quota while the playground probe
+  passes) now retries once on the same model/account/host
+  with the system instruction folded into the first user
+  turn; marked quota 429s stay terminal for account
+  failover. Bare tier catalog ids (`gemini-helium`,
+  `gemini-3.8-flash`, …) map to their served wire ids,
+  and free-tier quota no longer invents 100% per-model
+  rows from the model listing.
 
 - **Free lanes, zero config:** OpenCode Zen (`oc/…`) and Kilo
   Code (`kc/…`) with live catalogs, the Bun-exact TLS
@@ -152,6 +257,189 @@ model providers, with an embedded dashboard, for coding tools.
 
 ### Fixed
 
+- **OpenCode playground 429 died without rotating to a
+  clean IP:** reactive Warp hops were capped at the old
+  default 3 hops / 75s, so the 4th burnt egress surfaced
+  terminal 429 (reproduced locally: hop=3, 44s, dead).
+  Default is now 15 hops inside a 180s deadline and a
+  stored old-default `maxHops: 3` heals to 15.
+  Responses-wire Zen models also never rotated: the 429
+  shape check demanded the chat wire's `<env>` block,
+  which the responses transform never injects.
+
+- **Prune usage history grew the database file:**
+  manual prunes (usage history, Request Log details,
+  Clean) now compact after deleting (`VACUUM` +
+  truncating WAL checkpoint), and Compact Database
+  truncates the WAL too. A delete alone only appended
+  WAL frames and freelist pages, so the on-disk total
+  rose instead of shrinking; prune results report the
+  database size afterwards.
+
+- **MiniMax check-in always failed; Qoder quota read
+  0/∞:** the MiniMax sign-in panel requires an IANA
+  `timezone_id` (missing answered `invalid timezone_id`) —
+  status/claim now send the local zone, float/string panel
+  numerics parse, and the failure reason shows on the card
+  instead of tooltip-only. Qoder's org bucket names its
+  total `cap` (read as 0 and dropped), zeroed buckets no
+  longer render as exhausted `0 / ∞`, and the year-9999
+  no-expiry sentinel no longer counts down millions of
+  days; no reported bucket is a named message.
+
+- **Custom-provider caps still showed ctx=out:** manual
+  rows baked by an earlier import carried context == max
+  output == the listing context, a valid-looking pair the
+  contradictory-snapshot heal did not catch. That baked
+  pair now heals to the synced listing, and Adaption
+  hosted ids publish their exact 32,768 output cap when
+  the listing omits output or declares the whole window.
+
+- **Usage Analytics counted errors only in Errors Only
+  mode:** the mode gated the whole activity record, so
+  successful requests left no ledger or rollup row. It now
+  gates only the diagnostic detail row; successes still
+  count in analytics, quota and per-key usage.
+
+- **Request Logs / Usage Analytics blank on a full log
+  store:** stats, log-list, rollup and startup reads loaded
+  every retained row's payload stages (up to 1 MiB × 6 per
+  row × 1000 rows) under the store lock, so polls took
+  seconds-to-minutes, recording queued behind them, and
+  the daemon could OOM. Bulk reads are now payload-free;
+  payload stages load only for the one detail row opened,
+  and the in-memory recent ring no longer pins payloads.
+
+- **Warp countdown is the exact per-IP usage reset:**
+  a burnt egress now stores the upstream reset from its
+  own 429 (`Retry-After` / reset headers / body reset
+  fields) instead of a shared day countdown. Kilo's
+  anonymous per-IP quota is hourly, so Kilo burns no
+  longer show a 15h+ UTC-midnight countdown (legacy
+  day-stored Kilo entries heal to burn + 1h); Zen keeps
+  its UTC-day reset, exact when upstream sends it.
+
+- **Warp/Zen 429 rotation actually rotates the fingerprint:**
+  the TLS variant computed on identity rotation is now
+  applied on the wire (MLKEM / session-ticket ClientHello
+  variants), the rotation count persists across restarts
+  so UA pool + variant no longer reset to slot 0, and a
+  caller OpenCode UA is no longer downgraded to the pool.
+  Warp burnt egresses are scoped per model (one model's
+  quota 429 no longer burns the /64 for every model), and
+  429s are classified before burning: quota-shaped burns
+  and hops, session/transient hops without burning,
+  shape-invalid and `x-should-retry: false` surface.
+
+- Custom-provider rate limits (Adaption "Inference rate
+  limit reached for this user; retry after 60 seconds"
+  on first API use while the playground worked): the
+  declared output budget is clamped down to the catalog
+  cap before dialing (a stale/wrong advertised cap let
+  clients declare up to 1M output tokens, exceeding a
+  per-user TPM window by itself), and same-model retry
+  now reads a body-only "retry after N seconds" wait
+  instead of redialing at 1s/2s inside the window and
+  spending more of the user's budget on guaranteed 429s.
+
+- Request Logs detail Payloads tab now shows the JSON
+  in / sent at each stage like OmniRoute — client raw
+  request, translated OpenAI request, provider request,
+  raw provider response, normalized OpenAI response,
+  exact client response sent, pipeline error, and
+  provider/OpenAI/client event streams — as a collapsible
+  JSON tree (SSE frames parsed), instead of four
+  conflated plain-text blocks where the client response
+  duplicated the provider body. A stage a lane did not
+  capture is omitted, never relabelled. Pending rows
+  show JSON in + caller headers live and the open detail
+  follows the request to its completed/failed row;
+  failed rows carry every captured stage plus the error.
+- Completed live streams no longer record 499
+  `client_disconnected` (TokenHarbor): `[DONE]` now ends
+  the producer — pipeline terminal flushed, request
+  recorded ok — instead of waiting for upstream EOF
+  while the client closes on `[DONE]` and the upstream
+  holds the socket. A disconnect, idle timeout, or
+  transport cut after the finish/`[DONE]` chunk was
+  delivered likewise records ok; a disconnect
+  mid-generation still records 499.
+- MiniMax Code / Global quota now shows in the quota
+  tracker (credits balance plus M Plan interval/weekly
+  windows with reset times): the connections were filtered
+  out web-side, the usage reply shape did not match the
+  parser, string balances read as 0, and the M Plan windows
+  were never fetched. A credits refusal now keeps the
+  upstream message after "usage limit reached:" instead of
+  hiding which limit ran out.
+- Qoder / Qoder CN / Qoder Team quota now shows in the
+  quota tracker: connections join the eligible rows and
+  the usage read fetches personal, organization, and
+  add-on promo credits from the site's own openapi host
+  (an expired device token says re-authorize instead of
+  showing nothing).
+- Antigravity parallel tool calls no longer concatenate
+  into one invalid-JSON argument blob in omp: synthesized
+  tool-call ids are unique across the whole streamed turn
+  (they restarted at `call_0` per SSE frame, and omp
+  merges streaming calls by id), and an upstream Gemini
+  `functionCall.id` is preserved verbatim.
+- Request Logs pending rows show the model caps snapshot
+  (context window, max output, effort, thinking) captured
+  at ingress instead of "caps not recorded" until the
+  request completes.
+- RTK overhead on agent histories: identical tool outputs
+  resent every turn are served from a bounded in-memory
+  cache of compressed text (4 MiB, FIFO, keyed by
+  command/output digest + registry generation + disabled
+  set; raw/passthrough output is never stored, nothing is
+  logged or persisted) instead of re-running the engine
+  over the whole history per request. The walk is in
+  place (no history deep-clones), tool-call arguments are
+  only JSON-parsed when a command key can be present, and
+  the error scan / secret redaction / log-summary paths no
+  longer lowercase-allocate per line.
+- Custom providers sync models automatically like every
+  other provider: the compatible page renders the synced
+  /models list (with context/output/effort/vision caps)
+  and a Sync models button instead of the manual
+  import-preview choose flow, sync truth is reported for
+  custom nodes, and enabling/editing a connection or
+  node resyncs immediately. Manual add stays as the
+  no-/models-endpoint fallback.
+- API-key providers' Add Connection opens the API-key modal,
+  never an OAuth sign-in: the catalog flow decides (GLM's id
+  sat in the OAuth device-code list, so its Coding Plan key
+  field was unreachable), and the OAuth modal refuses
+  API-key-only providers outright.
+- MiniMax provider icon ships (`minimax.svg`): API, CN, and
+  MiniMax Code CN/Global (`mmc`/`mmg`) tiles no longer 404
+  to the initials badge.
+- MiniMax Code Sync Models works: the synced list now
+  publishes to `/v1/models` and the provider page (was
+  cached but never served, so sync looked like a no-op
+  and `mmc/…` requests 400'd unknown model); `mmc`/`mmg`
+  spellings resolve for sync and routing.
+- Qoder / Qoder CN / Qoder Team Sync Models works: each
+  active account fetches its COSY-signed model catalogue
+  (PAT exchanged for a job token first), the synced list
+  publishes as `qd/`/`qdcn/`/`qdteam/` models with caps,
+  and the provider page renders it with sync truth (was
+  no sync lane at all — Sync Models answered no active
+  connections).
+- Qoder / Qoder CN / Qoder Teams Add Connection works: the
+  device sign-in opens the account-selection page and polls
+  to completion (was stuck on "Waiting for popup
+  authorization…" — the backend answered the device start
+  with a named 501 and the modal kept spinning; a failed
+  start now shows its error instead).
+- Headroom setup: the built-in engine no longer shows Proxy
+  URL / Timeout fields (nothing to set — it runs in-process);
+  they appear only for the external proxy engine.
+- Navbar spacing is one rhythm again on touch devices:
+  sidebar items 32px with 2px gaps and 12/4 section labels
+  (no stacked margins, first label flush), bottom summary
+  aligned to the nav inset, and topbar actions all 32px.
 - Request logs: failed attempts that fall over (or retry)
   now record as error legs beside the final row instead of
   vanishing; stored detail rows prune oldest-first to

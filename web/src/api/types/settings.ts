@@ -59,13 +59,17 @@ export interface Settings {
   cavemanPreserveKeywords?: string
   ponytailEnabled?: boolean
   ponytailLevel?: string
+  /** REA allow: lawful reverse-engineering guidance injection, default off. */
+  reaAllowEnabled?: boolean
   adhdEnabled?: boolean
   adhdLevel?: string
+  /** Mr.Clean clean-code plugin (rawwff/mr-clean), default off. */
+  mrCleanEnabled?: boolean
+  mrCleanLevel?: string
   headroomEnabled?: boolean
   headroomEngine?: 'builtin' | 'external'
   headroomUrl?: string
   headroomTimeoutMs?: number
-  headroomKompress?: boolean
   /** Qoder / Qoder CN daily-credit check-in. */
   qoderCheckin?: boolean
   /** MiniMax Code daily check-in (每日签到). */
@@ -101,12 +105,15 @@ export interface Settings {
   samlAttributeEmail?: string
   samlAttributeName?: string
   /** Routing and network preferences (profile page). */
-  fallbackStrategy?: string
   comboStrategy?: string
   stickyRoundRobinLimit?: number
   comboStickyRoundRobinLimit?: number
-  /** Serve requests from the account that frees up first when all are cooling down. */
-  forceFallback?: boolean
+  /**
+   * Disable fallback: one model (stored combo head), one
+   * account/connection, one host/endpoint per request; no
+   * Warp/Zen rotation. Default off.
+   */
+  disableFallback?: boolean
   enableObservability?: boolean
   /** Global system prompt: prefix leads the system prompt, suffix ends it. */
   outboundProxyEnabled?: boolean

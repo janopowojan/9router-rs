@@ -43,6 +43,7 @@ pub(crate) async fn chat_completions(
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
+    let raw_capture = log_detail::bounded_raw_capture(&body);
     let (body, inbound_guard) = match guardrails_apply_chat(&state, identity.as_ref(), body) {
         Ok(pair) => pair,
         Err(response) => return *response,
@@ -57,7 +58,10 @@ pub(crate) async fn chat_completions(
         started,
         identity.as_ref(),
         &inbound_guard,
-        LiveLane::Chat,
+        LiveForward {
+            lane: LiveLane::Chat,
+            raw_client_request: &raw_capture,
+        },
     )
     .await
     {
@@ -69,12 +73,12 @@ pub(crate) async fn chat_completions(
             let mut builder = response_builder(live.status, Some("text/event-stream"));
             builder.streaming(live.body)
         }
-        Ok(ChatOutcome::Buffered(reply)) => {
+        Ok(ChatOutcome::Buffered(reply, activity_id)) => {
             // CPU-bound wire translation (responses decode, tool
             // filter) off the async workers.
             let request = parsed.clone();
             let (status, content_type, body) =
-                tokio::task::spawn_blocking(move || transform_chat_reply(reply, &request))
+                tokio::task::spawn_blocking(move || transform_chat_reply(*reply, &request))
                     .await
                     .unwrap_or_else(|_| {
                         (
@@ -84,6 +88,7 @@ pub(crate) async fn chat_completions(
                                 .to_vec(),
                         )
                     });
+            stamp_client_response(&state, activity_id, &body);
             reply_response(status, content_type.as_deref(), body)
         }
         Err(e) if e.governance.is_some() => {
@@ -92,7 +97,11 @@ pub(crate) async fn chat_completions(
         Err(e) if e.hook.is_some() => hook_rejection_response(&e),
         Err(e) if e.guardrail_stream_precommit => guardrails_stream_precommit_response(),
         Err(e) if e.guardrail_blocked => guardrails_outbound_block_response(),
-        Err(e) => error_response(e.status, &e.typ, &e.message, e.retry_after_ms),
+        Err(e) => {
+            let response = error_response(e.status, &e.typ, &e.message, e.retry_after_ms);
+            stamp_client_error(&state, &e, &response);
+            response
+        }
     }
 }
 
@@ -127,8 +136,43 @@ pub(crate) fn live_reply_response(live: LiveResponse) -> Response {
 /// stream (producer already spawned, completion
 /// recording owned by it).
 pub(crate) enum ChatOutcome {
-    Buffered(UpstreamReply),
+    /// Buffered reply plus its retained activity row id
+    /// (0 unrecorded) for final client-body stamping.
+    Buffered(Box<UpstreamReply>, i64),
     Live(LiveResponse),
+}
+
+/// Stamp the exact final body a lane is about to send
+/// onto the retained Request Logs row (`clientResponse`).
+pub(crate) fn stamp_client_response(state: &AppState, activity_id: i64, body: &[u8]) {
+    if activity_id <= 0 {
+        return;
+    }
+    if let Ok(mut store) = state.activity.lock() {
+        store.update_client_response(activity_id, &payload_text(body));
+    }
+}
+
+fn stamp_client_error(state: &AppState, error: &ForwardError, _response: &Response) {
+    // Generic lane error envelope is deterministic from
+    // the error fields; render the same JSON the lane
+    // sends (special guardrail/hook/governance envelopes
+    // keep their named gap: no clientResponse stamp).
+    let rendered = crate::client_error(
+        error.status,
+        &error.typ,
+        &error.message,
+        error.retry_after_ms,
+    );
+    let body = serde_json::json!({
+        "error": {
+            "message": error.message,
+            "type": rendered.typ,
+            "code": rendered.code,
+        }
+    })
+    .to_string();
+    stamp_client_response(state, error.activity_id, body.as_bytes());
 }
 
 /// Resolve the model/combo and forward one chat-shaped body with
@@ -210,15 +254,23 @@ pub(crate) async fn forward_chat(
         identity,
         inbound_guard,
         live_lane: None,
+        raw_client_request: "",
     })
     .await?
     {
-        ChatOutcome::Buffered(reply) => Ok(reply),
+        ChatOutcome::Buffered(reply, _) => Ok(*reply),
         ChatOutcome::Live(_) => Err(forward_error(
             502,
             "live stream committed on a buffered lane".to_string(),
         )),
     }
+}
+
+/// Live lane plus the exact caller body captured for
+/// Request Logs (`clientRawRequest`).
+pub(crate) struct LiveForward<'a> {
+    pub(crate) lane: LiveLane,
+    pub(crate) raw_client_request: &'a str,
 }
 
 /// Live-capable lane (chat/messages/responses): may
@@ -230,8 +282,12 @@ pub(crate) async fn forward_chat_live(
     started: std::time::Instant,
     identity: Option<&keys::AuthIdentity>,
     inbound_guard: &guardrails::InboundGuard,
-    lane: LiveLane,
+    live: LiveForward<'_>,
 ) -> Result<ChatOutcome, Box<ForwardError>> {
+    let LiveForward {
+        lane,
+        raw_client_request,
+    } = live;
     let kind = match &lane {
         LiveLane::Chat => "chat",
         LiveLane::Anthropic { .. } => "anthropic",
@@ -246,6 +302,7 @@ pub(crate) async fn forward_chat_live(
         identity,
         inbound_guard,
         live_lane: Some(lane),
+        raw_client_request,
     })
     .await
 }
@@ -259,6 +316,7 @@ struct ChatCoreArgs<'a> {
     identity: Option<&'a keys::AuthIdentity>,
     inbound_guard: &'a guardrails::InboundGuard,
     live_lane: Option<LiveLane>,
+    raw_client_request: &'a str,
 }
 
 async fn forward_chat_core(args: ChatCoreArgs<'_>) -> Result<ChatOutcome, Box<ForwardError>> {
@@ -271,6 +329,7 @@ async fn forward_chat_core(args: ChatCoreArgs<'_>) -> Result<ChatOutcome, Box<Fo
         identity,
         inbound_guard,
         live_lane,
+        raw_client_request,
     } = args;
     let mut ingress = prepare_forward(
         state,
@@ -279,6 +338,7 @@ async fn forward_chat_core(args: ChatCoreArgs<'_>) -> Result<ChatOutcome, Box<Fo
         identity,
         inbound_guard,
         live_lane,
+        raw_client_request,
     )
     .await?;
     let parsed_owned;
@@ -398,7 +458,7 @@ async fn finish_buffered(tail: BufferedTail<'_>) -> Result<ChatOutcome, Box<Forw
     {
         reply.body = masker.restore_body(&reply.body);
     }
-    record_and_settle(
+    let activity_id = record_and_settle(
         ingress.session_settle.as_deref(),
         &ForwardRecord {
             state,
@@ -417,7 +477,13 @@ async fn finish_buffered(tail: BufferedTail<'_>) -> Result<ChatOutcome, Box<Forw
         },
         &ingress.concurrency_permit,
     );
-    result.map(ChatOutcome::Buffered)
+    match result {
+        Ok(reply) => Ok(ChatOutcome::Buffered(Box::new(reply), activity_id)),
+        Err(mut error) => {
+            error.activity_id = activity_id;
+            Err(error)
+        }
+    }
 }
 
 /// Commit a live stream: producer owns activity,
@@ -482,7 +548,10 @@ fn commit_live(
             responses_wire: false,
             extra_activity: std::mem::take(&mut live.extra_activity),
             guardrail_stream_block: true,
-            warp_429_terminal: false,
+            warp: crate::WarpMark::new(false, live.warp_routed),
+            provider_request_payload: String::new(),
+            provider_request_headers: std::collections::BTreeMap::new(),
+            provider_response_payload: String::new(),
         };
         return Err((
             guardrail_block_error(&mut shim, 451, true),
@@ -509,6 +578,9 @@ fn commit_live(
         source: live.source.clone(),
         connection_id: live.connection_id.clone(),
         extra_activity: live.extra_activity.clone(),
+        warp_routed: live.warp_routed,
+        provider_request_payload: live.provider_request_payload.clone(),
+        provider_request_headers: live.provider_request_headers.clone(),
         detail: ingress.detail,
         response_headers: live.headers.clone(),
         ttft_ms: Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)),
@@ -540,6 +612,44 @@ struct ForwardIngress {
     detail: LogDetail,
 }
 
+/// Register the pending Request Logs row at ingress,
+/// with the caps/effort/thinking snapshot the completed
+/// row will record.
+fn register_flight(
+    state: &std::sync::Arc<AppState>,
+    client: &str,
+    requested: &str,
+    api_key_name: &str,
+    live_lane: Option<&LiveLane>,
+    detail: &LogDetail,
+) -> i64 {
+    let (context_window, max_output_tokens) = caps_of(state, requested, requested);
+    state.activity.lock().map_or(0, |mut store| {
+        store.start_request(activity::InFlight {
+            id: 0,
+            timestamp: now_ms(),
+            client: client.to_string(),
+            model: requested.to_string(),
+            requested_model: requested.to_string(),
+            upstream: source_of(state, requested),
+            kind: match live_lane {
+                Some(LiveLane::Anthropic { .. }) => "anthropic".to_string(),
+                Some(LiveLane::Responses { .. }) => "responses".to_string(),
+                _ => "chat".to_string(),
+            },
+            api_key_name: api_key_name.to_string(),
+            context_window,
+            max_output_tokens,
+            effort: detail.effort.clone(),
+            thinking: detail.thinking.clone(),
+            correlation_id: detail.correlation_id.clone(),
+            request_headers: detail.request_headers.clone(),
+            client_raw_request_payload: detail.client_raw_request_payload.clone(),
+            request_payload: detail.request_payload.clone(),
+        })
+    })
+}
+
 async fn prepare_forward(
     state: &std::sync::Arc<AppState>,
     caller_headers: &CallerHeaders,
@@ -547,6 +657,7 @@ async fn prepare_forward(
     identity: Option<&keys::AuthIdentity>,
     inbound_guard: &guardrails::InboundGuard,
     live_lane: Option<LiveLane>,
+    raw_client_request: &str,
 ) -> Result<ForwardIngress, Box<ForwardError>> {
     let (api_key_id, api_key_name, api_key_display) = identity.map_or_else(
         || (String::new(), String::new(), String::new()),
@@ -587,16 +698,23 @@ async fn prepare_forward(
         governance::gate_rate_queued(&state.rate_limiter, identity, now_ms(), prompt_estimate)
             .await
             .map_err(|denial| governance_error(denial, &requested))?;
-    let flight = state.activity.lock().map_or(0, |mut store| {
-        store.start_request(activity::InFlight {
-            id: 0,
-            timestamp: now_ms(),
-            client: client.clone(),
-            model: requested.clone(),
-            requested_model: requested.clone(),
-            upstream: source_of(state, &requested),
-        })
-    });
+    let detail = LogDetail::capture_gated_raw(
+        caller_headers,
+        parsed,
+        &state.activity.lock().map_or_else(
+            |_| "full".to_string(),
+            |store| store.retention_settings().mode.clone(),
+        ),
+        raw_client_request,
+    );
+    let flight = register_flight(
+        state,
+        &client,
+        &requested,
+        &api_key_name,
+        live_lane.as_ref(),
+        &detail,
+    );
     let hook_run = hook_run(state, identity);
     // G1 response-schema: compile the caller's
     // response_format.json_schema at ingress, where the
@@ -630,14 +748,6 @@ async fn prepare_forward(
                 .mask_allow_active(!inbound_guard.mask_allow.is_empty())
                 .post_hooks(!hook_run.lists.post.is_empty()),
         );
-    let detail = LogDetail::capture_gated(
-        caller_headers,
-        parsed,
-        &state.activity.lock().map_or_else(
-            |_| "full".to_string(),
-            |store| store.retention_settings().mode.clone(),
-        ),
-    );
     Ok(ForwardIngress {
         api_key_id,
         api_key_name,
@@ -716,8 +826,8 @@ fn record_and_settle(
     session_settle: Option<&str>,
     rec: &ForwardRecord<'_>,
     permit: &governance::ConcurrencyPermit,
-) {
-    record_forward(rec);
+) -> i64 {
+    let activity_id = record_forward(rec);
     if let Ok(reply) = rec.result
         && let Some(usage) = usage_from_reply(reply)
     {
@@ -736,6 +846,7 @@ fn record_and_settle(
             now_ms(),
         );
     }
+    activity_id
 }
 
 /// Owned completion state for a committed live stream:
@@ -758,6 +869,9 @@ struct LiveRecord {
     source: String,
     connection_id: String,
     extra_activity: Vec<ActivityLeg>,
+    warp_routed: bool,
+    provider_request_payload: String,
+    provider_request_headers: std::collections::BTreeMap<String, String>,
     detail: LogDetail,
     response_headers: std::collections::BTreeMap<String, String>,
     /// Time to first decisive frame, stamped at commit
@@ -776,7 +890,7 @@ struct LiveRecord {
 /// mid-stream passed through verbatim and records ok,
 /// buffered parity.
 fn record_live_legs(store: &mut activity::Store, record: &LiveRecord) {
-    for leg in &record.extra_activity {
+    for (index, leg) in record.extra_activity.iter().enumerate() {
         store.record(
             activity::Input {
                 kind: record.kind.clone(),
@@ -800,10 +914,21 @@ fn record_live_legs(store: &mut activity::Store, record: &LiveRecord) {
                 effort: record.detail.effort.clone(),
                 thinking: record.detail.thinking.clone(),
                 upstream_error: leg.upstream_error.clone(),
-                request_headers: record.detail.request_headers.clone(),
+                // Provider leg: never the client headers/payload
+                // relabelled; empty means not captured.
+                request_headers: leg.provider_request_headers.clone(),
                 response_headers: leg.response_headers.clone(),
                 correlation_id: record.detail.correlation_id.clone(),
-                request_payload: record.detail.request_payload.clone(),
+                attempt_index: if leg.attempt_index > 0 {
+                    leg.attempt_index
+                } else {
+                    i64::try_from(index + 1).unwrap_or(0)
+                },
+                started_at_ms: leg.started_at_ms,
+                provider_request_payload: leg.provider_request_payload.clone(),
+                provider_response_payload: leg.provider_response_payload.clone(),
+                provider_request_headers: leg.provider_request_headers.clone(),
+                warp_routed: leg.warp_routed,
                 leg: true,
                 ..activity::Input::default()
             },
@@ -814,21 +939,7 @@ fn record_live_legs(store: &mut activity::Store, record: &LiveRecord) {
 
 fn record_live_completion(record: &LiveRecord, outcome: &LiveOutcome) {
     let usage = outcome.usage;
-    // Pricing shim: activity_cost keys on source/model.
-    let shim = UpstreamReply {
-        status: 200,
-        content_type: None,
-        headers: std::collections::BTreeMap::new(),
-        body: Vec::new(),
-        model_id: record.model_id.clone(),
-        source: record.source.clone(),
-        connection_id: record.connection_id.clone(),
-        responses_wire: false,
-        extra_activity: Vec::new(),
-        guardrail_stream_block: false,
-        warp_429_terminal: false,
-    };
-    let cost = activity_cost(&record.state, &shim, usage);
+    let cost = live_cost(record, usage);
     let duration_ms = i64::try_from(record.started.elapsed().as_millis()).unwrap_or(i64::MAX);
     if let Ok(mut store) = record.state.activity.lock() {
         store.end_request(record.flight);
@@ -886,13 +997,45 @@ fn record_live_completion(record: &LiveRecord, outcome: &LiveOutcome) {
                 ttft_ms: record.ttft_ms,
                 stream_chunks: Some(outcome.stream_chunks),
                 request_payload: record.detail.request_payload.clone(),
-                response_payload: outcome.response_payload.clone(),
+                response_payload: outcome.provider_response_payload.clone(),
+                client_raw_request_payload: record.detail.client_raw_request_payload.clone(),
+                client_response_payload: outcome.response_payload.clone(),
+                attempt_index: i64::try_from(record.extra_activity.len() + 1).unwrap_or(0),
+                provider_request_payload: record.provider_request_payload.clone(),
+                provider_response_payload: outcome.provider_response_payload.clone(),
+                provider_request_headers: record.provider_request_headers.clone(),
+                warp_routed: record.warp_routed,
                 ..activity::Input::default()
             },
             now_ms(),
         );
         record_live_legs(&mut store, record);
     }
+    settle_live(record, usage, cost);
+}
+
+fn live_cost(record: &LiveRecord, usage: Option<dashboard::TokenUsage>) -> f64 {
+    // Pricing shim: activity_cost keys on source/model.
+    let shim = UpstreamReply {
+        status: 200,
+        content_type: None,
+        headers: std::collections::BTreeMap::new(),
+        body: Vec::new(),
+        model_id: record.model_id.clone(),
+        source: record.source.clone(),
+        connection_id: record.connection_id.clone(),
+        responses_wire: false,
+        extra_activity: Vec::new(),
+        guardrail_stream_block: false,
+        warp: crate::WarpMark::new(false, false),
+        provider_request_payload: String::new(),
+        provider_request_headers: std::collections::BTreeMap::new(),
+        provider_response_payload: String::new(),
+    };
+    activity_cost(&record.state, &shim, usage)
+}
+
+fn settle_live(record: &LiveRecord, usage: Option<dashboard::TokenUsage>, cost: f64) {
     if let Some(usage) = usage {
         record
             .permit
@@ -1067,6 +1210,13 @@ async fn apply_post_hooks(
                     );
                     error.extra_activity =
                         std::mem::take(&mut reply.extra_activity).into_boxed_slice();
+                    error.warp_routed = reply.warp_routed();
+                    error
+                        .provider_request_payload
+                        .clone_from(&reply.provider_request_payload);
+                    error
+                        .provider_request_headers
+                        .clone_from(&reply.provider_request_headers);
                     *result = Err(error);
                 }
             }
@@ -1107,10 +1257,11 @@ fn caps_of(state: &AppState, model: &str, requested: &str) -> (Option<i64>, Opti
 }
 
 /// Buffered reply body as detailed-log payload text
-/// (lossy, headroom over the store's 32 Ki cap; the
-/// store redacts secret keys/images and truncates).
+/// (lossy, headroom over the store's 1 Mi cap; the
+/// store redacts secret keys/images and truncates
+/// with a marker).
 fn payload_text(body: &[u8]) -> String {
-    const CAP: usize = 40_000;
+    const CAP: usize = 1_100_000;
     String::from_utf8_lossy(&body[..body.len().min(CAP)]).into_owned()
 }
 
@@ -1130,7 +1281,7 @@ fn record_legs(store: &mut activity::Store, rec: &ForwardRecord<'_>) {
         Ok(reply) => &reply.extra_activity,
         Err(error) => &error.extra_activity,
     };
-    for leg in legs {
+    for (index, leg) in legs.iter().enumerate() {
         store.record(
             activity::Input {
                 kind: rec.kind.to_string(),
@@ -1155,10 +1306,19 @@ fn record_legs(store: &mut activity::Store, rec: &ForwardRecord<'_>) {
                 effort: rec.detail.effort.clone(),
                 thinking: rec.detail.thinking.clone(),
                 upstream_error: leg.upstream_error.clone(),
-                request_headers: rec.detail.request_headers.clone(),
+                request_headers: leg.provider_request_headers.clone(),
                 response_headers: leg.response_headers.clone(),
                 correlation_id: rec.detail.correlation_id.clone(),
-                request_payload: rec.detail.request_payload.clone(),
+                attempt_index: if leg.attempt_index > 0 {
+                    leg.attempt_index
+                } else {
+                    i64::try_from(index + 1).unwrap_or(0)
+                },
+                started_at_ms: leg.started_at_ms,
+                provider_request_payload: leg.provider_request_payload.clone(),
+                provider_response_payload: leg.provider_response_payload.clone(),
+                provider_request_headers: leg.provider_request_headers.clone(),
+                warp_routed: leg.warp_routed,
                 ..activity::Input::default()
             },
             now_ms(),
@@ -1173,7 +1333,7 @@ fn record_guardrail_block(
     rec: &ForwardRecord<'_>,
     reply: &UpstreamReply,
     duration_ms: i64,
-) {
+) -> Option<i64> {
     // Post-commit streaming block: rec.client got the
     // settled prefix + lane terminal, but the turn
     // is a guardrail refusal — error row, verdict
@@ -1215,25 +1375,42 @@ fn record_guardrail_block(
             stream_chunks: buffered_stream_chunks(&reply.body),
             request_payload: rec.detail.request_payload.clone(),
             response_payload: payload_text(&reply.body),
+            client_raw_request_payload: rec.detail.client_raw_request_payload.clone(),
+            attempt_index: i64::try_from(reply.extra_activity.len() + 1).unwrap_or(0),
+            provider_request_payload: reply.provider_request_payload.clone(),
+            provider_response_payload: provider_response_of(reply),
+            provider_request_headers: reply.provider_request_headers.clone(),
+            warp_routed: reply.warp_routed(),
             ..activity::Input::default()
         },
         now_ms(),
-    );
+    )
 }
 
-fn record_main(store: &mut activity::Store, rec: &ForwardRecord<'_>, duration_ms: i64) {
+fn record_main(
+    store: &mut activity::Store,
+    rec: &ForwardRecord<'_>,
+    duration_ms: i64,
+) -> Option<i64> {
     match &rec.result {
         Ok(reply) if reply.guardrail_stream_block => {
-            record_guardrail_block(store, rec, reply, duration_ms);
+            record_guardrail_block(store, rec, reply, duration_ms)
         }
-        Ok(reply) if reply.warp_429_terminal => {
+        Ok(reply) if reply.warp_429_terminal() => {
             // Verbatim terminal 429: error row, not success.
             let (message, _) = upstream_error_parts(&reply.body, false);
             let mut error = forward_error(i64::from(reply.status), message);
             error.model.clone_from(&reply.model_id);
             error.source.clone_from(&reply.source);
             error.connection_id.clone_from(&reply.connection_id);
-            record_error(store, rec, &error, duration_ms);
+            error.warp_routed = reply.warp_routed();
+            error
+                .provider_request_payload
+                .clone_from(&reply.provider_request_payload);
+            error
+                .provider_request_headers
+                .clone_from(&reply.provider_request_headers);
+            record_error(store, rec, &error, duration_ms)
         }
         Ok(reply) => {
             let usage = usage_from_reply(reply);
@@ -1288,10 +1465,16 @@ fn record_main(store: &mut activity::Store, rec: &ForwardRecord<'_>, duration_ms
                     stream_chunks: buffered_stream_chunks(&reply.body),
                     request_payload: rec.detail.request_payload.clone(),
                     response_payload: payload_text(&reply.body),
+                    client_raw_request_payload: rec.detail.client_raw_request_payload.clone(),
+                    attempt_index: i64::try_from(reply.extra_activity.len() + 1).unwrap_or(0),
+                    provider_request_payload: reply.provider_request_payload.clone(),
+                    provider_response_payload: provider_response_of(reply),
+                    provider_request_headers: reply.provider_request_headers.clone(),
+                    warp_routed: reply.warp_routed(),
                     ..activity::Input::default()
                 },
                 now_ms(),
-            );
+            )
         }
         Err(error) => record_error(store, rec, error, duration_ms),
     }
@@ -1302,7 +1485,7 @@ fn record_error(
     rec: &ForwardRecord<'_>,
     error: &ForwardError,
     duration_ms: i64,
-) {
+) -> Option<i64> {
     let model = if error.model.is_empty() {
         rec.requested.clone()
     } else {
@@ -1373,22 +1556,44 @@ fn record_error(
                 Err(_) => None,
             },
             request_payload: rec.detail.request_payload.clone(),
+            client_raw_request_payload: rec.detail.client_raw_request_payload.clone(),
             response_payload: match &rec.result {
                 Ok(reply) => payload_text(&reply.body),
                 Err(_) => error.message.clone(),
             },
+            attempt_index: i64::try_from(error.extra_activity.len() + 1).unwrap_or(0),
+            provider_request_payload: error.provider_request_payload.clone(),
+            provider_response_payload: match &rec.result {
+                Ok(reply) => provider_response_of(reply),
+                Err(_) => error.provider_response_payload.clone(),
+            },
+            provider_request_headers: error.provider_request_headers.clone(),
+            warp_routed: error.warp_routed,
             ..activity::Input::default()
         },
         now_ms(),
-    );
+    )
 }
 
-pub(crate) fn record_forward(rec: &ForwardRecord<'_>) {
+pub(crate) fn record_forward(rec: &ForwardRecord<'_>) -> i64 {
     let duration_ms = i64::try_from(rec.started.elapsed().as_millis()).unwrap_or(i64::MAX);
     if let Ok(mut store) = rec.state.activity.lock() {
         store.end_request(rec.flight);
         record_legs(&mut store, rec);
-        record_main(&mut store, rec, duration_ms);
+        return record_main(&mut store, rec, duration_ms).unwrap_or(0);
+    }
+    0
+}
+
+/// Provider-stage response: the raw upstream body the
+/// lane captured at the dial when it has one, else the
+/// normalized reply body (direct chat-wire lanes, where
+/// normalized == provider wire).
+fn provider_response_of(reply: &UpstreamReply) -> String {
+    if reply.provider_response_payload.is_empty() {
+        payload_text(&reply.body)
+    } else {
+        reply.provider_response_payload.clone()
     }
 }
 

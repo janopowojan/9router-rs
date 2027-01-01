@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
   import {
     api,
     getAuthHeaders,
@@ -38,6 +37,7 @@
   import Card from '../../shared/ui/Card.svelte'
   import { emailPrivacy, formatEmailLabel } from '../../shared/lib/privacy'
   import { mergeRecent, nodeNameIndex, parseComboDefs, type ComboDef } from './overviewData'
+  import { mergeRowsById, type LogRow } from './requestLog'
   interface Props {
     connections?: ProviderConnection[]
     providerNodes?: ProviderNode[]
@@ -54,12 +54,11 @@
 
   // Cache and Compression Analytics became sections of this page (issue #200),
   // each with a tab of its own, so a reload on /dashboard/usage/cache restores
-  // that section. Overview and Details share one path and keep their state
-  // here instead.
-  // The initial value is read once, on purpose: `tab` is the tab the router
-  // resolved on mount, and re-reading it later would yank the user off a
-  // section they picked after a browser-back navigation restored the old path.
-  let section = $state<UsageSection>(untrack(() => USAGE_SECTION_BY_TAB[tab] ?? 'overview'))
+  // that section. Request Logs (details) has its own route/System entry too.
+  // The URL/tab is the single source of truth: all four tabs share one
+  // component instance in App, so a local section state desyncs from the
+  // sidebar/URL on switch (body stayed, or the push effect bounced back).
+  const section = $derived<UsageSection>(USAGE_SECTION_BY_TAB[tab] ?? 'overview')
   let period = $state<Period>('today')
   // Request Logs keep their own window, defaulting to all recorded
   // requests: sharing the Overview's 'today' hid every request from
@@ -96,13 +95,6 @@
     'overview.comboFlow',
   ] as const
   const overviewLive = $derived(OVERVIEW_LIVE_PANELS.some((id) => isPanelVisible(id)))
-
-  // Choosing a section has to move the URL when that section owns one, or the
-  // next reload silently drops back to Overview.
-  $effect(() => {
-    const desired = USAGE_SECTION_BY_VALUE[section]
-    if (desired && desired !== tab) onNavigate(desired)
-  })
 
   let stats = $state<StatsData>({})
   let activeRequests = $state<ActiveRequestItem[]>([])
@@ -215,28 +207,40 @@
   // Same guard for the paged table: two quick page clicks resolve out of
   // order, and the older response would flip the pager back to its page.
   const detailsGuard = createStaleGuard()
-  async function loadDetails(page = 1, window: Period = detailsPeriod) {
+  // Server-side search/status (the API filters before paging;
+  // client filtering over one 50-row page hid older matches).
+  let detailsQuery = $state('')
+  let detailsStatus = $state('')
+  async function loadDetails(page = 1, window: Period = detailsPeriod, silent = false) {
     const seq = detailsGuard.next()
-    detailsLoading = true
-    detailsError = ''
+    // Silent (live-tail poll) refresh must never unmount the
+    // table: no loading flag, rows merge by id in place.
+    if (!silent) {
+      detailsLoading = true
+      detailsError = ''
+    }
     try {
-      // 50 matches the table's pagination arithmetic; at 20 the pager
-      // hid rows 21+ behind a Next button that never appeared.
       const limit = 50
       const offset = (page - 1) * limit
-      const res = await api.getRequestDetails(limit, offset, window)
+      const res = await api.getRequestDetails(limit, offset, window, detailsQuery, detailsStatus)
       if (!detailsGuard.isCurrent(seq)) return
       if (res && Array.isArray(res.details)) {
-        details = res.details
+        details =
+          silent && page === detailsPage
+            ? (mergeRowsById(details as LogRow[], res.details as LogRow[]) as RequestDetailItem[])
+            : res.details
         detailsTotal = res.total || 0
         detailsPage = page
+        if (silent) detailsError = ''
       }
     } catch (err) {
       if (!detailsGuard.isCurrent(seq)) return
-      detailsError = normalizeLastError(err) || 'Request details could not be loaded.'
-      console.error('Failed to load request details:', err)
+      if (!silent) {
+        detailsError = normalizeLastError(err) || 'Request Logs could not be loaded.'
+        console.error('Failed to load Request Logs:', err)
+      }
     } finally {
-      if (detailsGuard.isCurrent(seq)) detailsLoading = false
+      if (!silent && detailsGuard.isCurrent(seq)) detailsLoading = false
     }
   }
 
@@ -546,7 +550,10 @@
 <!-- The section picker, defined once here and handed to the sections that put
      it in their own header row beside their own controls (issue #209). -->
 {#snippet sectionMenu()}
-  <SectionMenu {section} onSectionChange={(next) => (section = next)} />
+  <SectionMenu
+    {section}
+    onSectionChange={(next) => onNavigate(USAGE_SECTION_BY_VALUE[next] ?? 'analytics')}
+  />
 {/snippet}
 
 <!-- Request Logs window selector, rendered inside the table card's
@@ -780,7 +787,12 @@
       {detailsLoading}
       {detailsError}
       onPageChange={(page) => loadDetails(page, detailsPeriod)}
-      onRefresh={() => loadDetails(detailsPage, detailsPeriod)}
+      onRefresh={(silent) => loadDetails(detailsPage, detailsPeriod, silent)}
+      onServerFilter={(q, status) => {
+        detailsQuery = q
+        detailsStatus = status === 'all' ? '' : status
+        loadDetails(1, detailsPeriod, true)
+      }}
       {providerNodes}
       {connections}
     />

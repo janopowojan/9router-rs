@@ -190,17 +190,15 @@ pub(crate) async fn api_models_caps(State(state): State, uri: Uri) -> Response {
     // Custom node (id or prefix): caps from its synced list,
     // keyed by the published prefixed id (bare alias too).
     if let Some((node, _)) = crate::routes::custom::resolve_custom_node(&state, &provider) {
-        let mut caps = serde_json::Map::new();
-        let synced = synced_snapshot(&state);
-        for model in catalog.iter().filter(|m| m.source == node.prefix) {
-            // Shared synced overlay — same caps source as
-            // every other surface.
-            let entry = crate::dashboard::models::caps_entry_resolved(model, &raw, &synced);
-            caps.insert(model.id.clone(), entry.clone());
-            if let Some(bare) = model.id.strip_prefix(&format!("{}/", node.prefix)) {
-                caps.entry(bare.to_string()).or_insert(entry);
-            }
-        }
+        // Synced rows plus manual-only custom rows, one
+        // resolver for both.
+        let caps = crate::dashboard::models::custom_node_caps(
+            &catalog,
+            &raw,
+            &node.id,
+            &node.prefix,
+            &synced_snapshot(&state),
+        );
         // Same canonical identity as provider-models:
         // built-in nodes report the catalog id, not the
         // internal node id, once seeded.
@@ -475,21 +473,26 @@ fn custom_catalog_models<'a>(state: &AppState, catalog: &'a [ModelDef]) -> Vec<&
 /// Disabled check for a custom model: bucket keyed by prefix,
 /// entries prefixed (inventory toggle) or bare.
 fn custom_disabled(raw: &serde_json::Map<String, Value>, model: &ModelDef) -> bool {
-    let Some(ids) = raw
-        .get("disabledModels")
-        .and_then(Value::as_object)
-        .and_then(|buckets| buckets.get(&model.source))
-        .and_then(Value::as_array)
-    else {
+    let buckets = raw.get("disabledModels").and_then(Value::as_object);
+    let Some(buckets) = buckets else { return false };
+    let mut keys = vec![model.source.as_str()];
+    keys.extend(model.aliases.iter().filter_map(|a| a.split('/').next()));
+    let ids: Vec<&Value> = keys
+        .iter()
+        .filter_map(|k| buckets.get(*k).and_then(Value::as_array))
+        .flatten()
+        .collect();
+    if ids.is_empty() {
         return false;
-    };
+    }
     let bare = model
         .id
         .strip_prefix(&format!("{}/", model.source))
         .unwrap_or(&model.id);
-    ids.iter()
-        .filter_map(Value::as_str)
-        .any(|id| id.trim() == model.id || id.trim() == bare)
+    ids.iter().filter_map(|v| v.as_str()).any(|id| {
+        let id = id.trim();
+        id == model.id || id == bare || model.aliases.iter().any(|a| a == id)
+    })
 }
 
 /// Append one inventory group per custom node (provider =

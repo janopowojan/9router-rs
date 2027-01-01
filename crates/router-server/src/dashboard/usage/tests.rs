@@ -5,9 +5,10 @@ use crate::activity::{Event, InFlight, Tz, days_from_civil};
 use super::chart::model_family_name;
 use super::mapping::{DAY_MS, HOUR_MS};
 use super::{
-    cache_entries_view, cache_stats_view, chart_view, compression_analytics_view,
-    connection_usage_view, dashboard_view, request_detail_view, request_details_view, stats_view,
-    stream_payload, usage_api_keys_view,
+    DetailsQuery, cache_entries_view, cache_stats_view, chart_view, compression_analytics_view,
+    connection_usage_view, dashboard_view, pending_detail_view, request_detail_view,
+    request_details_view, request_details_with_pending, stats_view, stream_payload,
+    usage_api_keys_view,
 };
 
 /// 2026-12-22T10:00:00Z.
@@ -306,7 +307,7 @@ fn empty_store_shapes() {
     let details = request_details_view(&[], None, None, "", now(), &tz);
     assert_eq!(
         details,
-        json!({"details": [], "total": 0, "limit": 50, "offset": 0})
+        json!({"details": [], "total": 0, "limit": 50, "offset": 0, "pending": 0})
     );
     let stream = stream_payload(&[], &[], now());
     assert_eq!(stream["activeRequests"], json!([]));
@@ -323,6 +324,7 @@ fn stream_payload_active_recent_pending() {
         model: "big-pickle".to_string(),
         requested_model: "combo/fast".to_string(),
         upstream: "zen".to_string(),
+        ..InFlight::default()
     };
     let mut recent_error = event(7, now() - 1000, "kilo", "kilo-auto/free", "error");
     recent_error.input_tokens = 10;
@@ -357,13 +359,14 @@ fn connection_usage_and_empty_analytics() {
     assert_eq!(zen["quotaWindow"]["windowSeconds"], json!(86_400));
     assert_eq!(zen["quotaWindow"]["scope"], json!("per-ip-utc-day"));
     assert_eq!(
-        zen["quotas"]["per_ip_utc_day"]["name"],
-        json!("Per-IP cooldown (UTC day)")
+        zen["quotas"]["per_ip_cooldown"]["name"],
+        json!("Per-IP cooldown (UTC-day)")
     );
     let (status, kilo) = connection_usage_view("kilocode");
     assert_eq!(status, 200);
     assert_eq!(kilo["provider"], json!("kilo"));
-    assert_eq!(kilo["quotaWindow"]["windowSeconds"], json!(86_400));
+    assert_eq!(kilo["quotaWindow"]["windowSeconds"], json!(3_600));
+    assert_eq!(kilo["quotaWindow"]["scope"], json!("per-ip-hour"));
     assert_eq!(connection_usage_view("").0, 400);
     // Unknown/non-quota provider: 200 empty named, no 404 spam.
     let (status, view) = connection_usage_view("b0b0-gemini");
@@ -441,9 +444,10 @@ fn compression_analytics_aggregates_rtk_events() {
     let plain = event(3, now(), "zen", "big-pickle", "ok");
     let events = vec![a, b, plain];
     let view = compression_analytics_view(&events, Some("24h"), None, now(), &tz);
-    // R7 gain summary: totals preserved, top filter,
-    // discontinuity stated.
-    assert_eq!(view["rtkGain"]["totalTokensSaved"], json!(250));
+    // R7 gain summary: RTK category sums only (220, not
+    // the 250 request total), top filter, discontinuity
+    // stated.
+    assert_eq!(view["rtkGain"]["totalTokensSaved"], json!(220));
     assert_eq!(view["rtkGain"]["runs"], json!(2));
     assert_eq!(view["rtkGain"]["estimator"], json!("bytes/4"));
     assert_eq!(
@@ -462,6 +466,7 @@ fn compression_analytics_aggregates_rtk_events() {
     assert_eq!(view["avgSavingsPct"], json!(15));
     assert_eq!(view["avgDurationMs"], json!(200));
     assert_eq!(view["byMode"]["rtk"]["count"], json!(2));
+    assert_eq!(view["byMode"]["rtk"]["tokensSaved"], json!(220));
     assert_eq!(view["byProvider"]["opencode"]["tokensSaved"], json!(200));
     assert!(
         view["byProvider"]["opencode"]
@@ -479,9 +484,22 @@ fn compression_analytics_aggregates_rtk_events() {
         json!(3)
     );
     assert_eq!(view["trend"].as_array().unwrap().len(), 2);
-    assert_eq!(view["topSavers"][0]["tokensSaved"], json!(200));
-    assert_eq!(view["topSavers"][0]["compressedTokens"], json!(800));
-    assert_eq!(view["topSavers"][0]["mode"], json!("rtk"));
+    // Recent requests: newest first, even though the
+    // newest saved less (50 < 200) — not a biggest list.
+    assert!(view.get("topSavers").is_none());
+    assert_eq!(view["recentRequests"][0]["requestId"], json!("2"));
+    assert_eq!(view["recentRequests"][0]["tokensSaved"], json!(50));
+    assert_eq!(view["recentRequests"][1]["requestId"], json!("1"));
+    assert_eq!(view["recentRequests"][1]["compressedTokens"], json!(800));
+    assert_eq!(view["recentRequests"][1]["mode"], json!("rtk"));
+    assert_eq!(
+        view["recentRequests"][1]["filters"][0]["filter"],
+        json!("git-status")
+    );
+    assert_eq!(
+        view["recentRequests"][1]["filters"][0]["tokensSaved"],
+        json!(180)
+    );
     // Unbounded: no trend (Go), totals kept.
     let all = compression_analytics_view(&events, Some("all"), None, now(), &tz);
     assert_eq!(all["trend"], json!([]));
@@ -491,6 +509,67 @@ fn compression_analytics_aggregates_rtk_events() {
     assert_eq!(stats["totalTokensSaved"], json!(250));
     let none = stats_view(&events[2..], &[], "24h", None, now(), &tz);
     assert!(none.get("totalTokensSaved").is_none());
+}
+
+#[test]
+fn compression_modes_separate_non_rtk_savers() {
+    let tz = Tz::fixed(0);
+    let cat = |saved: i64| crate::tokensaver::rtk::CategoryCount {
+        count: 1,
+        tokens_saved: saved,
+        compressed_outputs: 1,
+    };
+    // Dedup-only and headroom-only savers must not be
+    // labelled RTK anywhere: byMode, row mode, rtkGain,
+    // or byRtkCategory.
+    let mut dedup = event(1, now() - 2000, "zen", "big-pickle", "ok");
+    dedup.tokens_saved = 90;
+    dedup.rtk_original_tokens = 900;
+    dedup
+        .rtk_category_counts
+        .insert("dedup".to_string(), cat(90));
+    let mut headroom = event(2, now() - 1000, "zen", "big-pickle", "ok");
+    headroom.tokens_saved = 70;
+    headroom.rtk_original_tokens = 700;
+    headroom
+        .rtk_category_counts
+        .insert("headroom".to_string(), cat(70));
+    let mut mixed = event(3, now(), "zen", "big-pickle", "ok");
+    mixed.tokens_saved = 100;
+    mixed.rtk_original_tokens = 1000;
+    mixed
+        .rtk_category_counts
+        .insert("git-status".to_string(), cat(60));
+    mixed
+        .rtk_category_counts
+        .insert("compact".to_string(), cat(40));
+    let view = compression_analytics_view(&[dedup, headroom, mixed], Some("24h"), None, now(), &tz);
+    assert_eq!(view["byMode"]["dedup"]["tokensSaved"], json!(90));
+    assert_eq!(view["byMode"]["headroom"]["tokensSaved"], json!(70));
+    assert_eq!(view["byMode"]["compact"]["tokensSaved"], json!(40));
+    assert_eq!(view["byMode"]["rtk"]["count"], json!(1));
+    assert_eq!(view["byMode"]["rtk"]["tokensSaved"], json!(60));
+    assert_eq!(view["rtkGain"]["totalTokensSaved"], json!(60));
+    assert_eq!(view["rtkGain"]["runs"], json!(1));
+    assert!(view["byRtkCategory"].get("dedup").is_none());
+    assert!(view["byRtkCategory"].get("headroom").is_none());
+    assert!(view["byRtkCategory"].get("compact").is_none());
+    // Newest first: mixed, headroom, dedup.
+    let modes: Vec<&str> = view["recentRequests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["mode"].as_str().unwrap())
+        .collect();
+    assert_eq!(modes, ["mixed", "headroom", "dedup"]);
+    assert_eq!(
+        view["recentRequests"][0]["filters"][0]["filter"],
+        json!("git-status")
+    );
+    assert_eq!(
+        view["recentRequests"][0]["filters"][1]["filter"],
+        json!("compact")
+    );
 }
 
 #[test]
@@ -669,4 +748,228 @@ fn detail_payloads_ttft_tps_columns() {
     );
     assert_eq!(detail["request"]["messages"][0]["content"], json!("hi"));
     assert_eq!(detail["response"]["content"], json!("hello"));
+}
+
+#[test]
+fn request_logs_pending_rows_merge_filter_and_detail() {
+    let tz = Tz::fixed(0);
+    let flight = InFlight {
+        id: 9,
+        timestamp: now() - 5_000,
+        client: "omp".to_string(),
+        model: "big-pickle".to_string(),
+        requested_model: "combo/fast".to_string(),
+        upstream: "zen".to_string(),
+        kind: "chat".to_string(),
+        context_window: Some(1_048_576),
+        max_output_tokens: Some(65_536),
+        effort: "high".to_string(),
+        thinking: "on".to_string(),
+        correlation_id: "corr-pending".to_string(),
+        request_headers: [("user-agent".to_string(), "omp".to_string())]
+            .into_iter()
+            .collect(),
+        client_raw_request_payload:
+            r#"{"system":"raw in","messages":[{"role":"user","content":"hi"}]}"#.to_string(),
+        request_payload:
+            r#"{"messages":[{"role":"system","content":"raw in"},{"role":"user","content":"hi"}]}"#
+                .to_string(),
+        ..InFlight::default()
+    };
+    let query = |status: &'static str| DetailsQuery {
+        limit: None,
+        offset: None,
+        period: "all",
+        q: "",
+        status,
+    };
+    let view = request_details_with_pending(
+        &seeded(),
+        std::slice::from_ref(&flight),
+        &query(""),
+        now(),
+        &tz,
+    );
+    assert_eq!(view["pending"], json!(1));
+    assert_eq!(view["total"], json!(7));
+    let first = &view["details"][0];
+    assert_eq!(first["status"], json!("pending"));
+    assert_eq!(first["pending"], json!(true));
+    assert_eq!(first["elapsedMs"], json!(5_000));
+    assert_eq!(first["client"], json!("omp"));
+    // Status filters: pending isolates, ok/error exclude.
+    let only = request_details_with_pending(
+        &seeded(),
+        std::slice::from_ref(&flight),
+        &query("pending"),
+        now(),
+        &tz,
+    );
+    assert_eq!(only["total"], json!(1));
+    let ok = request_details_with_pending(
+        &seeded(),
+        std::slice::from_ref(&flight),
+        &query("ok"),
+        now(),
+        &tz,
+    );
+    assert!(
+        ok["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] != "pending")
+    );
+    // By-id pending detail answers live, not 404.
+    let detail = pending_detail_view(&[flight], "pending-9-big-pickle", now()).unwrap();
+    assert_eq!(detail["detail"]["status"], json!("pending"));
+    assert_eq!(detail["detail"]["elapsedMs"], json!(5_000));
+    // Pending rows carry the ingress caps snapshot, not
+    // "caps not recorded" (device 2027-01-01).
+    assert_eq!(first["caps"]["contextWindow"], json!(1_048_576));
+    assert_eq!(first["caps"]["maxOutputTokens"], json!(65_536));
+    assert_eq!(detail["detail"]["caps"]["effort"], json!("high"));
+    assert_eq!(detail["detail"]["caps"]["thinking"], json!("on"));
+    // Pending detail shows JSON in + caller headers live;
+    // later stages stay null until complete/failed.
+    assert_eq!(first["correlationId"], json!("corr-pending"));
+    assert_eq!(
+        detail["detail"]["pipelinePayloads"]["clientRawRequest"]["system"],
+        json!("raw in")
+    );
+    assert_eq!(
+        detail["detail"]["pipelinePayloads"]["openaiRequest"]["messages"][0]["role"],
+        json!("system")
+    );
+    assert_eq!(
+        detail["detail"]["pipelinePayloads"]["providerRequest"],
+        Value::Null
+    );
+    assert_eq!(
+        detail["detail"]["requestHeaders"]["user-agent"],
+        json!("omp")
+    );
+    assert_eq!(
+        detail["detail"]["request"]["headers"]["user-agent"],
+        json!("omp")
+    );
+}
+
+#[test]
+fn request_logs_provider_attempt_fields() {
+    let mut leg = event(11, now(), "zen", "big-pickle", "error");
+    leg.leg = true;
+    leg.attempt_index = 1;
+    leg.started_at_ms = now() - 2_000;
+    leg.connection_id = "opencode".to_string();
+    leg.upstream_error = "HTTP 429".to_string();
+    leg.provider_response_payload = r#"{"error":"rate limited"}"#.to_string();
+    let (status, view) = request_detail_view(&[leg], &format!("{}-big-pickle", now()));
+    assert_eq!(status, 200);
+    let detail = &view["detail"];
+    assert_eq!(detail["attemptIndex"], json!(1));
+    assert_eq!(detail["leg"], json!(true));
+    assert_eq!(
+        detail["pipelinePayloads"]["providerResponse"],
+        json!({"error": "rate limited"})
+    );
+    // Not captured stays null, never the client payload.
+    assert_eq!(detail["pipelinePayloads"]["providerRequest"], Value::Null);
+    assert_eq!(detail["pipelinePayloads"]["clientRequest"], Value::Null);
+}
+
+#[test]
+fn request_logs_warp_marker_and_full_in_out() {
+    let tz = Tz::fixed(0);
+    let mut row = event(21, now(), "zen", "big-pickle", "ok");
+    row.warp_routed = true;
+    row.request_payload = r#"{"messages":[{"role":"user","content":"client in"}]}"#.to_string();
+    row.response_payload = r#"{"choices":[{"message":{"content":"client out"}}]}"#.to_string();
+    row.provider_request_payload =
+        r#"{"model":"big-pickle","messages":[{"role":"user","content":"provider in"}]}"#
+            .to_string();
+    row.provider_response_payload =
+        r#"{"choices":[{"message":{"content":"provider out"}}]}"#.to_string();
+    row.provider_request_headers
+        .insert("authorization".to_string(), "[REDACTED]".to_string());
+    let mut direct = event(22, now() - 1000, "kilo", "kilo-auto/free", "ok");
+    direct.warp_routed = false;
+    // List row carries the marker; q=warp matches only routed rows.
+    let query = DetailsQuery {
+        limit: None,
+        offset: None,
+        period: "all",
+        q: "warp",
+        status: "",
+    };
+    let page = request_details_with_pending(&[row.clone(), direct], &[], &query, now(), &tz);
+    assert_eq!(page["total"], json!(1));
+    assert_eq!(page["details"][0]["warpRouted"], json!(true));
+    // Detail: marker + all four pipeline payloads (full in/out).
+    let (status, view) = request_detail_view(&[row], &format!("{}-big-pickle", now()));
+    assert_eq!(status, 200);
+    let detail = &view["detail"];
+    assert_eq!(detail["warpRouted"], json!(true));
+    assert_eq!(
+        detail["pipelinePayloads"]["clientRequest"]["messages"][0]["content"],
+        json!("client in")
+    );
+    assert_eq!(
+        detail["pipelinePayloads"]["providerRequest"]["messages"][0]["content"],
+        json!("provider in")
+    );
+    assert_eq!(
+        detail["pipelinePayloads"]["providerResponse"]["choices"][0]["message"]["content"],
+        json!("provider out")
+    );
+    assert_eq!(
+        detail["pipelinePayloads"]["clientResponse"]["choices"][0]["message"]["content"],
+        json!("client out")
+    );
+    assert_eq!(
+        detail["providerRequestHeaders"]["authorization"],
+        json!("[REDACTED]")
+    );
+}
+
+#[test]
+fn request_logs_failed_row_complete_stage_separation() {
+    // Every stage distinct: raw Anthropic JSON in,
+    // translated OpenAI, provider JSON sent, raw provider
+    // error, normalized error, exact client error sent.
+    let mut row = event(31, now(), "antigravity", "agy/gemini-helium-high", "error");
+    row.kind = "anthropic".to_string();
+    row.status_code = Some(429);
+    row.upstream_error = "usage limit reached".to_string();
+    row.client_raw_request_payload =
+        r#"{"system":"raw","messages":[{"role":"user","content":"hi"}]}"#.to_string();
+    row.request_payload =
+        r#"{"messages":[{"role":"system","content":"raw"},{"role":"user","content":"hi"}]}"#
+            .to_string();
+    row.provider_request_payload = r#"{"request":{"contents":[]}}"#.to_string();
+    row.provider_response_payload = r#"{"error":{"code":429,"message":"quota"}}"#.to_string();
+    row.response_payload = "usage limit reached".to_string();
+    row.client_response_payload =
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#
+            .to_string();
+    row.request_headers
+        .insert("x-api-key".to_string(), "sk-secret".to_string());
+    let (status, view) = request_detail_view(&[row], &format!("{}-agy/gemini-helium-high", now()));
+    assert_eq!(status, 200);
+    let detail = &view["detail"];
+    let stages = &detail["pipelinePayloads"];
+    assert_eq!(stages["clientRawRequest"]["system"], json!("raw"));
+    assert_eq!(
+        stages["openaiRequest"]["messages"][0]["role"],
+        json!("system")
+    );
+    assert!(stages["providerRequest"].get("request").is_some());
+    assert_eq!(stages["providerResponse"]["error"]["code"], json!(429));
+    assert_eq!(stages["openaiResponse"], json!("usage limit reached"));
+    assert_eq!(
+        stages["clientResponse"]["error"]["type"],
+        json!("rate_limit_error")
+    );
+    assert_eq!(stages["error"]["status"], json!(429));
+    assert_eq!(detail["requestHeaders"]["x-api-key"], json!("[REDACTED]"));
 }
