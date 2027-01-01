@@ -10,8 +10,9 @@ use router_providers::zen_catalog::ModelDef;
 use serde_json::{Value, json};
 
 use super::{
-    KiroData, call_with_port, credential_ids_for_model, ensure_fresh, identity_headers,
-    load_credentials_for, strip_variant, text, url,
+    KiroData, call_with_port, credential_ids_for_model, discover_and_persist_profile,
+    effective_profile_arn, ensure_fresh, identity_headers, load_credentials_for, strip_variant,
+    text, url,
 };
 use super::{eventstream, schema};
 use crate::forward::auth::{
@@ -840,14 +841,17 @@ async fn send_chat_account(
     let mut creds = prepare_account(state, model, connection_id).await?;
     let mut refreshed = false;
     loop {
-        let data = KiroData::parse(&creds.data);
+        let mut data = KiroData::parse(&creds.data);
         let api_key = data.auth_method == "api-key";
-        let profile = if api_key {
-            ""
-        } else {
-            data.profile_arn.as_str()
-        };
-        let body = build_request(parsed, &model.id, profile);
+        // OAuth/social/IdC connections may lack a persisted
+        // profileArn; discover + persist the real one (as
+        // usage_for does), else fall back to the shared default
+        // per auth method — upstream 400s without profileArn.
+        if data.profile_arn.is_empty() && !api_key {
+            discover_and_persist_profile(state, &creds, &mut data).await;
+        }
+        let profile = effective_profile_arn(&data);
+        let body = build_request(parsed, &model.id, &profile);
         let mut last_error = String::new();
         let mut unauthorized = false;
         for kind in endpoint_kinds(disable_fallback) {
@@ -1199,14 +1203,17 @@ async fn send_chat_live_account(
     let mut creds = prepare_account(state, model, connection_id).await?;
     let mut refreshed = false;
     loop {
-        let data = KiroData::parse(&creds.data);
+        let mut data = KiroData::parse(&creds.data);
         let api_key = data.auth_method == "api-key";
-        let profile = if api_key {
-            ""
-        } else {
-            data.profile_arn.as_str()
-        };
-        let body = build_request(parsed, &model.id, profile);
+        // OAuth/social/IdC connections may lack a persisted
+        // profileArn; discover + persist the real one (as
+        // usage_for does), else fall back to the shared default
+        // per auth method — upstream 400s without profileArn.
+        if data.profile_arn.is_empty() && !api_key {
+            discover_and_persist_profile(state, &creds, &mut data).await;
+        }
+        let profile = effective_profile_arn(&data);
+        let body = build_request(parsed, &model.id, &profile);
         let mut last_error = String::new();
         let mut unauthorized = false;
         for kind in endpoint_kinds(disable_fallback) {

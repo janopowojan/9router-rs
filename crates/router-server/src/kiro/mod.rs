@@ -86,6 +86,42 @@ impl KiroData {
     }
 }
 
+/// Account-bound auth methods must never use a shared default
+/// profileArn (it belongs to another account -> 403).
+fn account_bound_auth(auth_method: &str) -> bool {
+    matches!(
+        auth_method,
+        "api-key" | "api_key" | "external_idp" | "external-idp"
+    )
+}
+
+/// Shared default profileArn for an auth method, used when no
+/// per-connection ARN could be resolved. Upstream now requires an
+/// explicit `profileArn` on every call (400 "profileArn is
+/// required" when absent); ported from 9router-pro
+/// (`resolveDefaultProfileArn`).
+pub(super) fn default_profile_arn(auth_method: &str) -> &'static str {
+    if matches!(auth_method, "google" | "github") {
+        "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
+    } else {
+        "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX"
+    }
+}
+
+/// Effective profileArn for a chat request: the connection's own
+/// ARN when present; empty for account-bound auth; otherwise the
+/// shared default for the auth method.
+pub(super) fn effective_profile_arn(data: &KiroData) -> String {
+    if !data.profile_arn.is_empty() {
+        return data.profile_arn.clone();
+    }
+    if account_bound_auth(&data.auth_method) {
+        String::new()
+    } else {
+        default_profile_arn(&data.auth_method).to_string()
+    }
+}
+
 /// Upstream base override for local stub smoke only:
 /// loopback http bases are honored, anything else ignored
 /// (never a dashboard-steerable SSRF seam).
@@ -554,7 +590,7 @@ pub async fn usage(state: &AppState) -> Result<Value, String> {
 /// Named failure; never a fabricated quota.
 type UsageAttempt = (&'static str, String, Vec<(String, String)>, Option<Value>);
 
-async fn discover_and_persist_profile(
+pub(super) async fn discover_and_persist_profile(
     state: &AppState,
     creds: &crate::providers::oauth::OAuthCredentials,
     data: &mut KiroData,
@@ -887,6 +923,32 @@ pub(super) fn url_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_profile_arn_fallbacks() {
+        let mut data = KiroData::default();
+        // OAuth/social/IdC without a stored ARN: shared default
+        // (400 "profileArn is required" upstream otherwise).
+        data.auth_method = "builder-id".into();
+        assert_eq!(
+            effective_profile_arn(&data),
+            "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX"
+        );
+        data.auth_method = "google".into();
+        assert_eq!(
+            effective_profile_arn(&data),
+            "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
+        );
+        // Account-bound auth never gets the shared default.
+        data.auth_method = "api-key".into();
+        assert_eq!(effective_profile_arn(&data), "");
+        data.auth_method = "external_idp".into();
+        assert_eq!(effective_profile_arn(&data), "");
+        // A stored ARN always wins.
+        data.auth_method = "api-key".into();
+        data.profile_arn = "arn:aws:codewhisperer:us-east-1:1:profile/X".into();
+        assert_eq!(effective_profile_arn(&data), data.profile_arn);
+    }
 
     #[test]
     fn warp_client_builder_with_and_without_port() {
