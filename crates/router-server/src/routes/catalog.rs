@@ -169,6 +169,7 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
             }));
         }
         publish_tencent_synced(state, &store, &mut models);
+        publish_agentastic_synced(state, &mut models);
         publish_qoder_synced(state, &store, &mut models);
     }
     models
@@ -204,6 +205,25 @@ fn publish_tencent_synced(
             model
         }));
     }
+}
+
+/// Agentastic publishes its static free list with an active
+/// connection, `agt/{bare}` prefixed.
+fn publish_agentastic_synced(state: &AppState, models: &mut Vec<ModelDef>) {
+    if !crate::agentastic::has_active(state) {
+        return;
+    }
+    let alias = crate::agentastic::PREFIX;
+    models.extend(crate::agentastic::models().into_iter().map(|mut model| {
+        let bare = model
+            .id
+            .strip_prefix(&format!("{alias}/"))
+            .unwrap_or(&model.id)
+            .to_string();
+        model.id = format!("{alias}/{bare}");
+        model.source = crate::agentastic::PROVIDER.into();
+        model
+    }));
 }
 
 /// Qoder sites publish their synced `COSY` catalogue only
