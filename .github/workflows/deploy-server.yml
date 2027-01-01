@@ -1,0 +1,61 @@
+# Builds x86_64-linux 9router-rs and scp's the binary to the server
+# (secrets DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY), so testing a
+# fresh build never means downloading artifacts through a slow ISP.
+# Runs after the TermFold ARM64 workflow completes on main, or by hand.
+name: Deploy binary to server
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["TermFold Linux ARM64"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-server-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Build dashboard
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Build x86_64 binary
+        run: cargo build --release -p router-cli
+      - name: Deploy to server over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST" && test -n "$DEPLOY_USER" && test -n "$DEPLOY_SSH_KEY"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          BIN=target/release/9router-rs
+          LOCAL_SHA=$(sha256sum "$BIN" | cut -d' ' -f1)
+          scp -i ~/.ssh/deploy_key "$BIN" "$DEPLOY_USER@$DEPLOY_HOST:~/bin/9router-rs.new"
+          ssh -i ~/.ssh/deploy_key "$DEPLOY_USER@$DEPLOY_HOST" \
+            "chmod +x ~/bin/9router-rs.new && mv ~/bin/9router-rs.new ~/bin/9router-rs && sha256sum ~/bin/9router-rs"
+          echo "local sha256:  $LOCAL_SHA"
+          echo "Deployed to $DEPLOY_USER@$DEPLOY_HOST:~/bin/9router-rs"
