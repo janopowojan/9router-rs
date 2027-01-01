@@ -460,6 +460,13 @@ struct CodeBuddyModel {
     efforts: &'static str,
 }
 
+// Static snapshot of CodeBuddy's product-config chat models
+// (copilot.tencent.com/v3/config, fetched 2026-12-16), ported 1:1 from
+// VansRouter's codebuddyModelData.js CODEBUDDY_MODELS_SNAPSHOT with
+// codebuddyCatalog.js semantics: unavailable ids (glm-5.0/glm-4.7/
+// hy4-preview-x) excluded from the published list, kimi-k2.8-preview
+// context clamped to its 300k effective default. Aliases from the
+// snapshot are not published as separate rows (JS lists ids only).
 const CODEBUDDY_MODELS: &[CodeBuddyModel] = &[
     CodeBuddyModel {
         id: "hy4std",
