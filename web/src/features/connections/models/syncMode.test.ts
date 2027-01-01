@@ -110,9 +110,9 @@ describe('cf/glm/ollama synced list (Harry 2026-12-31)', () => {
       expect(isSyncedListProvider(id)).toBe(true)
       const synced = [{ id: 'm1', free: true }]
       expect(builtinModelsFor(id, synced, [{ id: 'static' }])).toEqual(synced)
-      expect(
-        syncMetaLine(id, { synced: true, freeOnly: false, modelCount: 1 })
-      ).toContain('1 models')
+      expect(syncMetaLine(id, { synced: true, freeOnly: false, modelCount: 1 })).toContain(
+        '1 models'
+      )
     }
     // Free-only menu only where it can succeed.
     expect(isBuiltinSyncProvider('cf')).toBe(true)
@@ -120,14 +120,33 @@ describe('cf/glm/ollama synced list (Harry 2026-12-31)', () => {
     expect(isBuiltinSyncProvider('ollama')).toBe(false)
   })
 
+  it('renders the synced list and meta for Tencent lanes + Agentastic', () => {
+    for (const id of [
+      'workbuddy',
+      'workbuddy-cn',
+      'codebuddy-cn',
+      'codebuddy-intl',
+      'agentastic',
+    ]) {
+      expect(isSyncedListProvider(id)).toBe(true)
+      const synced = [{ id: 'm1' }]
+      expect(builtinModelsFor(id, synced, [{ id: 'static' }])).toEqual(synced)
+      expect(syncMetaLine(id, { synced: true, freeOnly: false, modelCount: 4 })).toContain(
+        '4 models'
+      )
+      // Paid plan lists: no free-only menu.
+      expect(isBuiltinSyncProvider(id)).toBe(false)
+    }
+  })
+
   it('renders the synced list and meta for MiniMax Code CN/Global', () => {
     for (const id of ['minimax-code', 'minimax-code-global']) {
       expect(isSyncedListProvider(id)).toBe(true)
       const synced = [{ id: 'MiniMax-M3' }]
       expect(builtinModelsFor(id, synced, [{ id: 'static' }])).toEqual(synced)
-      expect(
-        syncMetaLine(id, { synced: true, freeOnly: false, modelCount: 4 })
-      ).toContain('4 models')
+      expect(syncMetaLine(id, { synced: true, freeOnly: false, modelCount: 4 })).toContain(
+        '4 models'
+      )
       // Paid list: no free-only menu, one Sync button.
       expect(isBuiltinSyncProvider(id)).toBe(false)
     }
@@ -142,9 +161,9 @@ describe('custom compatible node auto-sync', () => {
       'custom-embedding-voy',
     ]) {
       expect(isCustomNodeId(id)).toBe(true)
-      expect(
-        syncMetaLine(id, { synced: true, freeOnly: false, modelCount: 3 })
-      ).toContain('3 models')
+      expect(syncMetaLine(id, { synced: true, freeOnly: false, modelCount: 3 })).toContain(
+        '3 models'
+      )
       expect(syncMetaLine(id, { synced: false })).toContain('sync automatically')
     }
     expect(isCustomNodeId('openrouter')).toBe(false)

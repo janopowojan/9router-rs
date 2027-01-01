@@ -39,6 +39,17 @@ export const SYNCED_LIST_PROVIDERS = [
   'qoder',
   'qoder-cn',
   'qoder-team',
+  // Tencent lanes (WorkBuddy/CodeBuddy): /v3/config syncs per
+  // account server-side; without this the page fell back to the
+  // empty static registry and showed no models even though
+  // /v1/models carried the synced wb/… list.
+  'workbuddy',
+  'workbuddy-cn',
+  'codebuddy-cn',
+  'codebuddy-intl',
+  // Agentastic: per-account Responses-wire listing syncs
+  // server-side the same way.
+  'agentastic',
 ] as const
 
 /**
