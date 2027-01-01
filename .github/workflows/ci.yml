@@ -1,8 +1,10 @@
 name: CI
 
-# Manual only: local verification first, CI confirms. No per-commit runs,
-# no cache storage, failures land in the run summary — never as issues.
+# Runs on every push to main, plus manual dispatch. No cache storage,
+# failures land in the run summary — never as issues.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
