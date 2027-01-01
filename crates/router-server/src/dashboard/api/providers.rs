@@ -107,6 +107,22 @@ fn antigravity_catalog_entry() -> Value {
     })
 }
 
+fn oauth_tencent_entry(id: &str, name: &str, alias: &str, website: &str) -> Value {
+    json!({"id": id, "name": name, "alias": alias, "modelPrefix": alias,
+        "category": "oauth", "icon": "key", "serviceKinds": ["llm"],
+        "website": website, "authType": "oauth-device",
+        "signInMethods": ["device-code", "import-token"],
+        "notice": {"signupUrl": website, "text": "RISK_NOTICE: routing through a third-party proxy may violate provider terms; connect only if you accept the risk."}})
+}
+
+fn agentastic_catalog_entry() -> Value {
+    json!({"id": "agentastic", "name": "Agentastic", "alias": "agt", "modelPrefix": "agt",
+        "category": "oauth", "icon": "key", "serviceKinds": ["llm"],
+        "website": "https://agentastic.ai", "authType": "oauth-pkce",
+        "signInMethods": ["oauth-pkce", "import-token"],
+        "notice": {"signupUrl": "https://agentastic.ai", "text": "RISK_NOTICE: routing through a third-party proxy may violate provider terms; connect only if you accept the risk."}})
+}
+
 fn oauth_device_entry(id: &str, name: &str, alias: &str, website: &str) -> Value {
     json!({"id": id, "name": name, "alias": alias, "modelPrefix": alias,
         "category": "oauth", "icon": "key", "serviceKinds": ["llm"],
@@ -183,6 +199,26 @@ pub fn catalog_view() -> Value {
             "gh",
             "https://github.com/features/copilot",
         ),
+        oauth_tencent_entry("workbuddy", "WorkBuddy", "wb", "https://www.workbuddy.ai"),
+        oauth_tencent_entry(
+            "workbuddy-cn",
+            "WorkBuddy CN",
+            "wbcn",
+            "https://www.workbuddy.cn",
+        ),
+        oauth_tencent_entry(
+            "codebuddy-cn",
+            "CodeBuddy CN",
+            "cbcn",
+            "https://copilot.tencent.com",
+        ),
+        oauth_tencent_entry(
+            "codebuddy-intl",
+            "CodeBuddy Intl",
+            "cbai",
+            "https://www.codebuddy.ai",
+        ),
+        agentastic_catalog_entry(),
     ];
     let apikey: Vec<Value> = crate::providers::builtin::BUILTINS
         .into_iter()
@@ -240,7 +276,8 @@ pub fn parse_positive_int_query(value: &str, fallback: i64) -> i64 {
 
 /// Usage-supported provider order (`sortProviderConnections`
 /// groups by it; unlisted providers sort after, by name).
-const USAGE_SUPPORTED_PROVIDERS: [&str; 41] = [
+const USAGE_SUPPORTED_PROVIDERS: [&str; 44] = [
+    "agentastic",
     "antigravity-cli",
     "claude",
     "clinepass",
@@ -279,6 +316,8 @@ const USAGE_SUPPORTED_PROVIDERS: [&str; 41] = [
     "synthetic",
     "trae",
     "vercel-ai-gateway",
+    "workbuddy",
+    "workbuddy-cn",
     "xiaomi-mimo",
     "zed",
     "zcode",
@@ -297,7 +336,7 @@ pub struct ClientQuery<'a> {
 /// `OAuth` providers whose per-connection usage route is implemented
 /// (`GET /api/usage/{id}`); only these rows join the quota tracker's
 /// eligible list, so the page never renders a card it cannot read.
-const QUOTA_TRACKER_OAUTH_PROVIDERS: [&str; 8] = [
+const QUOTA_TRACKER_OAUTH_PROVIDERS: [&str; 13] = [
     "kiro",
     "antigravity-cli",
     "antigravity",
@@ -306,6 +345,11 @@ const QUOTA_TRACKER_OAUTH_PROVIDERS: [&str; 8] = [
     "qoder",
     "qoder-cn",
     "qoder-team",
+    "workbuddy",
+    "workbuddy-cn",
+    "codebuddy-cn",
+    "codebuddy-intl",
+    "agentastic",
 ];
 
 /// Quota-tracker eligible: `OAuth` with usage route, plus

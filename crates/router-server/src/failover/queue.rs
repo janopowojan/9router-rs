@@ -68,6 +68,14 @@ pub fn resolve_entry<'a>(catalog: &'a [ModelDef], entry: &str) -> Option<&'a Mod
             "agy" | "ag" | "antigravity" | "antigravity-cli" => Some("antigravity-cli"),
             "mmc" | "minimax-code" => Some("minimax-code"),
             "mmg" | "minimax-code-global" => Some("minimax-code-global"),
+            "wb" | "workbuddy" => Some("workbuddy"),
+            "wbcn" | "workbuddy-cn" => Some("workbuddy-cn"),
+            "cbcn" | "codebuddy-cn" => Some("codebuddy-cn"),
+            "cbai" | "codebuddy-intl" => Some("codebuddy-intl"),
+            "agt" | "agentastic" => Some("agentastic"),
+            "qd" | "qoder" => Some("qoder"),
+            "qdcn" | "qoder-cn" => Some("qoder-cn"),
+            "qdteam" | "qoder-team" => Some("qoder-team"),
             _ => None,
         };
         if let Some(source) = source {

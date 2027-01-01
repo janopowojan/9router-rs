@@ -354,6 +354,8 @@ impl SendPolicy {
 /// stays truthful.
 pub(crate) fn warp_routed_for(state: &AppState, source: &str) -> bool {
     !source.starts_with("minimax-code")
+        && !crate::tencent::PROVIDERS.contains(&source)
+        && source != "agentastic"
         && source != "ollama-local"
         && crate::fresh_stored(state).warp.lane_enabled(source)
 }
@@ -555,7 +557,16 @@ pub(crate) async fn send_once(
     // auth/sync/usage/project direct, 429 terminal.
     if matches!(
         model.source.as_str(),
-        "kiro" | "antigravity-cli" | "antigravity" | "minimax-code" | "minimax-code-global"
+        "kiro"
+            | "antigravity-cli"
+            | "antigravity"
+            | "minimax-code"
+            | "minimax-code-global"
+            | "workbuddy"
+            | "workbuddy-cn"
+            | "codebuddy-cn"
+            | "codebuddy-intl"
+            | "agentastic"
     ) {
         let mut outcome = send_oauth_lane(
             state,
@@ -657,6 +668,16 @@ async fn send_oauth_lane(
         )
         .await
         .map(|reply| SendOutcome::Buffered(Box::new(reply)));
+    }
+    if crate::tencent::PROVIDERS.contains(&model.source.as_str()) {
+        return crate::tencent::send_chat(state, model, &parsed_json, disable_fallback, capture)
+            .await
+            .map(|reply| SendOutcome::Buffered(Box::new(reply)));
+    }
+    if model.source == "agentastic" {
+        return crate::agentastic::send_chat(state, model, &parsed_json, disable_fallback, capture)
+            .await
+            .map(|reply| SendOutcome::Buffered(Box::new(reply)));
     }
     if live_stream {
         return if model.source == "kiro" {

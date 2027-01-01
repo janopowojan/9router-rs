@@ -15,6 +15,13 @@ model providers, with an embedded dashboard, for coding tools.
 
 ### Added
 
+- **WorkBuddy / CodeBuddy / Agentastic providers:**
+  WorkBuddy (global + CN) and CodeBuddy (CN + Intl) device
+  sign-in with token refresh rotation, model sync (`wb/`,
+  `wbcn/`, `cbcn/`, `cbai/`), quota rows and chat; Agentastic
+  browser PKCE login with three free Particle models
+  (`agt/`), usage rows and Responses-wire chat.
+
 - **Caveman v5.1.0 exact:** Token Saver modes are now
   Caveman / Ultracave / Megacave with the upstream
   [JuliusBrussee/caveman](https://github.com/JuliusBrussee/caveman)

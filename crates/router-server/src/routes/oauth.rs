@@ -84,6 +84,15 @@ pub(crate) async fn api_oauth_pkce_authorize(req: HttpRequest) -> Response {
     if provider == "chatgpt" {
         return error_response(501, oauth::OAUTH_GAP);
     }
+    if provider == "agentastic" {
+        if !oauth::ack_ok_query(&get) {
+            return error_response(403, &oauth::ack_error(&provider));
+        }
+        return match crate::agentastic::authorize() {
+            Ok(view) => json_response(200, &view),
+            Err((status, message)) => error_response(status, &message),
+        };
+    }
     if let Some(gap) = oauth::shell_gap(&provider) {
         return error_response(501, &gap);
     }
@@ -100,6 +109,51 @@ pub(crate) async fn api_oauth_pkce_authorize(req: HttpRequest) -> Response {
     }
 }
 
+async fn agentastic_exchange(
+    state: &crate::AppState,
+    payload: &serde_json::Map<String, Value>,
+) -> Response {
+    if !ack_ok(payload) {
+        return error_response(403, &oauth::ack_error("agentastic"));
+    }
+    let exchanged = match crate::agentastic::exchange(
+        &body_text(payload, &["code", "authCode"]),
+        &body_text(payload, &["codeVerifier", "code_verifier"]),
+    )
+    .await
+    {
+        Ok(exchanged) => exchanged,
+        Err((status, message)) => return error_response(status, &message),
+    };
+    let name = exchanged.name.clone();
+    let email = exchanged.email.clone();
+    let stored = store_import(
+        state,
+        &OAuthImport {
+            id_prefix: "agentastic-",
+            provider: "agentastic",
+            auth_type: "oauth",
+            name: &exchanged.name,
+            access: &exchanged.access,
+            refresh: &exchanged.refresh,
+            email: &exchanged.email,
+            machine_id: "",
+            expires_at_ms: exchanged.expires_at_ms,
+            data: &exchanged.data,
+        },
+    );
+    match stored {
+        Ok(id) => json_response(
+            200,
+            &json!({
+                "status": "authorized", "id": id, "connectionId": id,
+                "provider": "agentastic", "name": name, "email": email,
+            }),
+        ),
+        Err(response) => *response,
+    }
+}
+
 /// `POST /api/oauth/pkce/exchange`
 pub(crate) async fn api_oauth_pkce_exchange(
     State(state): State,
@@ -107,6 +161,9 @@ pub(crate) async fn api_oauth_pkce_exchange(
     body: String,
 ) -> Response {
     let payload = body_map(&body);
+    if body_text(&payload, &["provider"]) == "agentastic" {
+        return agentastic_exchange(&state, &payload).await;
+    }
     let (scheme, host) = scheme_host(&req);
     let exchange = match oauth::resolve_exchange(&payload, &scheme, &host) {
         Ok(exchange) => exchange,
@@ -569,6 +626,17 @@ pub(crate) async fn api_oauth_device_start(body: String) -> Response {
     if crate::qoder::PROVIDERS.contains(&provider.as_str()) {
         return kiro_result(crate::qoder::device_start(&provider));
     }
+    if crate::tencent::PROVIDERS.contains(&provider.as_str()) {
+        if !ack_ok(&map) {
+            return error_response(
+                403,
+                "Tencent WorkBuddy/CodeBuddy are proprietary products and routing them \
+                 through a third-party proxy may violate their terms; acknowledge the \
+                 risk (tosAck) to connect. Default off.",
+            );
+        }
+        return kiro_result(crate::tencent::device_start(&provider).await);
+    }
     if provider != "kiro" {
         return error_response(501, oauth::OAUTH_GAP);
     }
@@ -592,10 +660,14 @@ pub(crate) async fn api_oauth_device_poll(State(state): State, body: String) -> 
     if crate::checkin::MINIMAX_PROVIDERS.contains(&body_text(&map, &["provider"]).as_str()) {
         return kiro_result(crate::checkin::minimax_device_poll(&state, &session).await);
     }
-    if crate::qoder::PROVIDERS.contains(&body_text(&map, &["provider"]).as_str()) {
+    let provider = body_text(&map, &["provider"]);
+    if crate::qoder::PROVIDERS.contains(&provider.as_str()) {
         return kiro_result(crate::qoder::device_poll(&state, &session).await);
     }
-    if body_text(&map, &["provider"]) != "kiro" {
+    if crate::tencent::PROVIDERS.contains(&provider.as_str()) {
+        return kiro_result(crate::tencent::device_poll(&state, &provider, &session).await);
+    }
+    if provider != "kiro" {
         return error_response(501, oauth::OAUTH_GAP);
     }
     kiro_result(crate::kiro::device_poll(&state, &session).await)

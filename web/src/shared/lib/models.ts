@@ -59,6 +59,8 @@ export const PROVIDER_ID_TO_ALIAS: Record<string, string> = {
   'cloudflare-ai': 'cf',
   'codebuddy-cn': 'cbcn',
   'codebuddy-intl': 'cbai',
+  agentastic: 'agt',
+  'workbuddy-cn': 'wbcn',
   chatgpt: 'cgt',
   codex: 'cx',
   cohere: 'cohere',

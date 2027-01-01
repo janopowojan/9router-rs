@@ -73,6 +73,11 @@ pub(crate) fn oauth_provider_models_for(
         "qoder" | "qd" => ("qoder", "qd/"),
         "qoder-cn" | "qdcn" => ("qoder-cn", "qdcn/"),
         "qoder-team" | "qdteam" => ("qoder-team", "qdteam/"),
+        "workbuddy" | "wb" => ("workbuddy", "wb/"),
+        "workbuddy-cn" | "wbcn" => ("workbuddy-cn", "wbcn/"),
+        "codebuddy-cn" | "cbcn" => ("codebuddy-cn", "cbcn/"),
+        "codebuddy-intl" | "cbai" => ("codebuddy-intl", "cbai/"),
+        "agentastic" | "agt" => ("agentastic", "agt/"),
         _ => ("antigravity-cli", "agy/"),
     };
     let models: Vec<Value> = catalog_snapshot(state)
@@ -85,12 +90,19 @@ pub(crate) fn oauth_provider_models_for(
         .collect();
     let active_ids = match provider {
         "kiro" => crate::kiro::active_ids(state),
-        "minimax-code" | "minimax-code-global" | "qoder" | "qoder-cn" | "qoder-team" => {
-            crate::checkin::active_accounts(state, &[provider])
-                .into_iter()
-                .map(|creds| creds.id)
-                .collect()
-        }
+        "minimax-code"
+        | "minimax-code-global"
+        | "qoder"
+        | "qoder-cn"
+        | "qoder-team"
+        | "workbuddy"
+        | "workbuddy-cn"
+        | "codebuddy-cn"
+        | "codebuddy-intl" => crate::checkin::active_accounts(state, &[provider])
+            .into_iter()
+            .map(|creds| creds.id)
+            .collect(),
+        "agentastic" => crate::agentastic::active_ids(state),
         _ => crate::antigravity::active_ids(state),
     };
     let (lane, connections) = state.model_sync.lock().map_or_else(

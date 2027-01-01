@@ -22,6 +22,7 @@
 pub(crate) use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activity;
+pub(crate) mod agentastic;
 pub mod auth;
 pub(crate) mod checkin;
 pub mod dashboard;
@@ -29,6 +30,7 @@ pub(crate) mod error;
 pub mod evals;
 pub mod failover;
 pub(crate) mod minimax_usage;
+pub(crate) mod tencent;
 pub use forward::executor as combo_exec;
 pub(crate) mod antigravity;
 pub(crate) mod forward;

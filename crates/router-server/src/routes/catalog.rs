@@ -168,9 +168,42 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
                 model
             }));
         }
+        publish_tencent_synced(state, &store, &mut models);
         publish_qoder_synced(state, &store, &mut models);
     }
     models
+}
+
+/// Tencent lanes (WorkBuddy/CodeBuddy): default-off; a
+/// synced list wins, the static list publishes before first
+/// sync, `wb/`/`wbcn/`/`cbcn/`/`cbai/` prefixed.
+fn publish_tencent_synced(
+    state: &AppState,
+    store: &crate::sync::models::Store,
+    models: &mut Vec<ModelDef>,
+) {
+    for provider in crate::tencent::PROVIDERS {
+        if crate::checkin::active_accounts(state, &[provider]).is_empty() {
+            continue;
+        }
+        let synced = store.lane(provider);
+        let lane_models = if synced.synced_at_ms.is_some() && !synced.models.is_empty() {
+            synced.models
+        } else {
+            crate::tencent::models(provider)
+        };
+        let alias = crate::tencent::prefix(provider);
+        models.extend(lane_models.into_iter().map(|mut model| {
+            let bare = model
+                .id
+                .strip_prefix(&format!("{alias}/"))
+                .unwrap_or(&model.id)
+                .to_string();
+            model.id = format!("{alias}/{bare}");
+            model.source = provider.into();
+            model
+        }));
+    }
 }
 
 /// Qoder sites publish their synced `COSY` catalogue only
@@ -245,13 +278,22 @@ pub(crate) fn model_sync_view(state: &AppState) -> Value {
             "qoder",
             "qoder-cn",
             "qoder-team",
+            "workbuddy",
+            "workbuddy-cn",
+            "codebuddy-cn",
+            "codebuddy-intl",
+            "agentastic",
         ] {
             let enabled = match lane {
                 "kiro" => crate::kiro::has_active(state),
-                "minimax-code" | "minimax-code-global" => {
-                    !crate::checkin::active_accounts(state, &[lane]).is_empty()
-                }
+                "minimax-code"
+                | "minimax-code-global"
+                | "workbuddy"
+                | "workbuddy-cn"
+                | "codebuddy-cn"
+                | "codebuddy-intl" => !crate::checkin::active_accounts(state, &[lane]).is_empty(),
                 "qoder" | "qoder-cn" | "qoder-team" => crate::qoder::has_active(state, lane),
+                "agentastic" => crate::agentastic::has_active(state),
                 _ => crate::antigravity::has_active(state),
             };
             let lane_state = store.lane(lane);

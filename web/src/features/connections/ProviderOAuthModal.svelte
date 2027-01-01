@@ -90,6 +90,7 @@
       providerId === 'codex' ||
       providerId === 'xai' ||
       providerId === 'gitlab' ||
+      providerId === 'agentastic' ||
       providerId === 'chatgpt'
   )
   let isAuthCodeOAuth = $derived(providerId === 'gemini-cli' || providerId === 'iflow')
@@ -114,6 +115,7 @@
       providerId === 'nous' ||
       providerId === 'zcode' ||
       providerId === 'workbuddy' ||
+      providerId === 'workbuddy-cn' ||
       providerId === 'opencode-go' ||
       providerId === 'opencode-zen'
   )

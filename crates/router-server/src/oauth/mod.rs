@@ -124,13 +124,16 @@ pub fn pkce_config(provider: &str) -> Option<&'static PkceConfig> {
 /// warning, not a silent connect. Default off.
 #[must_use]
 pub fn ack_required(provider: &str) -> bool {
-    pkce_config(provider).is_some()
+    pkce_config(provider).is_some() || provider == "agentastic"
 }
 
 /// Named 403 body for a missing acknowledgement.
 #[must_use]
 pub fn ack_error(provider: &str) -> String {
-    let display = pkce_config(provider).map_or(provider, |cfg| cfg.display);
+    let display = match provider {
+        "agentastic" => "Agentastic",
+        other => pkce_config(other).map_or(other, |cfg| cfg.display),
+    };
     format!(
         "{display} routing through a third-party proxy may violate the \
          provider's terms; acknowledge the risk (tosAck) to connect. \

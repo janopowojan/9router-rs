@@ -171,6 +171,44 @@ pub(crate) async fn api_provider_validate(State(state): State, body: String) -> 
     .into_response()
 }
 
+fn is_oauth_lane(lane: &str) -> bool {
+    matches!(
+        lane,
+        "kiro"
+            | "antigravity-cli"
+            | "antigravity"
+            | "minimax-code"
+            | "minimax-code-global"
+            | "qoder"
+            | "qoder-cn"
+            | "qoder-team"
+            | "workbuddy"
+            | "workbuddy-cn"
+            | "codebuddy-cn"
+            | "codebuddy-intl"
+            | "agentastic"
+    )
+}
+
+fn is_oauth_lane_id(id: &str) -> bool {
+    is_oauth_lane(id)
+        || matches!(
+            id,
+            "kr" | "ag"
+                | "agy"
+                | "mmc"
+                | "mmg"
+                | "qd"
+                | "qdcn"
+                | "qdteam"
+                | "wb"
+                | "wbcn"
+                | "cbcn"
+                | "cbai"
+                | "agt"
+        )
+}
+
 pub(crate) async fn api_provider_models(State(state): State, path: web::Path<String>) -> Response {
     let id = crate::dashboard::stub::unescape_segment(&path.into_inner());
     // Custom node/connection (C2a): its synced models, bare
@@ -220,25 +258,7 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
         }))
         .into_response();
     }
-    if matches!(
-        id.as_str(),
-        "kiro"
-            | "kr"
-            | "antigravity-cli"
-            | "antigravity"
-            | "ag"
-            | "agy"
-            | "minimax-code"
-            | "mmc"
-            | "minimax-code-global"
-            | "mmg"
-            | "qoder"
-            | "qd"
-            | "qoder-cn"
-            | "qdcn"
-            | "qoder-team"
-            | "qdteam"
-    ) {
+    if is_oauth_lane_id(&id) {
         return super::provider_models::oauth_provider_models(&state, &id);
     }
     // OAuth connection id (`kiro-<hash>` /
@@ -248,17 +268,7 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
     // Zen/Kilo-free 501 gap (Harry device log, repeated
     // for every account).
     if let Some(provider) = crate::routes::custom::oauth_connection_provider(&state, &id)
-        && matches!(
-            provider.as_str(),
-            "kiro"
-                | "antigravity-cli"
-                | "antigravity"
-                | "minimax-code"
-                | "minimax-code-global"
-                | "qoder"
-                | "qoder-cn"
-                | "qoder-team"
-        )
+        && is_oauth_lane(&provider)
     {
         return super::provider_models::oauth_provider_models_for(&state, &provider, &id);
     }
@@ -268,6 +278,9 @@ pub(crate) async fn api_provider_models(State(state): State, path: web::Path<Str
         || id.starts_with("antigravity-")
         || id.starts_with("minimax-code-")
         || id.starts_with("qoder-")
+        || id.starts_with("workbuddy-")
+        || id.starts_with("codebuddy-")
+        || id.starts_with("agentastic-")
     {
         return reply_response(
             404,

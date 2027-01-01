@@ -199,6 +199,11 @@ pub fn is_connection_key(key: &str) -> bool {
             | "qoder"
             | "qoder-cn"
             | "qoder-team"
+            | "workbuddy"
+            | "workbuddy-cn"
+            | "codebuddy-cn"
+            | "codebuddy-intl"
+            | "agentastic"
     ) || is_node_id_key(provider))
         && !id.is_empty()
         && id.len() <= 96
