@@ -796,6 +796,89 @@ pub async fn import_refresh(
     Ok(json!({ "success": true, "id": id, "connectionId": id }))
 }
 
+/// Validate + assemble the OIDC import inputs (route body ->
+/// `KiroData` + trimmed token). Split out so the validation
+/// is testable without an `AppState`.
+///
+/// # Errors
+/// `(400, message)` for missing/invalid input.
+fn oidc_import_input(
+    refresh_token: &str,
+    region: &str,
+    auth_method: &str,
+    client_id: &str,
+    client_secret: &str,
+    profile_arn: &str,
+) -> Result<(KiroData, &str), (u16, String)> {
+    let token = refresh_token.trim();
+    if token.is_empty() {
+        return Err((400, "missing refreshToken".into()));
+    }
+    let client_id = client_id.trim();
+    let client_secret = client_secret.trim();
+    if client_id.is_empty() || client_secret.is_empty() {
+        return Err((400, "OIDC import needs clientId and clientSecret".into()));
+    }
+    let method = match auth_method.trim() {
+        "" => "builder-id",
+        "builder-id" | "idc" => auth_method.trim(),
+        _ => return Err((400, "authMethod must be builder-id or idc".into())),
+    };
+    let region = region_or(region)?;
+    Ok((
+        KiroData {
+            auth_method: method.to_string(),
+            region,
+            profile_arn: profile_arn.trim().to_string(),
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+        },
+        token,
+    ))
+}
+
+/// Import a Builder ID / IAM Identity Center (OIDC) refresh
+/// token: validate by refreshing against `oidc.<region>`
+/// with the stored client pair, resolve profile/email, store.
+/// Mirrors 9router-pro's `refreshToken` OIDC branch.
+///
+/// # Errors
+/// `(status, message)` for the route layer.
+pub async fn import_oidc(
+    state: &AppState,
+    refresh_token: &str,
+    region: &str,
+    auth_method: &str,
+    client_id: &str,
+    client_secret: &str,
+    profile_arn: &str,
+) -> Result<Value, (u16, String)> {
+    let (mut data, token) = oidc_import_input(
+        refresh_token,
+        region,
+        auth_method,
+        client_id,
+        client_secret,
+        profile_arn,
+    )?;
+    let (access, refresh, expires_in) = refresh_oidc(&data, token).await.map_err(|e| (502, e))?;
+    if data.profile_arn.is_empty() {
+        data.profile_arn = resolve_profile(&access, &data.region, token).await;
+    }
+    let email = resolve_email(&access, &data.profile_arn, &Value::Null).await;
+    let kept_refresh = if refresh.is_empty() { token } else { &refresh };
+    let id = store_connection(
+        state,
+        "Kiro",
+        &access,
+        kept_refresh,
+        expires_in,
+        &email,
+        &data,
+    )?;
+    Ok(json!({ "success": true, "id": id, "connectionId": id }))
+}
+
 /// API-key connect: validate against `ListAvailableModels`
 /// (the only endpoint that rejects arbitrary keys).
 ///
@@ -970,4 +1053,68 @@ pub async fn ensure_fresh(
         expires_at_ms,
         ..creds
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oidc_import_input_validation() {
+        let err = |result: Result<(KiroData, &str), (u16, String)>| result.err().map(|e| e.0);
+        // OIDC import refuses an empty token and a missing client pair.
+        assert_eq!(
+            err(oidc_import_input(
+                "  ",
+                "us-east-1",
+                "builder-id",
+                "cid",
+                "csec",
+                ""
+            )),
+            Some(400)
+        );
+        assert_eq!(
+            err(oidc_import_input(
+                "tok",
+                "us-east-1",
+                "builder-id",
+                "",
+                "csec",
+                ""
+            )),
+            Some(400)
+        );
+        // An unknown authMethod is rejected before any upstream call.
+        assert_eq!(
+            err(oidc_import_input(
+                "tok",
+                "us-east-1",
+                "bogus",
+                "cid",
+                "csec",
+                ""
+            )),
+            Some(400)
+        );
+        // A valid builder-id pair passes through, region defaulted.
+        let (data, token) = oidc_import_input(
+            " tok ",
+            "",
+            "builder-id",
+            "cid",
+            "csec",
+            "arn:aws:codewhisperer:us-east-1:1:profile/X",
+        )
+        .expect("valid input");
+        assert_eq!(token, "tok");
+        assert_eq!(data.auth_method, "builder-id");
+        assert_eq!(data.region, "us-east-1");
+        assert_eq!(data.client_id, "cid");
+        assert_eq!(data.client_secret, "csec");
+        assert_eq!(
+            data.profile_arn,
+            "arn:aws:codewhisperer:us-east-1:1:profile/X"
+        );
+    }
 }

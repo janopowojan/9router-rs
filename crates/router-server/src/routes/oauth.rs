@@ -674,19 +674,37 @@ pub(crate) async fn api_oauth_device_poll(State(state): State, body: String) -> 
 }
 
 /// `POST /api/oauth/kiro/import` (refresh-token import).
+/// Desktop tokens (`aorAAAAAG…`) take the desktop path;
+/// Builder ID / IdC tokens arrive with their OIDC client
+/// pair (`clientId`/`clientSecret`/`authMethod`) and are
+/// validated against `oidc.<region>`.
 pub(crate) async fn api_kiro_import(State(state): State, body: String) -> Response {
     let map = body_map(&body);
     if !ack_ok(&map) {
         return error_response(403, KIRO_ACK_ERROR);
     }
-    kiro_result(
-        crate::kiro::import_refresh(
+    let refresh_token = body_text(&map, &["refreshToken", "token"]);
+    let client_id = body_text(&map, &["clientId"]);
+    let client_secret = body_text(&map, &["clientSecret"]);
+    let auth_method = body_text(&map, &["authMethod"]);
+    let oidc = !client_id.is_empty()
+        || !client_secret.is_empty()
+        || matches!(auth_method.as_str(), "builder-id" | "idc");
+    let result = if oidc {
+        crate::kiro::import_oidc(
             &state,
-            &body_text(&map, &["refreshToken", "token"]),
+            &refresh_token,
             &body_text(&map, &["region"]),
+            &auth_method,
+            &client_id,
+            &client_secret,
+            &body_text(&map, &["profileArn"]),
         )
-        .await,
-    )
+        .await
+    } else {
+        crate::kiro::import_refresh(&state, &refresh_token, &body_text(&map, &["region"])).await
+    };
+    kiro_result(result)
 }
 
 /// `POST /api/oauth/kiro/api-key`.

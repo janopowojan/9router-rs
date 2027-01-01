@@ -14,8 +14,8 @@
 mod auth;
 pub mod eventstream;
 pub use auth::{
-    api_key_connect, device_poll, device_start, has_active, import_refresh, social_authorize,
-    social_exchange, social_poll,
+    api_key_connect, device_poll, device_start, has_active, import_oidc, import_refresh,
+    social_authorize, social_exchange, social_poll,
 };
 pub(super) use auth::{ensure_fresh, load_credentials_for};
 
