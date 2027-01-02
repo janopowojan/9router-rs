@@ -6,7 +6,7 @@ use router_core::config_store::{Combo, combo_id};
 use router_providers::zen_catalog::ModelDef;
 use serde_json::{Map, Value, json};
 
-use super::config::{LANES, combo_disabled, lane_disabled, lane_models};
+use super::config::{EXTRA_PUBLISHERS, LANES, combo_disabled, lane_disabled, lane_models};
 
 // ---------- inventory ----------
 
@@ -23,11 +23,16 @@ fn inventory_entry(id: &str, name: Option<&str>, disabled: bool) -> Value {
 }
 
 /// `GET /api/models/inventory`: combos group first (only
-/// when combos exist, as in Go), then the two lane groups;
-/// entries sorted by id. Disabled ids absent from the synced
-/// catalog are dead (provider dropped them): never listed as
-/// models again — the provider page surfaces them separately
-/// as unavailable/removable from the raw disabled store.
+/// when combos exist, as in Go), then the two lane groups,
+/// then one group per OAuth publisher `catalog_snapshot`
+/// can publish (`kr/…`, `wb/…`, …) — always present, even
+/// with no active connection, so every provider is visible
+/// on the Models page; the route-side sync overlay corrects
+/// `active` per lane. Entries sorted by id. Disabled ids
+/// absent from the synced catalog are dead (provider dropped
+/// them): never listed as models again — the provider page
+/// surfaces them separately as unavailable/removable from
+/// the raw disabled store.
 #[must_use]
 pub fn inventory_view(catalog: &[ModelDef], combos: &[Combo], raw: &Map<String, Value>) -> Value {
     let mut providers = Vec::new();
@@ -64,6 +69,37 @@ pub fn inventory_view(catalog: &[ModelDef], combos: &[Combo], raw: &Map<String, 
             entries.insert(
                 model.id.clone(),
                 inventory_entry(&model.id, Some(&model.name), disabled.contains(&model.id)),
+            );
+        }
+        providers.push(json!({
+            "provider": prefix,
+            "id": canonical,
+            "label": label,
+            "connected": true,
+            "active": true,
+            "models": entries.into_values().collect::<Vec<_>>(),
+        }));
+    }
+    for (canonical, prefix, label) in EXTRA_PUBLISHERS {
+        let disabled = lane_disabled(raw, canonical, prefix);
+        let mut entries: BTreeMap<String, Value> = BTreeMap::new();
+        for model in catalog
+            .iter()
+            .filter(|model| model.source == canonical && model.kind != "systemone")
+        {
+            // Catalog ids carry the published prefix (`kr/…`);
+            // the disabled set is bare, so test both spellings.
+            let bare = model
+                .id
+                .strip_prefix(&format!("{prefix}/"))
+                .unwrap_or(&model.id);
+            entries.insert(
+                model.id.clone(),
+                inventory_entry(
+                    &model.id,
+                    Some(&model.name),
+                    disabled.contains(bare) || disabled.contains(&model.id),
+                ),
             );
         }
         providers.push(json!({

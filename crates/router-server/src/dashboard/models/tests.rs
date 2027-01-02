@@ -51,7 +51,9 @@ fn inventory_groups_zen_seed_and_kilo() {
         &raw(json!({})),
     );
     let providers = view["providers"].as_array().expect("providers");
-    assert_eq!(providers.len(), 3);
+    // combos + two lanes + the twelve OAuth publisher groups
+    // (always present, even with no models of their own).
+    assert_eq!(providers.len(), 15);
     assert_eq!(providers[0]["id"], "combos");
     assert_eq!(providers[0]["kind"], "combos");
     assert_eq!(providers[1]["provider"], "oc");
@@ -68,6 +70,48 @@ fn inventory_groups_zen_seed_and_kilo() {
     let kilo_models = providers[2]["models"].as_array().expect("kilo models");
     assert_eq!(kilo_models.len(), 2);
     assert_eq!(kilo_models[0]["id"], "anthropic/claude-sonnet-4-20250514");
+}
+
+#[test]
+fn inventory_groups_oauth_publishers() {
+    let mut models = catalog();
+    models.push(ModelDef {
+        id: "kr/claude-haiku-4.5".to_string(),
+        name: "Claude Haiku 4.5".to_string(),
+        source: "kiro".to_string(),
+        ..ModelDef::default()
+    });
+    models.push(ModelDef {
+        id: "wb/hy4.1-flash".to_string(),
+        name: "HY 4.1 Flash".to_string(),
+        source: "workbuddy".to_string(),
+        ..ModelDef::default()
+    });
+    let config = raw(json!({
+        "disabledModels": { "kr": ["kr/claude-haiku-4.5"] },
+    }));
+    let view = inventory_view(&models, &[], &config);
+    let providers = view["providers"].as_array().expect("providers");
+    let group = |id: &str| {
+        providers
+            .iter()
+            .find(|group| group["id"] == id)
+            .unwrap_or_else(|| panic!("group {id}"))
+            .clone()
+    };
+    let kiro = group("kiro");
+    assert_eq!(kiro["provider"], "kr");
+    assert_eq!(kiro["label"], "Kiro");
+    assert_eq!(kiro["models"][0]["id"], "kr/claude-haiku-4.5");
+    assert_eq!(kiro["models"][0]["disabled"], true);
+    let workbuddy = group("workbuddy");
+    assert_eq!(workbuddy["provider"], "wb");
+    assert_eq!(workbuddy["models"][0]["id"], "wb/hy4.1-flash");
+    assert_eq!(workbuddy["models"][0]["disabled"], false);
+    // A publisher with no connection still shows, empty.
+    let agentastic = group("agentastic");
+    assert_eq!(agentastic["provider"], "agt");
+    assert_eq!(agentastic["models"].as_array().expect("models").len(), 0);
 }
 
 #[test]

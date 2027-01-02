@@ -264,6 +264,14 @@ model providers, with an embedded dashboard, for coding tools.
 
 ### Fixed
 
+- **Models page hid every OAuth provider:** the model
+  inventory grouped only the OpenCode/Kilo free lanes (plus
+  combos and custom nodes), so Kiro, Antigravity, WorkBuddy,
+  CodeBuddy, Agentastic, MiniMax Code and Qoder models —
+  already published on `/v1/models` — never appeared there.
+  All twelve publishers now have their own group, shown even
+  with no active connection.
+
 - **OpenCode playground 429 died without rotating to a
   clean IP:** reactive Warp hops were capped at the old
   default 3 hops / 75s, so the 4th burnt egress surfaced

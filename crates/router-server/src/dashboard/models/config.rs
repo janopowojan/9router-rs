@@ -11,6 +11,27 @@ pub(super) const LANES: [(&str, &str, &str, &str); 2] = [
     ("kilo", "kilocode", "kc", "Kilo Code"),
 ];
 
+/// (canonical provider, prefix, label) per OAuth publisher
+/// whose models `catalog_snapshot` publishes under
+/// `source = canonical` (`kr/…`, `wb/…`, …) but which the
+/// lane-only inventory never grouped, so the Models page
+/// did not list them at all. Labels match the connections
+/// catalog (`dashboard::api::catalog_view`).
+pub(super) const EXTRA_PUBLISHERS: [(&str, &str, &str); 12] = [
+    ("kiro", "kr", "Kiro"),
+    ("antigravity-cli", "agy", "Antigravity"),
+    ("workbuddy", "wb", "WorkBuddy"),
+    ("workbuddy-cn", "wbcn", "WorkBuddy CN"),
+    ("codebuddy-cn", "cbcn", "CodeBuddy CN"),
+    ("codebuddy-intl", "cbai", "CodeBuddy Intl"),
+    ("agentastic", "agt", "Agentastic"),
+    ("minimax-code", "mmc", "MiniMax Code"),
+    ("minimax-code-global", "mmg", "MiniMax Code (Global)"),
+    ("qoder", "qd", "Qoder"),
+    ("qoder-cn", "qdcn", "Qoder CN"),
+    ("qoder-team", "qdteam", "Qoder Team"),
+];
+
 /// Foreign providers route-check reports as known but
 /// unconnected (the recorded set); any other prefix is
 /// `unresolved`.
