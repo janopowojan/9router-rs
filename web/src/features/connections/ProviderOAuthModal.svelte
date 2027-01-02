@@ -114,6 +114,8 @@
       providerId === 'zcode' ||
       providerId === 'workbuddy' ||
       providerId === 'workbuddy-cn' ||
+      providerId === 'codebuddy-cn' ||
+      providerId === 'codebuddy-intl' ||
       providerId === 'opencode-go' ||
       providerId === 'opencode-zen'
   )
