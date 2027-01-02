@@ -436,19 +436,167 @@ pub(crate) async fn refresh(state: &AppState, creds: &OAuthCredentials) -> Resul
 
 // --- model catalog ---
 
-const WORKBUDDY_MODELS: &[(&str, &str)] = &[
-    ("default-model", "Default Model"),
-    ("fast-model", "Fast Model"),
-    ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
-    ("gpt-6-astra", "GPT-6 Astra"),
-    ("gpt-5.6-luna", "GPT-5.6 Luna"),
-    ("gpt-5.5", "GPT-5.5"),
-    ("gemini-3.5-flash", "Gemini 3.5 Flash"),
-    ("glm-5.3", "GLM-5.3"),
-    ("kimi-k3", "Kimi-K3"),
-    ("kimi-k2.8-preview", "Kimi-K2.8-Preview"),
-    ("hy4-preview", "Hunyuan 4 Preview"),
+struct WorkBuddyModel {
+    id: &'static str,
+    name: &'static str,
+    ctx: i64,
+    out: i64,
+    free: bool,
+}
+
+const WORKBUDDY_MODELS: &[WorkBuddyModel] = &[
+    WorkBuddyModel {
+        id: "auto",
+        name: "Fast",
+        ctx: 176_000,
+        out: 24_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "max-model",
+        name: "Max",
+        ctx: 272_000,
+        out: 72_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "hy4std",
+        name: "Hy4",
+        ctx: 960_000,
+        out: 64_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "hy4flash",
+        name: "Hy4 flash",
+        ctx: 960_000,
+        out: 64_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "hy4flash-free",
+        name: "Hy4 flash",
+        ctx: 960_000,
+        out: 64_000,
+        free: true,
+    },
+    WorkBuddyModel {
+        id: "hy4.1-flash",
+        name: "Hy4.1 flash",
+        ctx: 960_000,
+        out: 64_000,
+        free: true,
+    },
+    WorkBuddyModel {
+        id: "hy4.1-flash-paid",
+        name: "Hy4.1 flash",
+        ctx: 960_000,
+        out: 64_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "deepseek-v4.1-flash-sg",
+        name: "DeepSeek-V4.1-Flash",
+        ctx: 1_000_000,
+        out: 128_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "deepseek-v4.1-flash",
+        name: "DeepSeek-V4.1-Flash",
+        ctx: 1_000_000,
+        out: 393_216,
+        free: true,
+    },
+    WorkBuddyModel {
+        id: "glm-5.3-flash",
+        name: "GLM-5.3-Flash",
+        ctx: 1_000_000,
+        out: 131_072,
+        free: true,
+    },
+    WorkBuddyModel {
+        id: "glm-5.3-flash-paid",
+        name: "GLM-5.3-Flash",
+        ctx: 1_000_000,
+        out: 131_072,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "kimi-k3.2-flash",
+        name: "Kimi-K3.2-Flash",
+        ctx: 1_000_000,
+        out: 128_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "kimi-k3.2-flash-paid",
+        name: "Kimi-K3.2-Flash",
+        ctx: 1_000_000,
+        out: 128_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "qwen4-max",
+        name: "Qwen4-Max",
+        ctx: 1_000_000,
+        out: 128_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "glm-5.4",
+        name: "GLM-5.4",
+        ctx: 1_000_000,
+        out: 32_768,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "glm-5.3",
+        name: "GLM-5.3",
+        ctx: 1_000_000,
+        out: 64_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "kimi-k3.1-pro",
+        name: "Kimi-K3.1-Pro",
+        ctx: 1_000_000,
+        out: 32_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "kimi-k3",
+        name: "Kimi-K3",
+        ctx: 1_000_000,
+        out: 32_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "minimax-m4",
+        name: "MiniMax-M4",
+        ctx: 1_000_000,
+        out: 128_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "minimax-m3.1-flash",
+        name: "MiniMax-M3.1-Flash",
+        ctx: 1_000_000,
+        out: 128_000,
+        free: false,
+    },
+    WorkBuddyModel {
+        id: "step-5",
+        name: "Step-5",
+        ctx: 1_000_000,
+        out: 64_000,
+        free: false,
+    },
 ];
+
+fn workbuddy_row(id: &str) -> Option<&'static WorkBuddyModel> {
+    WORKBUDDY_MODELS.iter().find(|row| row.id == id)
+}
 
 struct CodeBuddyModel {
     id: &'static str,
@@ -816,7 +964,12 @@ pub(crate) fn models(provider: &str) -> Vec<crate::ModelDef> {
     }
     WORKBUDDY_MODELS
         .iter()
-        .map(|(id, name)| model_def(provider, id, name, 200_000, 32_000, (false, true), ""))
+        .map(|row| {
+            let mut model =
+                model_def(provider, row.id, row.name, row.ctx, row.out, (false, true), "");
+            model.paid = !row.free;
+            model
+        })
         .collect()
 }
 
@@ -889,27 +1042,25 @@ fn parse_workbuddy_config(payload: &Value, provider: &str) -> Vec<crate::ModelDe
     };
     rows.into_iter()
         .filter(|(id, item)| {
-            !id.trim().is_empty()
+            let id = id.trim();
+            workbuddy_row(id).is_some()
                 && !item["tags"]
                     .as_array()
                     .is_some_and(|tags| workbuddy_media(tags))
         })
-        .map(|(id, item)| {
+        .filter_map(|(id, item)| {
+            let id = id.trim();
+            let row = workbuddy_row(id)?;
             let name = item["name"]
                 .as_str()
                 .or_else(|| item["displayName"].as_str())
                 .filter(|text| !text.trim().is_empty())
-                .unwrap_or(&id)
+                .unwrap_or(row.name)
                 .to_string();
-            model_def(
-                provider,
-                id.trim(),
-                &name,
-                200_000,
-                32_000,
-                (false, true),
-                "",
-            )
+            let mut model =
+                model_def(provider, id, &name, row.ctx, row.out, (false, true), "");
+            model.paid = !row.free;
+            Some(model)
         })
         .collect()
 }
