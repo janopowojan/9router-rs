@@ -564,54 +564,7 @@ fn prune_never_judges_kr_ag_dead_and_allowlist_never_empties() {
 }
 
 #[test]
-fn removed_codebuddy_refs_heal_like_dead_models() {
-    // No lane synced yet: removed-provider refs are still
-    // dead on load (never dial, never break routing).
-    let sup = supported(None, None);
-    let mut raw = raw(r#"{
-          "disabledModels": {"codebuddy-cn": ["glm-5.2"], "cbcn": ["cbai/glm-5.2"],
-                             "workbuddy": ["glm-5.2"], "combos": ["mix"]},
-          "combos": [{"name": "mix", "models": ["cbcn/glm-5.2", "cbai/glm-5.2",
-                     "codebuddy-intl/glm-5.2", "wb/glm-5.2"]}],
-          "modelAliases": {"cbcn": "wb/glm-5.2", "old": "codebuddy-cn/glm-5.2",
-                           "live": "wb/glm-5.2"},
-          "modelDeprecations": {
-            "codebuddy-cn/glm-5.2": {"provider": "codebuddy-cn", "model": "glm-5.2"},
-            "workbuddy/glm-5.2": {"provider": "workbuddy", "model": "glm-5.2"}}
-        }"#);
-    let counts = prune_raw(&mut raw, &sup);
-    assert!(
-        raw["disabledModels"].get("codebuddy-cn").is_none(),
-        "{raw:?}"
-    );
-    assert!(raw["disabledModels"].get("cbcn").is_none(), "{raw:?}");
-    assert_eq!(raw["disabledModels"]["workbuddy"], json!(["glm-5.2"]));
-    assert_eq!(raw["combos"][0]["models"], json!(["wb/glm-5.2"]));
-    assert_eq!(counts.combo_removed, 3, "{counts:?}");
-    assert!(raw["modelAliases"].get("cbcn").is_none(), "{raw:?}");
-    assert!(raw["modelAliases"].get("old").is_none(), "{raw:?}");
-    assert_eq!(raw["modelAliases"]["live"], json!("wb/glm-5.2"));
-    assert_eq!(counts.deprecation_removed, 1, "{counts:?}");
-    // Allowlist: codebuddy-only fails closed (never emptied
-    // into allow-all, never widened onto a free lane).
-    let names = vec!["mix".to_string()];
-    assert_eq!(
-        prune_allowlist(&["cbcn/glm-5.2".into()], &sup, &names, &BTreeMap::new()),
-        Some(vec!["__deleted__".to_string()])
-    );
-    assert_eq!(
-        prune_allowlist(
-            &["cbai/glm-5.2".into(), "wb/glm-5.2".into()],
-            &sup,
-            &names,
-            &BTreeMap::new()
-        ),
-        Some(vec!["wb/glm-5.2".to_string()])
-    );
-}
-
-#[test]
-fn cache_load_keeps_workbuddy_aggregate_drops_codebuddy() {
+fn cache_load_keeps_workbuddy_and_codebuddy_aggregates() {
     let dir = std::env::temp_dir().join(format!("9router-wb-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
@@ -642,12 +595,12 @@ fn cache_load_keeps_workbuddy_aggregate_drops_codebuddy() {
     assert!(loaded.providers.contains_key("workbuddy:workbuddy-abc"));
     assert!(loaded.providers.contains_key("qoder"));
     assert!(loaded.providers.contains_key("minimax-code"));
-    assert!(!loaded.providers.contains_key("codebuddy-cn"));
+    assert!(loaded.providers.contains_key("codebuddy-cn"));
     assert!(
-        !loaded
+        loaded
             .providers
             .contains_key("codebuddy-intl:codebuddy-intl-abc")
     );
-    assert!(!is_connection_key("codebuddy-cn:codebuddy-cn-abc"));
+    assert!(is_connection_key("codebuddy-cn:codebuddy-cn-abc"));
     let _ = std::fs::remove_dir_all(&dir);
 }

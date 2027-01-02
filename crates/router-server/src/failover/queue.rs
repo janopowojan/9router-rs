@@ -60,16 +60,6 @@ pub fn resolve_model<'a>(catalog: &'a [ModelDef], id: &str) -> Option<&'a ModelD
 #[must_use]
 pub fn resolve_entry<'a>(catalog: &'a [ModelDef], entry: &str) -> Option<&'a ModelDef> {
     let entry = entry.trim();
-    // Removed provider (CodeBuddy): stale stored/catalog
-    // refs never resolve, even on an exact id match.
-    if let Some((prefix, _)) = entry.split_once('/')
-        && matches!(
-            prefix,
-            "codebuddy-cn" | "cbcn" | "codebuddy-intl" | "cbai" | "cd"
-        )
-    {
-        return None;
-    }
     if let Some((prefix, rest)) = entry.split_once('/') {
         let source = match prefix {
             "oc" | "opencode" | "zen" => Some("zen"),

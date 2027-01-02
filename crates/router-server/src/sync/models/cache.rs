@@ -128,6 +128,8 @@ impl Store {
                     | "qoder-cn"
                     | "qoder-team"
                     | "workbuddy"
+                    | "codebuddy-cn"
+                    | "codebuddy-intl"
             ) || is_connection_key(&lane)
                 || lane_source(&lane).is_some()
                 || is_node_id_key(&lane)

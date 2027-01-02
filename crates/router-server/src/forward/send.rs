@@ -858,13 +858,6 @@ fn pre_dial_refusal(
     state: &std::sync::Arc<AppState>,
     model: &ModelDef,
 ) -> Option<Box<ForwardError>> {
-    if matches!(model.source.as_str(), "codebuddy-cn" | "codebuddy-intl") {
-        return Some(forward_error_for(
-            model,
-            400,
-            format!("unknown provider: {}", model.source),
-        ));
-    }
     if matches!(model.source.as_str(), "zen" | "kilo") {
         let lane = if model.source == "zen" {
             "opencode"

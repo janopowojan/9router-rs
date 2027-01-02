@@ -394,23 +394,20 @@ fn qoder_prefixes_resolve_lane_scoped() {
 fn buddy_prefixes_resolve_lane_scoped() {
     let catalog = vec![
         model("wb/glm-5.2", "workbuddy", 100),
-        // Stale removed-provider catalog rows: never resolve.
         model("cbcn/glm-5.2", "codebuddy-cn", 100),
-        model("cd/glm-5.2", "codebuddy-cn", 100),
+        model("cbai/glm-5.2", "codebuddy-intl", 100),
     ];
     for entry in ["wb/glm-5.2", "workbuddy/glm-5.2"] {
         let m = resolve_entry(&catalog, entry).expect(entry);
         assert_eq!(m.source, "workbuddy", "{entry}");
     }
-    for entry in [
-        "cbcn/glm-5.2",
-        "codebuddy-cn/glm-5.2",
-        "cbai/glm-5.2",
-        "codebuddy-intl/glm-5.2",
-        // `cd` was the CodeBuddy CN resolution alias;
-        // it stays dead like the other spellings.
-        "cd/glm-5.2",
+    for (entry, source) in [
+        ("cbcn/glm-5.2", "codebuddy-cn"),
+        ("codebuddy-cn/glm-5.2", "codebuddy-cn"),
+        ("cbai/glm-5.2", "codebuddy-intl"),
+        ("codebuddy-intl/glm-5.2", "codebuddy-intl"),
     ] {
-        assert!(resolve_entry(&catalog, entry).is_none(), "{entry}");
+        let m = resolve_entry(&catalog, entry).expect(entry);
+        assert_eq!(m.source, source, "{entry}");
     }
 }
