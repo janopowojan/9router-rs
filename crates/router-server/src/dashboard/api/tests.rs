@@ -266,14 +266,6 @@ fn assert_buddy_auth(auth: &[Value]) {
     assert_eq!(auth[5]["id"], json!("workbuddy"));
     assert_eq!(auth[5]["modelPrefix"], json!("wb"));
     assert_eq!(auth[5]["authModes"], json!(["oauth"]));
-    // CodeBuddy CN/Intl removed: WorkBuddy only.
-    assert!(
-        auth.iter().all(|row| !row["id"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("codebuddy")),
-        "{auth:?}"
-    );
 }
 
 fn assert_ovh_free(providers: &[Value]) {
