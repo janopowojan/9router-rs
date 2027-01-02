@@ -1,8 +1,8 @@
 //! Activity/usage dashboard reads and the usage SSE stream.
 
 use crate::{
-    AppState, HttpResponse, Json, Response, State, Uri, Value, activity, dashboard, header, keys,
-    now_ms, reply_response, web,
+    AppState, HttpResponse, Json, Response, State, Uri, Value, activity, dashboard, header, json,
+    keys, now_ms, reply_response, web,
 };
 
 // ---------- dashboard usage/models /api reads ----------
@@ -157,17 +157,56 @@ pub(crate) async fn api_request_detail(State(state): State, path: web::Path<Stri
     )
 }
 
+/// `OVHcloud` usage: no quota API exists;
+/// bare rate-limit note, never a fabricated balance.
+/// `None` = not an OVH connection.
+fn ovh_usage_view(state: &AppState, connection_id: &str) -> Option<Value> {
+    let is_ovh = state.providers.lock().is_ok_and(|guard| {
+        guard.as_ref().is_some_and(|store| {
+            store.connections().is_ok_and(|connections| {
+                connections.iter().any(|conn| {
+                    conn.id == connection_id
+                        && store
+                            .node(&conn.node_id)
+                            .is_ok_and(|node| node.is_some_and(|node| node.prefix == "ovh"))
+                })
+            })
+        })
+    });
+    is_ovh.then(|| {
+        json!({
+            "plan": "ovh",
+            "provider": "ovh",
+            "quotas": {},
+            "message": "OVHcloud AI has no quota API (anonymous or API key); \
+                the upstream rate limit is the only limit (a 429 parks \
+                the connection for its Retry-After). Not zero usage.",
+        })
+    })
+}
+
 pub(crate) async fn api_connection_usage(State(state): State, path: web::Path<String>) -> Response {
     let connection_id = path.into_inner();
     // OAuth connections with a live quota fetcher (Kiro
     // getUsageLimits, Antigravity retrieveUserQuotaSummary)
     // answer the quota-card shape for that exact connection;
     // synthetic lanes and unknown ids keep the Go fallback.
-    let provider = state.providers.lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .and_then(|store| store.oauth_provider(&connection_id).ok().flatten())
+    let (provider, disabled) = state.providers.lock().ok().map_or((None, false), |guard| {
+        guard.as_ref().map_or((None, false), |store| {
+            let provider = store.oauth_provider(&connection_id).ok().flatten();
+            let disabled = store
+                .oauth_credentials(&connection_id)
+                .ok()
+                .flatten()
+                .is_some_and(|creds| !creds.active);
+            (provider, disabled)
+        })
     });
+    // Disabled account: no quota dial, no refresh/backfill.
+    if disabled {
+        let view = crate::dashboard::usage::connection_usage_error_view("connection is disabled");
+        return reply_response(200, Some("application/json"), view.to_string().into_bytes());
+    }
     let live = match provider.as_deref() {
         Some("kiro") => Some(crate::kiro::usage_for(&state, Some(&connection_id)).await),
         Some("antigravity-cli" | "antigravity") => {
@@ -220,6 +259,9 @@ pub(crate) async fn api_connection_usage(State(state): State, path: web::Path<St
                 .unwrap_or(fallback);
             let _ = crate::oauth::backfill_email(&state, &creds).await;
         }
+    }
+    if let Some(view) = ovh_usage_view(&state, &connection_id) {
+        return reply_response(200, Some("application/json"), view.to_string().into_bytes());
     }
     let window = match connection_id.as_str() {
         "opencode" | "kilocode" => {

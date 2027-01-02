@@ -27,6 +27,11 @@ describe('addConnectionFlow', () => {
       expect(addConnectionFlow(id, { category: 'oauth', authType: 'oauth' })).toBe('oauth')
     }
     expect(addConnectionFlow('qoder', { authType: 'oauth-device' })).toBe('oauth')
+    // WorkBuddy OAuth-only (CodeBuddy removed).
+    expect(addConnectionFlow('workbuddy', { category: 'oauth', authModes: ['oauth'] })).toBe(
+      'oauth'
+    )
+    expect(addConnectionFlow('workbuddy', undefined)).toBe('oauth')
   })
 
   it('dual authModes offer both, single modes decide alone', () => {

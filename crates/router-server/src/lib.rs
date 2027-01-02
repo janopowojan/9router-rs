@@ -33,6 +33,7 @@ pub(crate) mod minimax_usage;
 pub(crate) mod tencent;
 pub use forward::executor as combo_exec;
 pub(crate) mod antigravity;
+pub(crate) mod buddy;
 pub(crate) mod forward;
 pub mod governance;
 pub mod guardrails;
@@ -43,6 +44,7 @@ pub(crate) mod kiro;
 pub mod oauth;
 pub mod providers;
 pub(crate) mod qoder;
+pub(crate) mod qoder_chat;
 pub(crate) mod routes;
 pub(crate) mod state;
 pub mod sync;
@@ -93,10 +95,11 @@ pub(crate) use error::{auth_json_response, envelope_error_response, flat_error_r
 pub(crate) use forward::attempt::ForwardCtx;
 pub(crate) use forward::attempt::{attempt_driver, forward_chat_inner};
 pub(crate) use forward::auth::{
-    ActivityLeg, AuthLane, ForwardError, ProviderCapture, RtkSavings, UpstreamReply, WarpMark,
-    authenticate, body_stream_flag, capture_provider_request, capture_provider_response,
-    error_response, forward_error, forward_error_for, governance_error, governance_refusal,
-    guardrail_block_error, models, new_provider_capture,
+    ActivityLeg, AuthLane, EgressAttribution, ForwardError, ProviderCapture, RtkSavings,
+    UpstreamReply, WarpMark, authenticate, body_stream_flag, capture_provider_request,
+    capture_provider_request_url,
+    capture_provider_response, error_response, forward_error, forward_error_for, governance_error,
+    governance_refusal, guardrail_block_error, models, new_provider_capture,
 };
 pub(crate) use forward::combo::{
     AttemptOpts, clear_smart_pin, disabled_bare_ids, fusion_driver, model_disabled,
@@ -222,6 +225,13 @@ pub fn serve(config: &Config) -> Result<(), router_core::Error> {
         tracing::warn!("{}", auth::PLAIN_HTTP_WARNING);
     }
     health::start_stall_recorder();
+    // Bind before building state: store/catalog loads on a
+    // slow phone took 20-52s, during which the port refused
+    // connections and `start --bg` had already claimed
+    // started. A bound listener queues connects in the
+    // backlog until workers run, and a port clash fails
+    // fast instead of after the whole load.
+    let listener = std::net::TcpListener::bind(config.bind)?;
     let state = build_state(config);
     let bind = config.bind;
     let sync_state = state.clone();
@@ -263,6 +273,21 @@ pub fn serve(config: &Config) -> Result<(), router_core::Error> {
             }
         });
         tokio::spawn(checkin::run_loops(checkin_state));
+        // Explicit SIGTERM: actix drain can wedge behind a
+        // failed Warp rotation/build task, and device stop
+        // then needed manual kill -9. Bounded: log, give
+        // drain 2s (shutdown_timeout), exit regardless.
+        #[cfg(unix)]
+        tokio::spawn(async {
+            if let Ok(mut term) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                term.recv().await;
+                tracing::info!("SIGTERM received, shutting down");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                std::process::exit(0);
+            }
+        });
         let server = HttpServer::new(move || {
             App::new()
                 .app_data(web::Data::new(state.clone()))
@@ -271,7 +296,7 @@ pub fn serve(config: &Config) -> Result<(), router_core::Error> {
         })
         .workers(2)
         .shutdown_timeout(2)
-        .bind(bind)?;
+        .listen(listener)?;
         tracing::info!(%bind, "9router-rs listening");
         server.run().await?;
         Ok::<(), std::io::Error>(())

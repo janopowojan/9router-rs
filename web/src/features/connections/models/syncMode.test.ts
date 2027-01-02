@@ -60,6 +60,7 @@ describe('builtin internal nodes (Harry 2026-12-29)', () => {
     expect(isBuiltinInternalNode({ prefix: 'openai' })).toBe(true)
     expect(isBuiltinInternalNode({ prefix: 'anthropic' })).toBe(true)
     expect(isBuiltinInternalNode({ prefix: 'openrouter' })).toBe(true)
+    expect(isBuiltinInternalNode({ prefix: 'ovh' })).toBe(true)
     expect(isBuiltinInternalNode({ prefix: 'myproxy' })).toBe(false)
     expect(isBuiltinInternalNode({})).toBe(false)
   })
@@ -143,6 +144,15 @@ describe('cf/glm/ollama synced list (Harry 2026-12-31)', () => {
       // Paid plan lists: no free-only menu.
       expect(isBuiltinSyncProvider(id)).toBe(false)
     }
+  it('renders the synced list and meta for WorkBuddy', () => {
+    expect(isSyncedListProvider('workbuddy')).toBe(true)
+    const synced = [{ id: 'glm-5.2' }]
+    expect(builtinModelsFor('workbuddy', synced, [{ id: 'static' }])).toEqual(synced)
+    expect(syncMetaLine('workbuddy', { synced: true, freeOnly: false, modelCount: 1 })).toContain(
+      '1 models'
+    )
+    // Paid list: no free-only menu, one Sync button.
+    expect(isBuiltinSyncProvider('workbuddy')).toBe(false)
   })
 
   it('renders the synced list and meta for MiniMax Code CN/Global', () => {
@@ -156,6 +166,15 @@ describe('cf/glm/ollama synced list (Harry 2026-12-31)', () => {
       // Paid list: no free-only menu, one Sync button.
       expect(isBuiltinSyncProvider(id)).toBe(false)
     }
+  })
+})
+
+describe('ovh free lane', () => {
+  it('renders synced list, no custom duplicate', () => {
+    expect(isSyncedListProvider('ovh')).toBe(true)
+    const synced = [{ id: 'Qwen3.5-397B-A17B', free: true }]
+    expect(builtinModelsFor('ovh', synced, [])).toEqual(synced)
+    expect(isBuiltinSyncProvider('ovh')).toBe(true)
   })
 })
 

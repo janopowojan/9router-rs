@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod connect;
 mod warp_cli;
 use router_core::Config;
 use warp_cli::WarpCommand;
@@ -53,7 +54,7 @@ fn out_prompt(args: fmt::Arguments<'_>) -> anyhow::Result<()> {
 }
 
 #[derive(Parser)]
-#[command(name = "9router-rs", version, about = "9Router, rewritten in Rust")]
+#[command(name = "9router-rs", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("ROUTER_BUILD_SHA"), ")"), about = "9Router, rewritten in Rust")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -93,11 +94,12 @@ enum Command {
         #[command(subcommand)]
         command: WarpCommand,
     },
-    /// Write managed client config (omp discovery block).
+    /// Write/merge a client's config to point at this gateway
+    /// (connect --<tool>, e.g. --claude-code --haiku <id>).
     Connect {
-        /// Configure oh-my-pi (~/.omp/agent/models.yml).
-        #[arg(long)]
-        omp: bool,
+        /// Tool flag and options, e.g. `--claude-code --haiku <id>`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -282,6 +284,64 @@ fn pid_is_ours(config: &Config, pid: u32, port: Option<u16>) -> bool {
     exe_matches || health_ok(config, port)
 }
 
+/// Why a spawned daemon never became ready.
+#[derive(Debug)]
+enum ReadyError {
+    Exited(std::process::ExitStatus),
+    Timeout,
+}
+
+/// Wait until `probe` (health) answers while the child is
+/// alive. Timeout/exit are errors: `start --bg` must never
+/// claim started for a daemon that is not answering yet
+/// (device 2027-01-01: claim printed, browser refused).
+fn await_health(
+    child: &mut std::process::Child,
+    mut probe: impl FnMut() -> bool,
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+) -> Result<(), ReadyError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(ReadyError::Exited(status));
+        }
+        if probe() {
+            // Health answered; confirm it is our child, not
+            // an older server it is about to lose bind to.
+            std::thread::sleep(poll);
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(ReadyError::Exited(status));
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(ReadyError::Timeout);
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Newest `lines` of the daemon log for failure reports,
+/// bounded so a huge log never floods the terminal.
+fn log_tail(path: &std::path::Path, lines: usize) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    let start = len.saturating_sub(16 * 1024);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut body = String::new();
+    if file.read_to_string(&mut body).is_err() {
+        return String::new();
+    }
+    let kept: Vec<&str> = body.lines().rev().take(lines).collect();
+    kept.into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
 fn start_bg(config: &Config) -> anyhow::Result<()> {
     // Fail fast on the bind matrix; the child `serve`
     // re-evaluates it from the stores (no stale verdict
@@ -331,37 +391,37 @@ fn start_bg(config: &Config) -> anyhow::Result<()> {
     let mut child = cmd.spawn()?;
     let pid = child.id();
     std::fs::write(pid_file(config), format!("{pid} {}", config.bind.port()))?;
-    // Verify the child actually came up: a stale server still holding
-    // the port makes it die on bind instantly, and reporting success
-    // then sends every probe to the old process.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let _ = std::fs::remove_file(pid_file(config));
-            anyhow::bail!(
-                "9router-rs exited immediately ({status}); is {} already in use? log: {}",
+    // Claim started only once /health answers from our
+    // child. Slow-device boot (catalog/activity load) can
+    // take tens of seconds; the old 5s TCP probe broke out
+    // at the deadline and claimed success anyway, sending
+    // the browser to a port nothing bound yet.
+    let ready = await_health(
+        &mut child,
+        || health_ok(config, Some(config.bind.port())),
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(200),
+    );
+    if let Err(error) = ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(pid_file(config));
+        let tail = log_tail(&log_file(config), 20);
+        match error {
+            ReadyError::Exited(status) => anyhow::bail!(
+                "9router-rs exited before becoming ready ({status}); is {} already in use? log {}:\n{tail}",
                 config.bind,
                 log_file(config).display()
-            );
+            ),
+            ReadyError::Timeout => anyhow::bail!(
+                "9router-rs did not answer /health within 60s (pid {pid} killed); log {}:\n{tail}",
+                log_file(config).display()
+            ),
         }
-        if std::net::TcpStream::connect_timeout(&config.bind, std::time::Duration::from_millis(200))
-            .is_ok()
-        {
-            // Port answers; make sure it is our child answering, not
-            // an older server it is about to lose the bind race to.
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            if child.try_wait()?.is_none() {
-                break;
-            }
-            continue;
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     out_line(format_args!(
-        "9router-rs started in background (pid {pid}, http://{}, log {})",
+        "9router-rs {} started in background (pid {pid}, http://{}, log {})",
+        env!("ROUTER_BUILD_SHA"),
         config.bind,
         log_file(config).display()
     ))?;
@@ -393,23 +453,80 @@ fn stop(config: &Config) -> anyhow::Result<()> {
             "refusing to signal pid {pid}: not a 9router-rs process (stale/reused pid file removed)"
         );
     }
-    let status = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()?;
-    anyhow::ensure!(status.success(), "failed to signal pid {pid}");
-    // Report stopped only once it is actually gone; a wedged
-    // process keeping the port is the failure this must surface.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while pid_is_ours(config, pid, port) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    // Bounded graceful-then-force: SIGTERM, 3s grace
+    // (actix shutdown_timeout is 2s), identity
+    // re-verified, then SIGKILL + 3s. A wedged worker
+    // (Warp build/lock) ignored TERM on device and
+    // stop bailed to a manual kill -9; stop itself
+    // must finish the job, never signaling a reused
+    // pid (identity is re-checked before KILL).
+    let outcome = stop_escalate(
+        || pid_is_ours(config, pid, port),
+        |signal| {
+            let status = std::process::Command::new("kill")
+                .args([signal, &pid.to_string()])
+                .status()?;
+            anyhow::ensure!(status.success(), "failed to signal pid {pid}");
+            Ok(())
+        },
+        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(3),
+        std::time::Duration::from_millis(100),
+    )?;
+    match outcome {
+        StopOutcome::Graceful => {
+            out_line(format_args!("9router-rs stopped (pid {pid})"))?;
+        }
+        StopOutcome::Forced => {
+            out_line(format_args!(
+                "9router-rs stopped (pid {pid}, forced after SIGTERM timeout)"
+            ))?;
+        }
     }
-    anyhow::ensure!(
-        !pid_is_ours(config, pid, port),
-        "pid {pid} still running after SIGTERM; kill it manually"
-    );
-    out_line(format_args!("9router-rs stopped (pid {pid})"))?;
     let _ = std::fs::remove_file(pid_file(config));
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StopOutcome {
+    Graceful,
+    Forced,
+}
+
+/// SIGTERM, bounded wait, identity re-check, SIGKILL,
+/// bounded wait. `ours` is the full identity check
+/// (alive + exe/cmdline), so a pid reused during the
+/// grace wait is never `KILL`ed. Still ours after `KILL`
+/// is the only failure left to surface.
+fn stop_escalate(
+    mut ours: impl FnMut() -> bool,
+    mut signal: impl FnMut(&str) -> anyhow::Result<()>,
+    term_wait: std::time::Duration,
+    kill_wait: std::time::Duration,
+    poll: std::time::Duration,
+) -> anyhow::Result<StopOutcome> {
+    signal("-TERM")?;
+    let polls = |wait: std::time::Duration| {
+        u32::try_from(wait.as_millis() / poll.as_millis().max(1)).unwrap_or(u32::MAX)
+    };
+    for _ in 0..polls(term_wait) {
+        if !ours() {
+            return Ok(StopOutcome::Graceful);
+        }
+        std::thread::sleep(poll);
+    }
+    if !ours() {
+        return Ok(StopOutcome::Graceful);
+    }
+    signal("-KILL")?;
+    for _ in 0..polls(kill_wait) {
+        if !ours() {
+            return Ok(StopOutcome::Forced);
+        }
+        std::thread::sleep(poll);
+    }
+    anyhow::ensure!(!ours(), "pid still running after SIGKILL");
+    Ok(StopOutcome::Forced)
 }
 
 fn print_warp_doctor(config: &Config) -> anyhow::Result<()> {
@@ -601,7 +718,11 @@ fn reset_password(yes: bool) -> anyhow::Result<()> {
 fn doctor() -> anyhow::Result<()> {
     let config = Config::from_env_readonly()?;
     let mut lines: Vec<String> = vec![
-        format!("9router-rs {}", env!("CARGO_PKG_VERSION")),
+        format!(
+            "9router-rs {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("ROUTER_BUILD_SHA")
+        ),
         format!("bind:     {}", config.bind),
         router_server::auth::bind_doctor_line(&config.data_dir, config.bind),
         router_server::auth::doctor_line(
@@ -755,48 +876,6 @@ fn init_logging() -> std::thread::JoinHandle<()> {
     handle
 }
 
-/// `connect --omp`: managed discovery block in
-/// ~/.omp/agent/models.yml. Backs off when the user
-/// already defines a 9router provider themselves.
-fn connect_omp(omp: bool) -> anyhow::Result<()> {
-    const BEGIN: &str = "# BEGIN 9router-rs managed";
-    const END: &str = "# END 9router-rs managed";
-    if !omp {
-        anyhow::bail!("usage: 9router-rs connect --omp");
-    }
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME not set"))?;
-    let dir = PathBuf::from(home).join(".omp/agent");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("models.yml");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    if existing.contains("9router:") && !existing.contains(BEGIN) {
-        anyhow::bail!(
-            "{} already defines 9router; leaving it untouched",
-            path.display()
-        );
-    }
-    let block = format!(
-        "{BEGIN}\nproviders:\n  9router:\n    baseUrl: http://127.0.0.1:20128/v1\n    auth: none\n    api: openai-completions\n    authHeader: true\n    discovery:\n      type: openai-models-list\n{END}\n"
-    );
-    let next = if let (Some(a), Some(b)) = (existing.find(BEGIN), existing.find(END)) {
-        format!(
-            "{}{}{}",
-            &existing[..a],
-            block,
-            existing[b + END.len()..].trim_start_matches('\n')
-        )
-    } else if existing.trim().is_empty() {
-        block
-    } else {
-        format!("{}\n{block}", existing.trim_end())
-    };
-    std::fs::write(&path, next)?;
-    out_line(format_args!(
-        "omp connected: {} (run: omp models refresh 9router)",
-        path.display()
-    ))
-}
-
 fn run() -> anyhow::Result<()> {
     let _log_thread = init_logging();
 
@@ -842,7 +921,7 @@ fn run() -> anyhow::Result<()> {
             command: AuthCommand::ResetPassword { yes },
         } => reset_password(yes)?,
         Command::Warp { command } => warp_cli::run(&command)?,
-        Command::Connect { omp } => connect_omp(omp)?,
+        Command::Connect { args } => connect::run(&connect::parse(&args)?)?,
     }
     Ok(())
 }
@@ -943,6 +1022,133 @@ mod tests {
         trim_log_file(&path);
         assert_eq!(std::fs::read(&path).unwrap(), b"small\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn await_health_never_claims_ready_on_timeout_or_exit() {
+        // Child alive but health never answers: timeout is
+        // an error, never a started claim (device 2027-01-01:
+        // bg claimed started, browser got connection refused).
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let result = await_health(
+            &mut sleeper,
+            || false,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(50),
+        );
+        assert!(matches!(result, Err(ReadyError::Timeout)), "{result:?}");
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        // Child exits before health: exited error.
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let result = await_health(
+            &mut dead,
+            || false,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+        );
+        assert!(matches!(result, Err(ReadyError::Exited(_))), "{result:?}");
+        // Health answers while child alive: ready.
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut probes = 0;
+        let result = await_health(
+            &mut sleeper,
+            || {
+                probes += 1;
+                probes >= 3
+            },
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
+    #[test]
+    fn log_tail_bounds_and_keeps_newest_lines() {
+        let dir = std::env::temp_dir().join(format!("9router-log-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("9router-rs.log");
+        let body: String = (0..100).fold(String::new(), |mut acc, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(acc, "line {i}");
+            acc
+        });
+        std::fs::write(&path, body).unwrap();
+        let tail = log_tail(&path, 5);
+        assert!(tail.contains("line 99"), "{tail}");
+        assert!(!tail.contains("line 90\n"), "{tail}");
+        assert_eq!(log_tail(&dir.join("absent.log"), 5), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_escalates_to_sigkill_when_sigterm_ignored() {
+        // Device: SIGTERM, pid still running, manual
+        // kill -9 needed. Stop itself must escalate,
+        // bounded, re-verifying identity before KILL.
+        let mut signals: Vec<String> = Vec::new();
+        let mut alive_checks = 0;
+        let outcome = stop_escalate(
+            || {
+                alive_checks += 1;
+                // Ours through the TERM wait and the
+                // pre-KILL identity re-check, gone after.
+                alive_checks <= 4
+            },
+            |signal| {
+                signals.push(signal.to_string());
+                Ok(())
+            },
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(10),
+        )
+        .expect("escalate");
+        assert_eq!(signals, ["-TERM".to_string(), "-KILL".to_string()]);
+        assert_eq!(outcome, StopOutcome::Forced);
+        // Graceful: dies on TERM, no KILL.
+        let mut signals: Vec<String> = Vec::new();
+        let outcome = stop_escalate(
+            || false,
+            |signal| {
+                signals.push(signal.to_string());
+                Ok(())
+            },
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(10),
+        )
+        .expect("graceful");
+        assert_eq!(signals, ["-TERM".to_string()]);
+        assert_eq!(outcome, StopOutcome::Graceful);
+        // Identity lost during TERM wait (pid reused):
+        // never KILL a foreign process.
+        let mut signals: Vec<String> = Vec::new();
+        let mut checks = 0;
+        let outcome = stop_escalate(
+            || {
+                checks += 1;
+                checks <= 2
+            },
+            |signal| {
+                signals.push(signal.to_string());
+                Ok(())
+            },
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(10),
+        )
+        .expect("reused");
+        assert_eq!(signals, ["-TERM".to_string()]);
+        assert_eq!(outcome, StopOutcome::Graceful);
     }
 
     #[test]

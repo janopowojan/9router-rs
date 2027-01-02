@@ -381,22 +381,31 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
             // Zeroed buckets are unreported, not 0/∞ exhausted
             // (org total may arrive as `cap` from older payloads).
             const bucketTotal = Number(quota?.total) || Number(quota?.cap) || 0
-            if (!quota || (bucketTotal === 0 && !(Number(quota.used) > 0))) {
+            // An explicit zero pool is a free account's real
+            // 0-credit plan, not an unreported bucket.
+            const zeroPool = quota?.zeroPool === true
+            if (!quota || (bucketTotal === 0 && !(Number(quota.used) > 0) && !zeroPool)) {
               return
             }
             normalizedQuotas.push({
               name:
-                quotaType === 'user'
+                (quota.name as string) ||
+                (quotaType === 'user'
                   ? 'Personal'
                   : quotaType === 'organization'
                     ? 'Organization'
                     : quotaType === 'addOn'
                       ? 'Add-On Promo'
-                      : quotaType,
+                      : quotaType),
               detailUrl: quota.detailUrl as string | undefined,
+              display: quota.display as string | undefined,
               used: Number(quota.used) || 0,
               total: bucketTotal,
               remaining: quota.remaining !== undefined ? Number(quota.remaining) : undefined,
+              remainingPercentage:
+                quota.remainingPercentage !== undefined
+                  ? Number(quota.remainingPercentage)
+                  : undefined,
               resetAt: (quota.resetAt as string) || null,
             })
           })
@@ -446,21 +455,6 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
                 quota.remainingPercentage !== undefined
                   ? Number(quota.remainingPercentage)
                   : undefined,
-            })
-          })
-        }
-        break
-
-      case 'codebuddy-cn':
-      case 'codebuddy-intl':
-        if (d.quotas) {
-          Object.entries(d.quotas).forEach(([name, quota]) => {
-            normalizedQuotas.push({
-              name,
-              used: Number(quota.used) || 0,
-              total: Number(quota.total) || 0,
-              resetAt: (quota.resetAt as string) || null,
-              recurring: quota.recurring !== false,
             })
           })
         }

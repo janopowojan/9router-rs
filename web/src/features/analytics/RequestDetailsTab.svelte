@@ -70,6 +70,7 @@
     streamChunksOf,
     toggleColumn,
     tokensSavedOf,
+    egressLabelOf,
     warpRoutedOf,
     toolCallsOf,
     tpsOf,
@@ -391,7 +392,8 @@
     isFailoverRow(item) ||
     item.combo ||
     tools ||
-    warpRoutedOf(item)
+    warpRoutedOf(item) ||
+    (item.requestedModel && item.requestedModel !== item.model)
   }
     <div class="mt-0.5 flex flex-wrap items-center gap-1 font-sans">
       {#if isPendingRow(item)}
@@ -431,6 +433,14 @@
           title={failover ? `Failed over from ${failover}` : 'Served after failover'}
         >
           failover{failover ? ` ← ${failover}` : ''}
+        </span>
+      {/if}
+      {#if item.requestedModel && item.requestedModel !== item.model}
+        <span
+          class="rounded-full bg-sky-500/10 border border-sky-500/25 px-1.5 py-px text-[10px] text-sky-600 dark:text-sky-300"
+          title={`Requested ${item.requestedModel}, resolved ${item.model}`}
+        >
+          requested {item.requestedModel} → {item.model}
         </span>
       {/if}
       {#if item.combo}
@@ -727,15 +737,17 @@
               aria-pressed={statusFilter === option.value}
               class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium cursor-pointer {statusFilter ===
               option.value
-                ? option.value === 'error'
+                ? option.value === 'error' || option.value === 'error-warn'
                   ? 'border-red-500/40 bg-red-500/15 text-red-600 dark:text-red-300'
-                  : option.value === 'ok'
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
-                    : option.value === 'combo' || option.value === 'failover'
-                      ? 'border-purple-500/40 bg-purple-500/15 text-purple-500'
-                      : option.value === 'pending'
-                        ? 'border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-300'
-                        : 'border-brand-500/50 bg-brand-500/15 text-text-main'
+                  : option.value === 'warn'
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                    : option.value === 'ok'
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                      : option.value === 'combo' || option.value === 'failover'
+                        ? 'border-purple-500/40 bg-purple-500/15 text-purple-500'
+                        : option.value === 'pending'
+                          ? 'border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                          : 'border-brand-500/50 bg-brand-500/15 text-text-main'
                 : 'border-border bg-surface text-text-muted hover:text-text-main'}"
             >
               {#if option.icon}
@@ -1573,7 +1585,9 @@
                 <span
                   class="rounded-full bg-sky-500/10 border border-sky-500/25 px-2 py-0.5 text-[11px] text-sky-600 dark:text-sky-300"
                 >
-                  routed via Warp
+                  routed via Warp{egressLabelOf(selectedDetail)
+                    ? ` · ${egressLabelOf(selectedDetail)}`
+                    : ''}
                 </span>
               {/if}
               {#if tokensSavedOf(selectedDetail)}

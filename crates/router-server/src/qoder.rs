@@ -4,7 +4,7 @@
 //! selection URL); the dashboard opens that URL and polls here.
 //! Verifier/nonce stay server-side behind an opaque session id
 //! (Kiro/MiniMax pattern), never in the dashboard. Inference
-//! lane stays decision-pending; connect + identity, check-in,
+//! lives in `qoder_chat`; connect + identity, check-in,
 //! the quota read (`usage_for`, Go `fetchQoderUsageAt`), and
 //! COSY-signed model sync (`fetch_models_all`, Go
 //! `fetchQoderCatalogModels`) serve a real account.
@@ -51,7 +51,7 @@ fn sessions() -> &'static Mutex<BTreeMap<String, Session>> {
     SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn uuid() -> Option<String> {
+pub(crate) fn uuid() -> Option<String> {
     let hex = crate::oauth::random_string(32)?;
     // random_string is alnum; fold to hex-shaped uuid text.
     let bytes: Vec<u8> = hex
@@ -111,8 +111,12 @@ pub(crate) fn device_start(provider: &str) -> Result<Value, (u16, String)> {
 }
 
 fn client() -> Result<wreq::Client, String> {
+    client_timeout(20)
+}
+
+pub(crate) fn client_timeout(secs: u64) -> Result<wreq::Client, String> {
     wreq::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(secs))
         .connect_timeout(std::time::Duration::from_secs(10))
         .redirect(wreq::redirect::Policy::none())
         .no_proxy()
@@ -124,7 +128,10 @@ async fn get_json(url: &str, token: Option<&str>) -> Result<(u16, Value), String
     let mut req = client()?
         .get(url)
         .header("accept", "application/json")
-        .header("user-agent", "Go-http-client/2.0");
+        // Magpie's usage read identifies as Qoder's own client;
+        // a bare Go UA gets zeroed buckets on some accounts.
+        .header("cosy-clienttype", "10")
+        .header("user-agent", "Qoder");
     if let Some(token) = token {
         req = req.header("authorization", format!("Bearer {}", token.trim()));
     }
@@ -419,8 +426,19 @@ fn quota_row(quota: &Value, reset_at: &str) -> Value {
     // (Qoder SDK `UsageOrgResourcePackage`); reading only
     // `total` zeroed every org row and the card dropped it.
     let total = num(&quota["total"]).max(num(&quota["cap"]));
+    // A bucket may report only `remaining` (used null/absent);
+    // derive used instead of rendering a full pool as unused.
+    let used = if quota["used"].is_number()
+        || quota["used"].as_str().is_some_and(|v| !v.trim().is_empty())
+    {
+        num(&quota["used"])
+    } else if total > 0.0 {
+        (total - num(&quota["remaining"])).clamp(0.0, total)
+    } else {
+        0.0
+    };
     json!({
-        "total": total, "used": num(&quota["used"]),
+        "total": total, "used": used,
         "remaining": num(&quota["remaining"]),
         "unit": if unit.is_empty() { "credits".to_string() } else { unit },
         "resetAt": reset_at,
@@ -428,57 +446,160 @@ fn quota_row(quota: &Value, reset_at: &str) -> Value {
 }
 
 fn bucket_reported(quota: &Value) -> bool {
-    num(&quota["total"]) > 0.0
-        || num(&quota["cap"]) > 0.0
-        || num(&quota["used"]) > 0.0
-        || num(&quota["remaining"]) > 0.0
+    quota.is_object()
+        && (num(&quota["total"]) > 0.0
+            || num(&quota["cap"]) > 0.0
+            || num(&quota["used"]) > 0.0
+            || num(&quota["remaining"]) > 0.0)
 }
 
-/// Quota-card view from a `quota/usage` reply (Go
-/// `fetchQoderUsageAt`, plus the SDK bucket shapes): only
-/// buckets the account actually reports become rows — a
-/// zeroed/absent bucket rendered as `0 / ∞ · 0%` with a
-/// year-9999 reset on device. No bucket at all is a named
-/// message, never a fabricated balance.
+/// Explicit zero pool (`total`/`cap` present and 0): a free
+/// account's plan bucket. Magpie shows it as 0 credits left;
+/// hiding it left the card saying no bucket was reported.
+fn bucket_zero_pool(quota: &Value) -> bool {
+    quota.is_object()
+        && (quota["total"].is_number() || quota["cap"].is_number())
+        && num(&quota["total"]) == 0.0
+        && num(&quota["cap"]) == 0.0
+}
+
+/// First present field among `camelCase`/`snake_case`
+/// spellings (the sash envelope uses the former; some
+/// sites answer the latter for the same buckets).
+fn field<'a>(body: &'a Value, camel: &str, snake: &str) -> &'a Value {
+    if body[camel].is_null() && !body[snake].is_null() {
+        &body[snake]
+    } else {
+        &body[camel]
+    }
+}
+
+/// Dedicated package title from `displayLabels` (English
+/// first, as Qoder's own panel names it), else the package
+/// `name`; empty when neither says anything.
+fn package_title(pkg: &Value) -> String {
+    let labels = field(pkg, "displayLabels", "display_labels");
+    if let Some(labels) = labels.as_array() {
+        for label in labels {
+            if !text(label, &["dimension"]).eq_ignore_ascii_case("title") {
+                continue;
+            }
+            let i18n = field(label, "valueI18n", "value_i18n");
+            if let Some(map) = i18n.as_object() {
+                for key in ["en-US", "en_US", "en"] {
+                    if let Some(v) = map.get(key).and_then(Value::as_str)
+                        && !v.trim().is_empty()
+                    {
+                        return v.trim().to_string();
+                    }
+                }
+                if let Some(v) = map
+                    .values()
+                    .filter_map(Value::as_str)
+                    .find(|v| !v.trim().is_empty())
+                {
+                    return v.trim().to_string();
+                }
+            }
+        }
+    }
+    text(pkg, &["name"])
+}
+
+fn reset_at_of(body: &Value) -> String {
+    // Far-future sentinel (9999-12-31) means no expiry, not a
+    // reset in ~2.9M days.
+    field(body, "expiresAt", "expires_at")
+        .as_i64()
+        .or_else(|| {
+            field(body, "expiresAt", "expires_at")
+                .as_str()
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .filter(|ms| *ms > 0 && *ms < 4_102_444_800_000)
+        .map_or_else(String::new, crate::keys::rfc3339_utc)
+}
+
+/// Quota-card view from a usage reply: the sash envelope
+/// (`{displayMode, qoderUsage}`, magpie's primary read) or
+/// the bare `quota/usage` body (Go `fetchQoderUsageAt`).
+/// Only buckets the account actually reports become rows —
+/// a zeroed/absent bucket rendered as `0 / ∞ · 0%` with a
+/// year-9999 reset on device — except an explicit zero
+/// pool, which is a free account's real 0-credit plan and
+/// renders as 0 left. Dedicated packages (SOTA/QBot
+/// exclusive credits) are their own rows. No bucket at
+/// all is a named message, never a fabricated balance.
 fn usage_view(body: &Value) -> Value {
-    // Some surfaces wrap the snapshot in `qoderUsage`.
     let body = if body["qoderUsage"].is_object() {
         &body["qoderUsage"]
     } else {
         body
     };
-    let expires_ms = num(&body["expiresAt"]);
-    // Far-future sentinel (9999-12-31) means no expiry, not a
-    // reset in ~2.9M days.
-    let expires_i64 = body["expiresAt"]
-        .as_i64()
-        .or_else(|| {
-            body["expiresAt"]
-                .as_str()
-                .and_then(|s| s.trim().parse().ok())
-        })
-        .filter(|ms| *ms > 0 && *ms < 4_102_444_800_000);
-    let reset_at = expires_i64.map_or_else(String::new, crate::keys::rfc3339_utc);
+    let reset_at = reset_at_of(body);
     let mut quotas = json!({});
-    if bucket_reported(&body["userQuota"]) {
-        quotas["user"] = quota_row(&body["userQuota"], &reset_at);
+    let user = field(body, "userQuota", "user_quota");
+    let org = field(body, "orgResourcePackage", "org_resource_package");
+    let add_on = field(body, "addOnQuota", "add_on_quota");
+    if bucket_reported(user) {
+        quotas["user"] = quota_row(user, &reset_at);
     }
-    if bucket_reported(&body["orgResourcePackage"]) {
-        quotas["organization"] = quota_row(&body["orgResourcePackage"], &reset_at);
+    if bucket_reported(org) {
+        quotas["organization"] = quota_row(org, &reset_at);
     }
-    if num(&body["addOnQuota"]["total"]) > 0.0 {
-        let mut add_on = quota_row(&body["addOnQuota"], "");
-        add_on["neverExpires"] = json!(false);
-        let detail = text(&body["addOnQuota"], &["detailUrl"]);
+    if bucket_reported(add_on) {
+        let mut row = quota_row(add_on, "");
+        row["neverExpires"] = json!(false);
+        let detail = text(add_on, &["detailUrl", "detail_url"]);
         if !detail.is_empty() {
-            add_on["detailUrl"] = json!(detail);
+            row["detailUrl"] = json!(detail);
         }
-        quotas["addOn"] = add_on;
+        quotas["addOn"] = row;
     }
+    let dedicated = field(
+        body,
+        "dedicatedResourcePackages",
+        "dedicated_resource_packages",
+    );
+    if let Some(packages) = dedicated.as_array() {
+        for (i, pkg) in packages.iter().enumerate() {
+            if !bucket_reported(pkg) {
+                continue;
+            }
+            let mut row = quota_row(pkg, &reset_at_of(pkg));
+            let title = package_title(pkg);
+            if !title.is_empty() {
+                row["name"] = json!(title);
+            }
+            quotas[format!("dedicated{}", i + 1)] = row;
+        }
+    }
+    // Free plan (personal_standard) with only zero pools:
+    // the plan bucket is real and empty, not unreported.
+    if quotas.as_object().is_some_and(serde_json::Map::is_empty)
+        && [user, add_on, org].into_iter().any(bucket_zero_pool)
+    {
+        quotas["user"] = json!({
+            "total": 0.0, "used": 0.0, "remaining": 0.0,
+            "unit": "credits", "resetAt": reset_at,
+            "zeroPool": true, "display": "0 credits left",
+            "remainingPercentage": 0.0,
+        });
+    }
+    let plan_raw = text(body, &["userType", "user_type"]);
+    let plan = if plan_raw == "personal_standard" {
+        "Free".to_string()
+    } else {
+        plan_raw
+    };
     let mut view = json!({
-        "plan": text(body, &["userType"]),
+        "plan": plan,
         "quotas": quotas,
-        "totalUsagePercentage": num(&body["totalUsagePercentage"]),
+        "totalUsagePercentage": num(field(
+            body,
+            "totalUsagePercentage",
+            "total_usage_percentage",
+        )),
     });
     if view["quotas"]
         .as_object()
@@ -486,20 +607,27 @@ fn usage_view(body: &Value) -> Value {
     {
         view["message"] = json!("Qoder connected. No quota bucket reported for this account.");
     }
-    if let Some(exceeded) = body["isQuotaExceeded"].as_bool() {
+    if let Some(exceeded) = field(body, "isQuotaExceeded", "is_quota_exceeded").as_bool() {
         view["isQuotaExceeded"] = json!(exceeded);
     }
-    if expires_i64.is_some() && expires_ms > 0.0 {
+    let expires_ms = num(field(body, "expiresAt", "expires_at"));
+    if !reset_at.is_empty() && expires_ms > 0.0 {
         view["expiresAt"] = json!(expires_ms);
     }
     view
 }
 
 /// Live quota for one connection (`GET /api/usage/{id}`):
-/// each site reads its own openapi host. Device tokens cannot
-/// be refreshed, so 401/403 says re-authorize instead of
-/// surfacing a bare status (Go parity). Failures answer the
-/// bare `{message}` card, never a fabricated balance.
+/// each site reads its own openapi host. Primary read is
+/// the sash usage envelope (`/sash/api/v2/me/usage`,
+/// magpie parity — it carries dedicated packages and the
+/// free plan's zero pool that `quota/usage` omits);
+/// enterprise envelopes link out, so their numbers come
+/// from `quota/usage`. A sash failure falls back to
+/// `quota/usage` (Go/JS parity). Device tokens cannot be
+/// refreshed, so 401/403 says re-authorize instead of
+/// surfacing a bare status. Failures answer the bare
+/// `{message}` card, never a fabricated balance.
 pub(crate) async fn usage_for(state: &AppState, id: &str) -> Result<Value, String> {
     let creds = {
         let guard = state
@@ -514,12 +642,50 @@ pub(crate) async fn usage_for(state: &AppState, id: &str) -> Result<Value, Strin
     if !PROVIDERS.contains(&creds.provider.as_str()) {
         return Err("unknown Qoder site".into());
     }
-    let token = creds.access.trim();
+    let mut token = creds.access.trim().to_string();
     if token.is_empty() {
         return Ok(json!({"message": "Qoder usage unavailable: no access token"}));
     }
-    let url = format!("{}/api/v2/quota/usage", openapi_base(&creds.provider));
-    let (status, body) = match get_json(&url, Some(token)).await {
+    // A PAT sign-in reads usage on its job token (magpie).
+    if token.starts_with("pt-") {
+        match exchange_job_token(&creds.provider, &token).await {
+            Ok(job) => token = job,
+            Err(e) => {
+                return Ok(json!({
+                    "message": format!("Qoder connected. Unable to fetch usage: {e}"),
+                }));
+            }
+        }
+    }
+    let base = openapi_base(&creds.provider);
+    let sash = get_json(&format!("{base}/sash/api/v2/me/usage"), Some(&token)).await;
+    if let Ok((200, env)) = &sash
+        && env.is_object()
+    {
+        match env["displayMode"].as_str() {
+            Some("qoder") if env["qoderUsage"].is_object() => {
+                return Ok(usage_view(env));
+            }
+            Some("enterprise") => {
+                // Enterprise numbers live in quota/usage;
+                // the envelope alone still proves the plan.
+                if let Ok((200, quota)) =
+                    get_json(&format!("{base}/api/v2/quota/usage"), Some(&token)).await
+                    && quota.is_object()
+                {
+                    let mut view = usage_view(&quota);
+                    if view["plan"].as_str().is_none_or(str::is_empty) {
+                        view["plan"] = json!("Enterprise");
+                    }
+                    return Ok(view);
+                }
+                return Ok(json!({"plan": "Enterprise", "quotas": {}}));
+            }
+            _ => {}
+        }
+    }
+    let url = format!("{base}/api/v2/quota/usage");
+    let (status, body) = match get_json(&url, Some(&token)).await {
         Ok(pair) => pair,
         Err(e) => {
             return Ok(json!({
@@ -559,7 +725,7 @@ XcW+ML9FoCI6AOvOzwIDAQAB\n\
 /// `QoderEndpointsFor` + `ModelListURLForToken`): intl job
 /// tokens (`jt-`) are served by api2, device tokens by api3;
 /// CN/Teams have one gateway for every token kind.
-fn model_list_url(provider: &str, token: &str) -> &'static str {
+pub(crate) fn model_list_url(provider: &str, token: &str) -> &'static str {
     if matches!(provider, "qoder-cn" | "qoder-team") {
         "https://gateway.qoder.com.cn/algo/api/v2/model/list"
     } else if token.trim().starts_with("jt-") {
@@ -597,12 +763,12 @@ fn aes_cbc_b64(plaintext: &[u8], key: &[u8; 16]) -> String {
     b64(&out)
 }
 
-struct CosyCreds {
-    user_id: String,
-    token: String,
-    name: String,
-    email: String,
-    machine_id: String,
+pub(crate) struct CosyCreds {
+    pub(crate) user_id: String,
+    pub(crate) token: String,
+    pub(crate) name: String,
+    pub(crate) email: String,
+    pub(crate) machine_id: String,
 }
 
 /// COSY headers for one signed GET (Go
@@ -610,7 +776,18 @@ struct CosyCreds {
 /// user info, RSA-wrapped AES key, MD5 signature over
 /// payload/key/date/body/sig-path. A missing user id fails
 /// named here instead of a misleading upstream 403.
-fn cosy_headers(url: &str, creds: &CosyCreds) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn cosy_headers(url: &str, creds: &CosyCreds) -> Result<Vec<(String, String)>, String> {
+    cosy_headers_body(url, creds, b"")
+}
+
+/// COSY headers signing `body` (chat signs the WAF-encoded
+/// bytes; Go `buildQoderCosyHeaders`): signature input and
+/// body hash/length cover exactly those bytes.
+pub(crate) fn cosy_headers_body(
+    url: &str,
+    creds: &CosyCreds,
+    body: &[u8],
+) -> Result<Vec<(String, String)>, String> {
     if creds.user_id.is_empty() {
         return Err(
             "qoder: model catalogue needs the account user id — re-authorize this connection"
@@ -648,13 +825,20 @@ fn cosy_headers(url: &str, creds: &CosyCreds) -> Result<Vec<(String, String)>, S
     .to_string()
     .as_bytes());
     let sig_path = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
         .split_once("://")
         .and_then(|(_, rest)| rest.split_once('/'))
         .map_or(url, |(_, path)| path)
         .trim_start_matches("algo/");
     let sig_path = format!("/{sig_path}");
     let sig = crate::checkin::md5_hex(
-        format!("{payload_b64}\n{cosy_key_b64}\n{timestamp}\n\n{sig_path}").as_bytes(),
+        format!(
+            "{payload_b64}\n{cosy_key_b64}\n{timestamp}\n{}\n{sig_path}",
+            String::from_utf8_lossy(body)
+        )
+        .as_bytes(),
     );
     let machine_id = if creds.machine_id.is_empty() {
         derive_machine_id(&creds.user_id)
@@ -673,8 +857,8 @@ fn cosy_headers(url: &str, creds: &CosyCreds) -> Result<Vec<(String, String)>, S
         ("cosy-machineos", "x86_64_windows".into()),
         ("cosy-clienttype", "5".into()),
         ("cosy-clientip", "127.0.0.1".into()),
-        ("cosy-bodyhash", crate::checkin::md5_hex(b"")),
-        ("cosy-bodylength", "0".into()),
+        ("cosy-bodyhash", crate::checkin::md5_hex(body)),
+        ("cosy-bodylength", body.len().to_string()),
         ("cosy-sigpath", sig_path),
         ("cosy-data-policy", "disagree".into()),
         ("cosy-organization-id", String::new()),
@@ -688,7 +872,7 @@ fn cosy_headers(url: &str, creds: &CosyCreds) -> Result<Vec<(String, String)>, S
 /// Display-name advertised id (Go `QoderAdvertisedID`):
 /// lowercased, space/dash runs folded to `-`, only
 /// `[a-z0-9._-]` survives, never the raw key itself.
-fn advertised_id(display_name: &str, key: &str) -> String {
+pub(crate) fn advertised_id(display_name: &str, key: &str) -> String {
     let parts: Vec<&str> = display_name
         .split(|c: char| c.is_whitespace() || c == '-')
         .filter(|p| !p.is_empty())
@@ -771,7 +955,7 @@ fn parse_catalog(body: &Value, provider: &str) -> Result<Vec<crate::ModelDef>, S
 
 /// PAT (`pt-…`) cannot sign COSY: exchange for a job token
 /// (Go `ExchangeQoderJobToken`).
-async fn exchange_job_token(provider: &str, pat: &str) -> Result<String, String> {
+pub(crate) async fn exchange_job_token(provider: &str, pat: &str) -> Result<String, String> {
     let url = format!("{}/api/v1/jobToken/exchange", openapi_base(provider));
     let resp = client()?
         .post(&url)
@@ -1002,6 +1186,48 @@ mod tests {
                 .as_str()
                 .is_some_and(|m| m.contains("No quota bucket"))
         );
+        // Sash envelope, free plan: explicit zero pool is a
+        // real 0-credit plan (magpie), not "no bucket"; the
+        // dedicated package is its own named row.
+        let view = usage_view(&json!({
+            "displayMode": "qoder",
+            "qoderUsage": {
+                "userType": "personal_standard",
+                "userQuota": {"total": 0, "used": 0, "remaining": 0, "unit": "credits"},
+                "addOnQuota": {"total": 0, "used": 0, "remaining": 0},
+                "dedicatedResourcePackages": [{
+                    "name": "act-20261203-307",
+                    "displayLabels": [{"dimension": "title",
+                        "valueI18n": {"en-US": "SOTA Exclusive Credits"}}],
+                    "total": 2000, "remaining": 1500,
+                    "expiresAt": 1_767_225_600_000_i64,
+                }],
+                "expiresAt": 253_402_300_799_999_i64,
+            },
+        }));
+        assert_eq!(view["plan"], "Free");
+        assert_eq!(
+            view["quotas"]["dedicated1"]["name"],
+            "SOTA Exclusive Credits"
+        );
+        assert_eq!(view["quotas"]["dedicated1"]["used"], json!(500.0));
+        assert_eq!(
+            view["quotas"]["dedicated1"]["resetAt"],
+            "2026-01-01T00:00:00Z"
+        );
+        assert!(view.get("message").is_none());
+        // Zero pools alone still render the 0-left row.
+        let view = usage_view(&json!({
+            "displayMode": "qoder",
+            "qoderUsage": {
+                "user_type": "personal_standard",
+                "user_quota": {"total": 0, "used": 0, "remaining": 0},
+            },
+        }));
+        assert_eq!(view["plan"], "Free");
+        assert_eq!(view["quotas"]["user"]["display"], "0 credits left");
+        assert_eq!(view["quotas"]["user"]["zeroPool"], json!(true));
+        assert!(view.get("message").is_none());
     }
 
     #[test]
@@ -1119,5 +1345,130 @@ mod tests {
                 .unwrap_err()
                 .contains("re-authorize")
         );
+    }
+
+    fn qoder_stub() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_thread = seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                // Read headers, then body per content-length.
+                let mut body_at = None;
+                loop {
+                    let n = sock.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if body_at.is_none() {
+                        body_at = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                    }
+                    if let Some(at) = body_at {
+                        let head = String::from_utf8_lossy(&buf[..at]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= at + len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).into_owned();
+                let is_list = req.contains("/model/list");
+                seen_thread.lock().unwrap().push(req);
+                let (ct, body) = if is_list {
+                    (
+                        "application/json",
+                        json!({"chat":[{
+                            "key":"qfmodel","display_name":"Qwen Flash",
+                            "is_reasoning":false,"is_vl":false,"is_free":true,
+                            "max_input_tokens":131_072,"max_output_tokens":8192,
+                            "source":"system","format":"openai"
+                        }]})
+                        .to_string(),
+                    )
+                } else {
+                    let inner = json!({
+                        "id":"chatcmpl-1","object":"chat.completion.chunk",
+                        "created":1,"model":"auto",
+                        "choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},
+                                     "finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}
+                    })
+                    .to_string();
+                    let frame = json!({
+                        "headers":{},"body":inner,"statusCodeValue":200,"statusCode":"OK"
+                    })
+                    .to_string();
+                    (
+                        "text/event-stream",
+                        format!("data: {frame}\n\ndata: [DONE]\n\n"),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn send_chat_stub_upstream_never_custom_502() {
+        let (base, seen) = qoder_stub();
+        let creds = crate::providers::oauth::OAuthCredentials {
+            id: "c1".into(),
+            provider: "qoder".into(),
+            auth_type: "oauth".into(),
+            email: "a@b.c".into(),
+            access: "dt-secret".into(),
+            refresh: String::new(),
+            data: json!({"userId":"u1"}).to_string(),
+            expires_at_ms: 0,
+            active: true,
+        };
+        let model = crate::ModelDef {
+            id: "qd/qfmodel".into(),
+            source: "qoder".into(),
+            ..Default::default()
+        };
+        let parsed = json!({
+            "model":"qd/qfmodel","stream":false,
+            "messages":[{"role":"user","content":"hello"}]
+        });
+        let capture = crate::new_provider_capture();
+        let reply =
+            match crate::qoder_chat::send_chat_at(Some(&base), &creds, &model, &parsed, &capture)
+                .await
+            {
+                Ok(reply) => reply,
+                Err(e) => panic!("qoder lane send: {} {}", e.status, e.message),
+            };
+        assert_eq!(reply.status, 200);
+        let body = String::from_utf8_lossy(&reply.body).into_owned();
+        assert!(body.contains("\"hi\""), "{body}");
+        assert!(!body.contains("custom provider"), "{body}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let chat = seen
+            .iter()
+            .find(|r| r.contains("agent_chat"))
+            .expect("chat dial");
+        let lower = chat.to_lowercase();
+        assert!(lower.contains("authorization: bearer cosy."), "{chat}");
+        assert!(lower.contains("x-model-key: qfmodel"), "{chat}");
+        assert!(chat.contains("Encode=1"), "{chat}");
     }
 }

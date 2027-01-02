@@ -99,6 +99,9 @@ pub(crate) struct AppState {
     pub(crate) syncing_lanes: Mutex<BTreeSet<String>>,
     pub(crate) kilo_config: kilo::Config,
     pub(crate) kilo_pacer: tokio::sync::Mutex<kilo::Pacer>,
+    /// Zen identity pool (env-gated send path,
+    /// conversation-root affinity; never quota escape).
+    pub(crate) zen_pool: tokio::sync::Mutex<router_providers::zen_identity::IdentityPool>,
     /// Live stored config; dashboard writes replace it and
     /// persist `config.json`, so combo/settings changes apply
     /// without a restart.
@@ -108,9 +111,10 @@ pub(crate) struct AppState {
     /// a settings change prices the next turn without restart.
     pub(crate) pricing: Mutex<router_core::pricing::UserPricing>,
     /// Live models.dev synced-catalog pricing snapshot +
-    /// sync bookkeeping (`sync::catalog`); loaded from the
-    /// cache at boot, refreshed in the background.
-    pub(crate) synced: Mutex<crate::sync::catalog::SyncedState>,
+    /// sync bookkeeping (`sync::catalog`); cache load runs
+    /// on a background thread at boot (bind first, static
+    /// fallback until the swap), refreshed in background.
+    pub(crate) synced: std::sync::Arc<Mutex<crate::sync::catalog::SyncedState>>,
     /// Console log filter level set from the dashboard
     /// (`None` = derive from `RUST_LOG`).
     pub(crate) console_level: Mutex<Option<String>>,
@@ -244,15 +248,21 @@ pub(crate) fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         Ok(store) => (Some(store), None),
         Err(error) => (None, Some(error)),
     };
+    // Catalog cache parse is off the bind path (13k rows
+    // on a slow phone = tens of seconds before listening);
+    // static fallback prices until the loader swaps in.
+    let synced = std::sync::Arc::new(Mutex::new(crate::sync::catalog::SyncedState::default()));
+    crate::sync::catalog::load_cache_async(config.data_dir.clone(), std::sync::Arc::clone(&synced));
     std::sync::Arc::new(AppState {
         store: tokio::sync::Mutex::new(ZenIdentityStore::new(config.data_dir.clone())),
         model_sync: Mutex::new(crate::sync::models::Store::load(&config.data_dir)),
         syncing_lanes: Mutex::new(BTreeSet::new()),
         kilo_pacer: tokio::sync::Mutex::new(kilo::Pacer::new(kilo_config.pace_ms)),
+        zen_pool: tokio::sync::Mutex::new(router_providers::zen_identity::IdentityPool::new(4)),
         kilo_config,
         stored: Mutex::new(config.stored.clone()),
         pricing: Mutex::new(pricing_overlay_from_raw(&raw_config_map(&config.stored))),
-        synced: Mutex::new(crate::sync::catalog::load_cache(&config.data_dir)),
+        synced,
         console_level: Mutex::new(None),
         console_clear_epoch: Mutex::new(0),
         version_cache: Mutex::new(None),

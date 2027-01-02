@@ -11,12 +11,7 @@
 // spellings are accepted too, matching how the stored rows have spelled
 // token fields both ways.
 
-import {
-  getInputTokens,
-  getOutputTokens,
-  redactedDetailForDisplay,
-  type RequestDetailItem,
-} from './types'
+import { getInputTokens, getOutputTokens, type RequestDetailItem } from './types'
 
 /** A list/detail row plus the detailed-log fields, all optional. */
 export interface LogRow extends RequestDetailItem {
@@ -39,12 +34,17 @@ export interface LogRow extends RequestDetailItem {
   pending?: boolean
   /** True when this attempt's egress dialed through Warp. */
   warpRouted?: boolean
+  egressKey?: string
+  /** 48-bit salted hash of the egress, not a counter. */
+  egressEpoch?: number
+  /** Unix seconds (not ISO, not ms) when this egress quota resets. */
+  resetAt?: number
   elapsedMs?: number
   attemptIndex?: number
   leg?: boolean
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
+export function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
@@ -155,6 +155,42 @@ export function warpRoutedOf(row: LogRow | null | undefined): boolean {
   return row.warpRouted === true || row.warp_routed === true
 }
 
+/**
+ * Reset countdown from `resetAt` (unix seconds). Past/absent
+ * hides — never renders a 1970/ISO-misread date.
+ */
+export function resetLabelOf(
+  row: LogRow | null | undefined,
+  nowSeconds = Math.floor(Date.now() / 1000)
+): string {
+  const resetAt = row?.resetAt
+  if (!resetAt || !Number.isFinite(resetAt) || resetAt <= nowSeconds) return ''
+  const left = Math.floor(resetAt - nowSeconds)
+  const h = Math.floor(left / 3600)
+  const m = Math.floor((left % 3600) / 60)
+  const sec = left % 60
+  return `resets in ${h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m ${sec}s` : `${sec}s`}`
+}
+
+/**
+ * Masked dispatch egress label, e.g.
+ * `egress#1a2b3c4d · epoch #789abc · resets in 1h 0m`.
+ * Epoch is a 48-bit hash: show its last 6 hex digits.
+ */
+export function egressLabelOf(
+  row: LogRow | null | undefined,
+  nowSeconds = Math.floor(Date.now() / 1000)
+): string {
+  if (!row?.egressKey) return ''
+  const parts = [row.egressKey]
+  if (row.egressEpoch) {
+    parts.push(`epoch #${Math.trunc(row.egressEpoch).toString(16).slice(-6)}`)
+  }
+  const reset = resetLabelOf(row, nowSeconds)
+  if (reset) parts.push(reset)
+  return parts.join(' · ')
+}
+
 export function streamChunksOf(row: LogRow | null | undefined): number | undefined {
   if (!row) return undefined
   return num(row.streamChunks, row.stream_chunks, row.chunkCount, row.chunks)
@@ -204,6 +240,18 @@ export function countNewRowIds(seenIds: ReadonlySet<string>, rows: LogRow[]): nu
 }
 
 /** Failed over: an explicit failoverFrom, or more than one recorded attempt. */
+/** Succeeded but degraded: failover/retries, a loop
+ * warning/anomaly, or an upstream error on an ok row. */
+export function isWarnRow(row: LogRow | null | undefined): boolean {
+  if (!row || !isOkRow(row)) return false
+  return (
+    isFailoverRow(row) ||
+    Boolean(row.loopWarning) ||
+    (row.anomalies?.length ?? 0) > 0 ||
+    Boolean(row.error)
+  )
+}
+
 export function isFailoverRow(row: LogRow | null | undefined): boolean {
   if (!row) return false
   return failoverFromOf(row) != null || (row.attempts?.length ?? 0) > 1
@@ -213,13 +261,23 @@ export function isFailoverRow(row: LogRow | null | undefined): boolean {
 // Filtering + sorting
 // ---------------------------------------------------------------------------
 
-export type StatusFilter = 'all' | 'pending' | 'error' | 'ok' | 'failover' | 'combo'
+export type StatusFilter =
+  | 'all'
+  | 'pending'
+  | 'error'
+  | 'warn'
+  | 'error-warn'
+  | 'ok'
+  | 'failover'
+  | 'combo'
 
 export const STATUS_FILTERS: { value: StatusFilter; label: string; icon?: string }[] = [
   { value: 'all', label: 'All' },
   { value: 'pending', label: 'Pending', icon: 'hourglass_top' },
   { value: 'ok', label: 'OK', icon: 'check_circle' },
   { value: 'error', label: 'Errors', icon: 'error' },
+  { value: 'warn', label: 'Warnings', icon: 'warning' },
+  { value: 'error-warn', label: 'Errors + Warnings', icon: 'report' },
   { value: 'failover', label: 'Failover', icon: 'swap_horiz' },
   { value: 'combo', label: 'Combo', icon: 'hub' },
 ]
@@ -269,6 +327,9 @@ export function filterRows<T extends LogRow>(
     if (status === 'pending' && !isPendingRow(row)) return false
     if (status === 'ok' && !isOkRow(row)) return false
     if (status === 'error' && (isOkRow(row) || isPendingRow(row))) return false
+    if (status === 'warn' && !isWarnRow(row)) return false
+    if (status === 'error-warn' && !isWarnRow(row) && (isOkRow(row) || isPendingRow(row)))
+      return false
     if (status === 'failover' && !isFailoverRow(row)) return false
     if (status === 'combo' && !row.combo) return false
     if (filter.correlationId && correlationIdOf(row) !== filter.correlationId) return false
@@ -494,305 +555,4 @@ export function correlationGroups<T extends LogRow>(rows: T[]): Map<string, T[]>
   return groups
 }
 
-/** Live-tail refresh cadence choices (seconds), OmniRoute-style. */
-export const REFRESH_INTERVALS = [2, 5, 10, 30] as const
-export const REFRESH_INTERVAL_STORAGE_KEY = '9router_request_log_refresh_sec'
-
-export function parseRefreshInterval(stored: string | null | undefined): number {
-  const value = Number(stored)
-  return (REFRESH_INTERVALS as readonly number[]).includes(value) ? value : 5
-}
-
-// ---------------------------------------------------------------------------
-// Toggleable columns (persisted)
-// ---------------------------------------------------------------------------
-
-export type ColumnId =
-  | 'status'
-  | 'time'
-  | 'account'
-  | 'provider'
-  | 'model'
-  | 'requested'
-  | 'protocol'
-  | 'client'
-  | 'apiKey'
-  | 'combo'
-  | 'correlation'
-  | 'cache'
-  | 'ttft'
-  | 'tps'
-  | 'duration'
-  | 'prompt'
-  | 'completion'
-  | 'cached'
-  | 'saved'
-  | 'toolCalls'
-  | 'chunks'
-  | 'cost'
-
-export interface ColumnDef {
-  id: ColumnId
-  label: string
-  align: 'left' | 'right'
-  /** Sort key this header controls, when sortable. */
-  sort?: SortKey
-}
-
-export const LOG_COLUMNS: ColumnDef[] = [
-  { id: 'status', label: 'Status', align: 'left' },
-  { id: 'time', label: 'Time', align: 'left', sort: 'time' },
-  { id: 'account', label: 'Account', align: 'left' },
-  { id: 'provider', label: 'Provider', align: 'left' },
-  { id: 'model', label: 'Model', align: 'left' },
-  { id: 'requested', label: 'Requested', align: 'left' },
-  { id: 'protocol', label: 'Protocol', align: 'left' },
-  { id: 'client', label: 'Client', align: 'left' },
-  { id: 'apiKey', label: 'API Key', align: 'left' },
-  { id: 'combo', label: 'Combo', align: 'left' },
-  { id: 'correlation', label: 'Correlation', align: 'left' },
-  { id: 'cache', label: 'Cache', align: 'left' },
-  { id: 'ttft', label: 'TTFT', align: 'right', sort: 'ttft' },
-  { id: 'tps', label: 'TPS', align: 'right', sort: 'tps' },
-  { id: 'duration', label: 'Duration', align: 'right', sort: 'duration' },
-  { id: 'prompt', label: 'Prompt', align: 'right', sort: 'tokens' },
-  { id: 'completion', label: 'Completion', align: 'right', sort: 'tokens' },
-  { id: 'cached', label: 'Cached', align: 'right' },
-  { id: 'saved', label: 'Saved', align: 'right' },
-  { id: 'toolCalls', label: 'Tools', align: 'right' },
-  { id: 'chunks', label: 'Chunks', align: 'right' },
-  { id: 'cost', label: 'Cost', align: 'right', sort: 'cost' },
-]
-
-/** The set the table has always shown, plus TPS. */
-export const DEFAULT_COLUMNS: ColumnId[] = [
-  'status',
-  'time',
-  'account',
-  'provider',
-  'model',
-  'ttft',
-  'tps',
-  'duration',
-  'prompt',
-  'completion',
-  'cached',
-  'cost',
-]
-
-export const COLUMNS_STORAGE_KEY = '9router_request_log_columns'
-
-const COLUMN_IDS = new Set<string>(LOG_COLUMNS.map((c) => c.id))
-
-/**
- * Parse the persisted column set. Anything unusable (absent, corrupt JSON,
- * unknown ids only, empty) falls back to the defaults, so a stale stored
- * value can never blank the table. Order follows LOG_COLUMNS, not storage.
- */
-export function parseVisibleColumns(stored: string | null | undefined): ColumnId[] {
-  if (!stored) return [...DEFAULT_COLUMNS]
-  try {
-    const parsed: unknown = JSON.parse(stored)
-    if (!Array.isArray(parsed)) return [...DEFAULT_COLUMNS]
-    const wanted = new Set(parsed.filter((v): v is string => typeof v === 'string'))
-    const visible = LOG_COLUMNS.map((c) => c.id).filter((id) => wanted.has(id))
-    return visible.length > 0 ? visible : [...DEFAULT_COLUMNS]
-  } catch {
-    return [...DEFAULT_COLUMNS]
-  }
-}
-
-export function serializeVisibleColumns(visible: ColumnId[]): string {
-  return JSON.stringify(LOG_COLUMNS.map((c) => c.id).filter((id) => visible.includes(id)))
-}
-
-/** Toggle one column; the last visible column cannot be hidden. */
-export function toggleColumn(visible: ColumnId[], id: ColumnId): ColumnId[] {
-  if (!COLUMN_IDS.has(id)) return visible
-  if (visible.includes(id)) {
-    if (visible.length <= 1) return visible
-    return visible.filter((v) => v !== id)
-  }
-  return LOG_COLUMNS.map((c) => c.id).filter((c) => c === id || visible.includes(c))
-}
-
-// ---------------------------------------------------------------------------
-// Pipeline payloads + bounded JSON
-// ---------------------------------------------------------------------------
-
-export interface PipelinePayloads {
-  clientRawRequest?: unknown
-  clientRequest?: unknown
-  openaiRequest?: unknown
-  providerRequest?: unknown
-  providerResponse?: unknown
-  openaiResponse?: unknown
-  clientResponse?: unknown
-  error?: unknown
-  streamChunks?: { provider?: unknown; openai?: unknown; client?: unknown }
-}
-
-export interface PipelineSection {
-  key: keyof PipelinePayloads
-  label: string
-  value: unknown
-}
-
-/**
- * OmniRoute payload stages in wire order: exact JSON
- * the caller sent, translated OpenAI request, exact
- * JSON sent to the provider, provider response,
- * normalized OpenAI response, exact body sent back.
- * Stages the lane did not capture are omitted, never
- * another stage relabelled.
- */
-export function pipelineSectionsOf(row: LogRow | null | undefined): PipelineSection[] {
-  const pipeline = pipelinePayloadsOf(row)
-  const stages: [keyof PipelinePayloads, string][] = [
-    ['clientRawRequest', 'Client raw request (JSON in)'],
-    ['clientRequest', 'Client request'],
-    ['openaiRequest', 'OpenAI request (translated)'],
-    ['providerRequest', 'Provider request (JSON sent)'],
-    ['providerResponse', 'Provider response'],
-    ['openaiResponse', 'OpenAI response (normalized)'],
-    ['clientResponse', 'Client response (sent)'],
-    ['error', 'Pipeline error'],
-  ]
-  const seen = new Set<string>()
-  const sections: PipelineSection[] = []
-  for (const [key, label] of stages) {
-    const value = pipeline[key]
-    if (value === undefined || value === null) continue
-    // Raw and client request are the same object on
-    // rows where the server aliased them; show once.
-    const fingerprint = typeof value === 'object' ? JSON.stringify(value) : String(value)
-    if ((key === 'clientRequest' || key === 'openaiRequest') && seen.has(fingerprint)) continue
-    seen.add(fingerprint)
-    sections.push({ key, label, value })
-  }
-  return sections
-}
-
-/**
- * The pipeline payload bag. Prefers pipelinePayloads;
- * older rows fall back to the stored request/response
- * fields so the tab still shows something real.
- */
-export function pipelinePayloadsOf(row: LogRow | null | undefined): PipelinePayloads {
-  if (!row) return {}
-  const bag = asRecord(row.pipelinePayloads) ?? asRecord(row.pipeline_payloads)
-  const pick = (...keys: string[]) => {
-    for (const key of keys) {
-      if (bag?.[key] !== undefined && bag?.[key] !== null) return bag[key]
-    }
-    return undefined
-  }
-  const out: PipelinePayloads = {}
-  const assign = (key: keyof PipelinePayloads, value: unknown) => {
-    if (value !== undefined && value !== null) out[key] = value
-  }
-  assign('clientRawRequest', pick('clientRawRequest', 'client_raw_request'))
-  assign('clientRequest', pick('clientRequest', 'client_request') ?? row.request)
-  assign('openaiRequest', pick('openaiRequest', 'openai_request'))
-  assign('providerRequest', pick('providerRequest', 'provider_request'))
-  assign('providerResponse', pick('providerResponse', 'provider_response'))
-  assign('openaiResponse', pick('openaiResponse', 'openai_response'))
-  assign('clientResponse', pick('clientResponse', 'client_response') ?? row.response)
-  assign('error', pick('error'))
-  const chunks = asRecord(bag?.streamChunks) ?? asRecord(bag?.stream_chunks)
-  if (chunks) {
-    const streamChunks: NonNullable<PipelinePayloads['streamChunks']> = {}
-    for (const key of ['provider', 'openai', 'client'] as const) {
-      if (chunks[key] !== undefined && chunks[key] !== null) streamChunks[key] = chunks[key]
-    }
-    if (Object.keys(streamChunks).length > 0) out.streamChunks = streamChunks
-  }
-  return out
-}
-
-/**
- * Parse an SSE payload into its JSON events for tree
- * rendering; non-SSE / non-JSON values return null so
- * the caller renders the value itself.
- */
-export function sseEventsOf(value: unknown): unknown[] | null {
-  if (typeof value !== 'string' || !value.includes('data:')) return null
-  const events: unknown[] = []
-  for (const line of value.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('data:')) continue
-    const data = trimmed.slice(5).trim()
-    if (!data || data === '[DONE]') continue
-    try {
-      events.push(JSON.parse(data) as unknown)
-    } catch {
-      events.push(data)
-    }
-  }
-  return events.length > 0 ? events : null
-}
-
-export interface BoundedJson {
-  text: string
-  truncated: boolean
-  totalChars: number
-}
-
-/**
- * Render a payload as JSON without letting a multi-MB body freeze the
- * modal: pretty (2-space) or raw (compact), cut at `maxChars` with the
- * true size reported so the UI can say what was elided. Copy-all uses
- * the unbounded string, not this.
- */
-export function boundedJsonText(
-  value: unknown,
-  mode: 'pretty' | 'raw',
-  maxChars = 60_000
-): BoundedJson {
-  let full: string
-  if (typeof value === 'string') {
-    try {
-      const parsed: unknown = JSON.parse(value)
-      full = JSON.stringify(parsed, null, mode === 'pretty' ? 2 : 0) ?? value
-    } catch {
-      full = value
-    }
-  } else {
-    try {
-      full = JSON.stringify(value, null, mode === 'pretty' ? 2 : 0) ?? String(value)
-    } catch {
-      full = String(value)
-    }
-  }
-  if (full.length <= maxChars) return { text: full, truncated: false, totalChars: full.length }
-  return { text: full.slice(0, maxChars), truncated: true, totalChars: full.length }
-}
-
-/** Full JSON for copy-all / export. Header bags are redacted first. */
-export function payloadCopyText(value: unknown): string {
-  if (typeof value === 'string') {
-    try {
-      return JSON.stringify(JSON.parse(value) as unknown, null, 2)
-    } catch {
-      return value
-    }
-  }
-  try {
-    return JSON.stringify(value, null, 2) ?? String(value)
-  } catch {
-    return String(value)
-  }
-}
-
-/**
- * Export the currently filtered rows as a JSON document. Rows go through
- * the same header redaction as the on-screen inspector, so an exported
- * file never carries a credential the UI would have hidden.
- */
-export function exportRowsJson<T extends LogRow>(rows: T[]): string {
-  return JSON.stringify(
-    rows.map((row) => redactedDetailForDisplay(row)),
-    null,
-    2
-  )
-}
+export * from './requestLog/columns'

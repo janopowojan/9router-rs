@@ -429,7 +429,8 @@ fn caps_meta_synced_snapshot_fill_only() {
             "zen-x": {"modalities": {"input": ["image", "audio"]},
                       "limit": {"context": 333000, "output": 22222}},
             "own-x": {"modalities": {"input": ["image"]},
-                      "limit": {"context": 999000, "output": 9999}}}},
+                      "limit": {"context": 999000, "output": 9999}},
+            "out-x": {"limit": {"output": 200000}}}},
           "kilo": {"models": {"kilo-x": {
             "modalities": {"input": ["image", "audio"]},
             "limit": {"context": 444000, "output": 11111}}}}
@@ -448,6 +449,7 @@ fn caps_meta_synced_snapshot_fill_only() {
     let catalog = vec![
         row("zen-x", "zen", 0, 0),
         row("own-x", "zen", 262_144, 8_192),
+        row("out-x", "zen", 0, 0),
         row("kilo-x", "kilo", 0, 0),
     ];
     // Caps: synced fills unset, own wins, Kilo gap.
@@ -458,6 +460,9 @@ fn caps_meta_synced_snapshot_fill_only() {
     assert_eq!(view["caps"]["zen-x"]["maxOutput"], 22_222);
     assert_eq!(view["caps"]["own-x"]["contextWindow"], 262_144);
     assert_eq!(view["caps"]["own-x"]["maxOutput"], 8_192);
+    // Distinct synced output vs unknown context stands
+    // (whole-window judged vs known context, not default).
+    assert_eq!(view["caps"]["out-x"]["maxOutput"], 200_000);
     let (_, view) = caps_view(&catalog, &raw(json!({})), "kc", &synced);
     assert_eq!(view["caps"]["kilo-x"]["vision"], false);
     assert_eq!(
@@ -698,11 +703,80 @@ fn contradictory_manual_snapshot_heals_to_synced_listing() {
     let resolved = super::resolve_caps(&model, &raw3, &SyncedPricing::empty());
     assert_eq!((resolved.context, resolved.output), (786_432, 32_768));
     assert!(resolved.vision());
+    // Static-cap generation: listing declares context only
+    // (Adaption docs), import baked the parser's invented
+    // 32,768 beside the listing context. That snapshot
+    // heals — output falls back to the unknown-cap floor,
+    // never the static 33k. Baked ctx=out heals likewise.
+    let unknown = ModelDef {
+        max_tokens: 0,
+        ..model.clone()
+    };
+    let raw4 = raw(json!({
+        "providerNodes": [{"id": "openai-compatible-chat-adaptionlabs-ai",
+                           "prefix": "adaptionlabs-ai"}],
+        "customModels": [{"providerAlias": "openai-compatible-chat-adaptionlabs-ai",
+            "id": "glm-5.2", "contextWindow": 786_432, "maxOutput": 32_768}]
+    }));
+    let resolved = super::resolve_caps(&unknown, &raw4, &SyncedPricing::empty());
+    assert_eq!(resolved.context, 786_432);
+    // Unknown output stays unknown (0): display is ctx-only,
+    // never an invented 4k floor beside a known context.
+    assert_eq!(resolved.output, 0);
+    let resolved = super::resolve_caps(&unknown, &raw3, &SyncedPricing::empty());
+    assert_eq!(resolved.context, 786_432);
+    assert_eq!(resolved.output, 0);
+    // Whole-window listing (ctx=out in the catalog/cache)
+    // plus baked equal manual row: output unknown, ctx-only
+    // (device screenshot 1M/1M, 256k/256k, 786k/786k).
+    let whole = ModelDef {
+        max_tokens: 786_432,
+        ..unknown.clone()
+    };
+    let resolved = super::resolve_caps(&whole, &raw3, &SyncedPricing::empty());
+    assert_eq!((resolved.context, resolved.output), (786_432, 0));
+    // Stale baked equal context never outranks listing.
+    let stale = raw(json!({
+        "providerNodes": [{"id": "openai-compatible-chat-adaptionlabs-ai",
+                           "prefix": "adaptionlabs-ai"}],
+        "customModels": [{"providerAlias": "openai-compatible-chat-adaptionlabs-ai",
+            "id": "glm-5.2", "contextWindow": 128_000, "maxOutput": 128_000}]
+    }));
+    let resolved = super::resolve_caps(&unknown, &stale, &SyncedPricing::empty());
+    assert_eq!((resolved.context, resolved.output), (786_432, 0));
+    // Single-sided manual maxOutput = listing context heals.
+    let single = raw(json!({
+        "providerNodes": [{"id": "openai-compatible-chat-adaptionlabs-ai",
+                           "prefix": "adaptionlabs-ai"}],
+        "customModels": [{"providerAlias": "openai-compatible-chat-adaptionlabs-ai",
+            "id": "glm-5.2", "maxOutput": 786_432}]
+    }));
+    let resolved = super::resolve_caps(&unknown, &single, &SyncedPricing::empty());
+    assert_eq!((resolved.context, resolved.output), (786_432, 0));
+    // Manual-only lane row via caps_view heals equal pair.
+    let lane_raw = raw(json!({
+        "customModels": [{"providerAlias": "opencode", "id": "manual-eq",
+            "contextWindow": 262_144, "maxOutput": 262_144,
+            "caps": {"vision": true}}]
+    }));
+    let (status, view) = caps_view(&[], &lane_raw, "opencode", &SyncedPricing::empty());
+    assert_eq!(status, 200);
+    assert_eq!(view["caps"]["manual-eq"]["contextWindow"], 262_144);
+    assert_eq!(view["caps"]["manual-eq"]["maxOutput"], 0);
+    assert_eq!(view["caps"]["manual-eq"]["vision"], true);
+    // A 32,768 beside a listing that declares its own cap
+    // is indistinguishable from an operator pin: it stands.
+    let declared = ModelDef {
+        max_tokens: 65_536,
+        ..model
+    };
+    let resolved = super::resolve_caps(&declared, &raw4, &SyncedPricing::empty());
+    assert_eq!((resolved.context, resolved.output), (786_432, 32_768));
 }
 
 #[test]
 fn custom_node_caps_includes_manual_only_rows() {
-    let raw = raw(json!({
+    let manual_raw = raw(json!({
         "providerNodes": [{"id": "openai-compatible-chat-abc", "prefix": "abc"}],
         "customModels": [{"providerAlias": "openai-compatible-chat-abc",
             "id": "manual-only", "contextWindow": 262_144, "maxOutput": 32_768,
@@ -710,7 +784,7 @@ fn custom_node_caps_includes_manual_only_rows() {
     }));
     let caps = super::custom_node_caps(
         &[],
-        &raw,
+        &manual_raw,
         "openai-compatible-chat-abc",
         "abc",
         &SyncedPricing::empty(),
@@ -719,6 +793,22 @@ fn custom_node_caps_includes_manual_only_rows() {
     assert_eq!(entry["contextWindow"], 262_144);
     assert_eq!(entry["maxOutput"], 32_768);
     assert_eq!(entry["vision"], true);
+    // Manual-only baked equal pair heals output to unknown,
+    // context stands (ctx-only chip, never 262k · 262k).
+    let equal_raw = raw(json!({
+        "providerNodes": [{"id": "openai-compatible-chat-abc", "prefix": "abc"}],
+        "customModels": [{"providerAlias": "openai-compatible-chat-abc",
+            "id": "manual-only", "contextWindow": 262_144, "maxOutput": 262_144}]
+    }));
+    let caps = super::custom_node_caps(
+        &[],
+        &equal_raw,
+        "openai-compatible-chat-abc",
+        "abc",
+        &SyncedPricing::empty(),
+    );
+    assert_eq!(caps["manual-only"]["contextWindow"], 262_144);
+    assert_eq!(caps["manual-only"]["maxOutput"], 0);
     assert_eq!(entry["reasoning"], true);
     assert!(caps.contains_key("abc/manual-only"));
 }
@@ -775,4 +865,58 @@ fn caps_view_answers_oauth_lanes_by_canonical_or_prefix() {
         assert_eq!(status, 200, "{spelling}");
         assert_eq!(view["provider"], canonical, "{spelling}");
     }
+fn custom_whole_window_guard_all_caps_surfaces() {
+    // Baked ctx=out catalog row: every caps surface reads
+    // ctx-only, never ctx=out (detected/model/combo/caps).
+    let whole = ModelDef {
+        id: "mine/model-x".into(),
+        source: "mine".into(),
+        context_window: 262_144,
+        max_tokens: 262_144,
+        ..ModelDef::default()
+    };
+    let synced = SyncedPricing::empty();
+    let detected = detected_caps_value(Some(&whole), &synced);
+    assert_eq!(detected["contextWindow"], 262_144);
+    assert!(detected.get("maxOutput").is_none(), "{detected}");
+    let (_, context, output) = model_capabilities_value(&whole, &synced);
+    assert_eq!((context, output), (262_144, 0));
+    let entry = caps_entry_for(&whole, &synced);
+    assert_eq!(entry["contextWindow"], 262_144);
+    assert_eq!(entry["maxOutput"], 0);
+    let combo = combo("c1", &["mine/model-x"]);
+    let (_, context, output) = combo_capabilities_value(
+        std::slice::from_ref(&whole),
+        std::slice::from_ref(&combo),
+        &combo,
+        &synced,
+    )
+    .expect("combo caps");
+    assert_eq!((context, output), (262_144, 0));
+    // Output-only row: context unknown, not invented equal.
+    let out_only = ModelDef {
+        context_window: 0,
+        ..whole.clone()
+    };
+    let (_, context, output) = model_capabilities_value(&out_only, &synced);
+    assert_eq!((context, output), (0, 262_144));
+    let entry = caps_entry_for(&out_only, &synced);
+    assert_eq!(entry["contextWindow"], 0);
+    assert_eq!(entry["maxOutput"], 262_144);
+    // Baked ctx=out override cannot reinstate equality;
+    // a real pin below the window still wins.
+    let raw_eq = raw(json!({
+        "providerNodes": [{"id": "node-1", "prefix": "mine"}],
+        "modelCapsOverrides": {"mine": {"model-x":
+            {"contextWindow": 262_144, "maxOutput": 262_144}}}
+    }));
+    let resolved = super::resolve_caps(&whole, &raw_eq, &synced);
+    assert_eq!((resolved.context, resolved.output), (262_144, 0));
+    let raw_pin = raw(json!({
+        "providerNodes": [{"id": "node-1", "prefix": "mine"}],
+        "modelCapsOverrides": {"mine": {"model-x":
+            {"contextWindow": 262_144, "maxOutput": 32_768}}}
+    }));
+    let resolved = super::resolve_caps(&whole, &raw_pin, &synced);
+    assert_eq!((resolved.context, resolved.output), (262_144, 32_768));
 }

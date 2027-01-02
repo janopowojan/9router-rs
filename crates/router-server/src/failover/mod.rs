@@ -17,12 +17,12 @@ mod queue;
 mod tests;
 
 pub use classify::{
-    MarkAction, Transient, capability, declared_tool_names, has_image, has_image_input,
-    tools_unsupported, transient_classify, vision_unsupported,
+    MarkAction, Transient, capability, connection_retryable, declared_tool_names, has_image,
+    has_image_input, tools_unsupported, transient_classify, vision_unsupported,
 };
 pub use cooldown::{Cooldowns, envelope_error, peek_stream_error};
 pub use queue::{
-    MAX_FAILOVER_RETRIES, RetryInput, combo_queue, cross_provider_failover_allowed,
+    MAX_FAILOVER_RETRIES, RetryInput, combo_head, combo_queue, cross_provider_failover_allowed,
     failover_allowed, find_combo, max_attempts, model_key, order_queue, pick_failover,
     resolve_entry, resolve_model, retry_decision, select_failover, strategy_honoured,
     upstream_allowed,

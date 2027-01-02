@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use super::jsonl::write_json_atomic;
@@ -42,7 +42,21 @@ pub struct Store {
     pub(super) retention_checked_ms: i64,
     /// Detail rows removed by the most recent retention pass.
     pub(super) last_pruned: usize,
+    /// Capture-dropped clean rows (`errors_warnings`)
+    /// whose full payload event is retained for the
+    /// record->client-stamp window: only these known
+    /// rows may resurrect as error detail on a
+    /// post-record client failure. Bounded FIFO; a
+    /// pruned/cleaned/full-mode row is never in here,
+    /// so it can never resurrect. Explicit clean/prune
+    /// clears it (operator deletion wins).
+    pub(super) capture_dropped: VecDeque<Event>,
 }
+
+/// Bound on retained capture-dropped payload events:
+/// the stamp window is one buffered render, so this
+/// only needs to cover concurrent in-flight renders.
+pub(super) const CAPTURE_DROPPED_CAP: usize = 64;
 
 /// Store snapshot for doctor / database stats (J2
 /// migration report): `migrated_events` / `corrupt_lines`
@@ -122,12 +136,16 @@ impl Store {
             retention: RetentionSettings::from_data_dir(dir).unwrap_or_default(),
             retention_checked_ms: 0,
             last_pruned: 0,
+            capture_dropped: VecDeque::new(),
         };
         let _ = std::fs::create_dir_all(&store.dir);
         store.load_rollups();
-        store.init_db();
+        let boot_rows = store.init_db();
+        // Legacy activity.json import inserts rows the boot
+        // scan predates; only then is a rescan needed.
+        let legacy_present = store.dir.join("activity.json").exists();
         store.migrate_legacy_file();
-        store.load_recent();
+        store.load_recent(if legacy_present { None } else { boot_rows });
         store
     }
 
@@ -195,9 +213,17 @@ impl Store {
     /// (`MAX(id)`), so ids never reuse a live row after a
     /// restart. DB error state: empty ring, ids restart at 1
     /// in memory only (nothing persists until the DB heals).
-    fn load_recent(&mut self) {
-        let Some(conn) = &self.db else { return };
-        match super::db::read_db_events(conn) {
+    fn load_recent(&mut self, boot_rows: Option<Vec<Event>>) {
+        if self.db.is_none() {
+            return;
+        }
+        // Reuse the one boot ledger scan; rescan only when
+        // the legacy import may have inserted after it.
+        let scanned = match boot_rows {
+            Some(rows) => Ok(rows),
+            None => super::db::read_db_events(self.db.as_ref().expect("db checked")),
+        };
+        match scanned {
             Ok(mut events) => {
                 if let Some(max_id) = events.iter().map(|event| event.id).max()
                     && max_id + 1 > self.next_id
@@ -322,17 +348,27 @@ impl Store {
     /// can stamp the exact sent payload onto the row.
     pub fn record(&mut self, input: Input, now_ms: i64) -> Option<i64> {
         let retention_changed = self.refresh_retention(now_ms);
-        // `off` is zero-trace. `errors_only` gates only the
-        // diagnostic detail row: ledger, rollups and
-        // analytics count successes too, or Usage Analytics
-        // shows errors only (Go parity).
+        // `off` is zero-trace; otherwise every request
+        // records in the ledger/rollups/analytics, and
+        // the detail row follows the capture mode.
         if self.retention.mode == "off" {
             if retention_changed {
                 self.retention_pass(now_ms);
             }
             return None;
         }
-        let keep_detail = self.retention.records_detail(&input.status);
+        // Warn definition shared with the Request Logs
+        // filter: healed failover (bare-vs-published
+        // false positive is direct, not degraded).
+        let degraded = !crate::forward::auth::healed_failover_from(
+            &input.requested_model,
+            &input.upstream,
+            &input.model,
+            &input.failover_from,
+        )
+        .is_empty()
+            || !input.upstream_error.is_empty();
+        let keep_detail = self.retention.records_detail(&input.status, degraded);
         let mut event = Event {
             id: self.next_id,
             timestamp: now_ms,
@@ -382,6 +418,9 @@ impl Store {
             provider_response_payload: input.provider_response_payload,
             provider_request_headers: input.provider_request_headers,
             warp_routed: input.warp_routed,
+            egress_key: input.egress_key,
+            egress_epoch: input.egress_epoch,
+            reset_at: input.reset_at,
         };
         super::redact::redact_event(&mut event);
         self.next_id += 1;
@@ -409,19 +448,147 @@ impl Store {
         {
             self.retention_pass(now_ms);
         }
-        // Id only when a detail row exists to stamp.
-        keep_detail.then_some(event.id)
+        if !keep_detail {
+            // Known capture-dropped row: retain the full
+            // payload event for the stamp window (ring
+            // copy is payload-stripped). Only
+            // `errors_warnings` reaches here (`off`
+            // returned above).
+            self.capture_dropped.push_back(event.clone());
+            while self.capture_dropped.len() > CAPTURE_DROPPED_CAP {
+                self.capture_dropped.pop_front();
+            }
+        }
+        // Id even when the detail row was capture-dropped:
+        // a post-record client failure must still amend
+        // (and resurrect) the row as an error.
+        Some(event.id)
     }
 
     /// Stamp the exact final client body onto a retained
     /// detail row (buffered lanes render after the record
     /// stage). Redacted/bounded like every payload; a
     /// pruned/absent row is a no-op.
+    /// Amend a recorded row to the final client outcome
+    /// (buffered lanes render after the record stage; a
+    /// translation/fold 502 must not stay logged 200/ok).
+    /// Ring + detail + ledger meta all move together.
+    pub fn update_client_outcome(&mut self, id: i64, status_code: i64, message: &str) {
+        if id <= 0 || status_code < 400 {
+            return;
+        }
+        let message = super::redact::redact_payload(message);
+        for event in self.recent.iter_mut().filter(|event| event.id == id) {
+            event.status = "error".to_string();
+            event.status_code = Some(status_code);
+            event.finish_reason = "stream_error".to_string();
+            if event.upstream_error.is_empty() {
+                event.upstream_error.clone_from(&message);
+            }
+        }
+        // Resurrect ONLY a known capture-dropped row
+        // (errors_warnings clean success retained above):
+        // the final outcome is an error, so its detail
+        // row lands now, payloads intact. A pruned,
+        // cleaned, full-mode or unknown row has no
+        // retained entry and never resurrects. A DB
+        // error is not "missing": presence unknown
+        // keeps the retained entry for a later stamp
+        // instead of consuming it into the void.
+        if let Some(position) = self.capture_dropped.iter().position(|e| e.id == id) {
+            let presence = self.db.as_ref().map(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM requestDetails WHERE id=?1",
+                    rusqlite::params![id.to_string()],
+                    |_| Ok(()),
+                )
+            });
+            match presence {
+                Some(Err(rusqlite::Error::QueryReturnedNoRows)) => {
+                    if let Some(mut event) = self.capture_dropped.remove(position) {
+                        event.status = "error".to_string();
+                        event.status_code = Some(status_code);
+                        event.finish_reason = "stream_error".to_string();
+                        if event.upstream_error.is_empty() {
+                            event.upstream_error.clone_from(&message);
+                        }
+                        self.db_insert(&event, true);
+                    }
+                }
+                Some(Ok(())) => {
+                    // Detail already present: nothing to
+                    // resurrect, drop the retained copy.
+                    self.capture_dropped.remove(position);
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, id, "activity detail presence unknown; resurrect deferred");
+                }
+                None => {}
+            }
+        }
+        if let Some(conn) = &self.db {
+            let patch = |text: &str| -> String {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("status".to_string(), "error".into());
+                    object.insert("statusCode".to_string(), status_code.into());
+                    object.insert("status_code".to_string(), status_code.into());
+                    object.insert("finishReason".to_string(), "stream_error".into());
+                    object.insert("finish_reason".to_string(), "stream_error".into());
+                    object
+                        .entry("upstreamError".to_string())
+                        .or_insert_with(|| message.clone().into());
+                    object
+                        .entry("upstream_error".to_string())
+                        .or_insert_with(|| message.clone().into());
+                }
+                value.to_string()
+            };
+            if let Ok(data) = conn.query_row(
+                "SELECT data FROM requestDetails WHERE id=?1",
+                rusqlite::params![id.to_string()],
+                |row| row.get::<_, String>(0),
+            ) {
+                let _ = conn.execute(
+                    "UPDATE requestDetails SET status='error', data=?1 WHERE id=?2",
+                    rusqlite::params![patch(&data), id.to_string()],
+                );
+            }
+            if let Ok(meta) = conn.query_row(
+                "SELECT meta FROM usageHistory WHERE id=?1",
+                rusqlite::params![id],
+                |row| row.get::<_, String>(0),
+            ) {
+                let _ = conn.execute(
+                    "UPDATE usageHistory SET status='error', meta=?1 WHERE id=?2",
+                    rusqlite::params![patch(&meta), id],
+                );
+            }
+        }
+    }
+
+    /// Pending resurrects age out with the retention
+    /// bound: an expired row never resurrects.
+    pub(super) fn expire_capture_dropped(&mut self, now_ms: i64) {
+        if self.retention.retention_days > 0 {
+            let cutoff =
+                now_ms.saturating_sub(self.retention.retention_days.saturating_mul(86_400_000));
+            self.capture_dropped.retain(|e| e.timestamp >= cutoff);
+        }
+    }
+
     pub fn update_client_response(&mut self, id: i64, payload: &str) {
         if id <= 0 || payload.is_empty() {
             return;
         }
         let payload = super::redact::redact_payload(payload);
+        // Capture-dropped row: the stamp lands before
+        // the outcome amendment resurrects the detail,
+        // so retain it on the pending event too.
+        for event in self.capture_dropped.iter_mut().filter(|e| e.id == id) {
+            event.client_response_payload.clone_from(&payload);
+        }
         // DB only: the recent ring stays payload-free.
         if let Some(conn) = &self.db {
             let _ = conn.execute(

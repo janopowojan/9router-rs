@@ -17,7 +17,7 @@ pub(crate) fn persist_raw(
     state: &AppState,
     raw: &serde_json::Map<String, Value>,
 ) -> Result<(), Box<Response>> {
-    persist_raw_inner(state, raw, false)
+    persist_raw_inner(state, raw, false).map_err(|error| Box::new(error.response()))
 }
 
 /// Rotate persist: re-wrapped DEKs are legitimate.
@@ -25,7 +25,36 @@ pub(crate) fn persist_raw_rewrapped(
     state: &AppState,
     raw: &serde_json::Map<String, Value>,
 ) -> Result<(), Box<Response>> {
-    persist_raw_inner(state, raw, true)
+    persist_raw_inner(state, raw, true).map_err(|error| Box::new(error.response()))
+}
+
+/// Send-safe persist failure (settings save runs the
+/// blocking persist on `spawn_blocking`; actix
+/// `Response` is not `Send`).
+pub(crate) enum PersistRawError {
+    Seal(String),
+    Write(String),
+}
+
+impl PersistRawError {
+    pub(crate) fn response(&self) -> Response {
+        match self {
+            Self::Seal(message) => envelope_error_response(500, message),
+            Self::Write(message) => reply_response(
+                500,
+                Some("application/json"),
+                json!({
+                    "error": {
+                        "message": message,
+                        "type": "server_error",
+                        "code": "internal_server_error",
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+        }
+    }
 }
 
 fn migrate_nested_plugins(raw: &mut serde_json::Map<String, Value>) {
@@ -156,7 +185,7 @@ fn seal_persisted_secrets(
     state: &AppState,
     raw: &mut serde_json::Map<String, Value>,
     allow_rewrap: bool,
-) -> Result<(), Box<Response>> {
+) -> Result<(), PersistRawError> {
     // Vault (1b): seal plaintext credential slots, blank
     // preserves stored, sealed never overwritten without a
     // working master, malformed master refuses new plaintext.
@@ -171,39 +200,24 @@ fn seal_persisted_secrets(
         router_core::config_store::seal_raw_secrets(raw, &existing, &vault)
     };
     if let Err(message) = seal_result {
-        return Err(Box::new(envelope_error_response(500, &message)));
+        return Err(PersistRawError::Seal(message));
     }
     Ok(())
 }
 
-fn write_config_atomically(state: &AppState, body: &str) -> Result<(), Box<Response>> {
+fn write_config_atomically(state: &AppState, body: &str) -> Result<(), PersistRawError> {
     // O_EXCL unique temp (0600 at creation) + rename:
     // a pre-planted symlink at a predictable
     // `config.json.tmp` is never followed.
-    let write = router_core::config_store::write_atomic_0600(&state.config_file, body.as_bytes());
-    if let Err(err) = write {
-        return Err(Box::new(reply_response(
-            500,
-            Some("application/json"),
-            json!({
-                "error": {
-                    "message": err.to_string(),
-                    "type": "server_error",
-                    "code": "internal_server_error",
-                }
-            })
-            .to_string()
-            .into_bytes(),
-        )));
-    }
-    Ok(())
+    router_core::config_store::write_atomic_0600(&state.config_file, body.as_bytes())
+        .map_err(|err| PersistRawError::Write(err.to_string()))
 }
 
 pub(crate) fn persist_raw_inner(
     state: &AppState,
     raw: &serde_json::Map<String, Value>,
     allow_rewrap: bool,
-) -> Result<(), Box<Response>> {
+) -> Result<(), PersistRawError> {
     let mut raw = raw.clone();
     migrate_nested_plugins(&mut raw);
     strip_non_persisted_keys(&mut raw);
@@ -538,10 +552,6 @@ pub(crate) async fn api_settings_write(
     State(state): State,
     body: String,
 ) -> Response {
-    let previous_logo = fresh_raw(&state)
-        .get("appLogoUrl")
-        .and_then(Value::as_str)
-        .map(str::to_string);
     let clears_logo = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| {
@@ -570,7 +580,27 @@ pub(crate) async fn api_settings_write(
         || body.clone(),
         |map| Value::Object(map.clone()).to_string(),
     );
-    let outcome = crate::dashboard::writes::settings_write(&fresh_raw(&state), &sanitized_body);
+    // Prep is blocking too: fresh_raw re-reads + parses
+    // config.json and unseals vault slots, settings_write
+    // walks the whole raw map. On the 2 async workers a
+    // Warp lane add/remove save queued behind (and
+    // stalled) every dashboard call while a rotation
+    // build held the other worker — whole app lagged,
+    // save spinner stuck. Off-worker like persist.
+    let prep_state = std::sync::Arc::clone(&state);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let raw = fresh_raw(&prep_state);
+        let previous_logo = raw
+            .get("appLogoUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let outcome = crate::dashboard::writes::settings_write(&raw, &sanitized_body);
+        (previous_logo, outcome)
+    })
+    .await;
+    let Ok((previous_logo, outcome)) = prepared else {
+        return envelope_error_response(500, "settings save failed");
+    };
     if outcome.status != 200 {
         // Protected keys / sessionTimeout / validation all
         // refuse before any auth state changes (Go order).
@@ -611,12 +641,23 @@ pub(crate) async fn api_settings_write(
         let _ = std::fs::remove_file(state.data_dir.join("uploads").join(name));
     }
     // Go answers the full sanitized settings (GET shape).
-    if let Some(raw) = &outcome.raw
-        && let Err(response) = persist_raw(&state, raw)
-    {
-        return *response;
-    }
-    let mut view = settings_view_now(&state);
+    // Persist + view rebuild are blocking file IO/crypto:
+    // off the 2 async workers (phone gateway — a Warp
+    // lane edit save stalled every queued dashboard call).
+    let state_arc = std::sync::Arc::clone(&state);
+    let raw = outcome.raw.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        if let Some(raw) = &raw {
+            persist_raw_inner(&state_arc, raw, false)?;
+        }
+        Ok::<Value, PersistRawError>(settings_view_now(&state_arc))
+    })
+    .await;
+    let mut view = match saved {
+        Ok(Ok(view)) => view,
+        Ok(Err(error)) => return error.response(),
+        Err(_) => return envelope_error_response(500, "settings save failed"),
+    };
     if let Some(warning) = warning {
         view["warning"] = json!(warning);
     }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use router_core::pricing::{SyncedModalities, SyncedPricing};
+use router_core::pricing::SyncedPricing;
 use router_providers::zen_catalog::ModelDef;
 use serde_json::{Map, Value, json};
 
@@ -31,16 +31,32 @@ pub fn caps_entry_for(model: &ModelDef, synced: &SyncedPricing) -> Value {
 }
 
 fn caps_entry(flags: CapsFlags, context_window: i64, max_output: i64) -> Value {
-    // Output is drawn from the same window.
-    let context_window = context_window.max(max_output);
+    // No clamp up to output: that manufactured ctx=out
+    // from output-only declarations. Unknown context
+    // beside a known output stays 0.
     json!({
         "vision": flags.vision(),
         "search": flags.search(),
         "reasoning": flags.reasoning(),
         "tools": flags.tools(),
         "jailbreak": false,
-        "contextWindow": if context_window > 0 { context_window } else { DEFAULT_CONTEXT_WINDOW },
-        "maxOutput": if max_output > 0 { max_output } else { DEFAULT_MAX_OUTPUT },
+        "contextWindow": if context_window > 0 {
+            context_window
+        } else if max_output > 0 {
+            0
+        } else {
+            DEFAULT_CONTEXT_WINDOW
+        },
+        // Known context + unknown output: 0 (ctx-only chip),
+        // never an invented floor. Floor only when neither
+        // limit is known.
+        "maxOutput": if max_output > 0 {
+            max_output
+        } else if context_window > 0 {
+            0
+        } else {
+            DEFAULT_MAX_OUTPUT
+        },
         "thinkingLevels": thinking_levels(flags.reasoning()),
         "free": flags.free(),
     })
@@ -222,37 +238,17 @@ fn merge_custom_caps(
                 existing["thinkingLevels"] = json!(REASONING_LEVELS);
             }
         } else {
-            let limits = synced.lookup_limits(alias, id);
-            let fill = |own: i64, side: Option<i64>| {
-                if own > 0 { own } else { side.unwrap_or(0) }
+            // Manual-only row through the one resolver so
+            // baked equal/contradictory/whole-window pairs
+            // heal exactly like custom-node caps.
+            let model = ModelDef {
+                id: id.to_string(),
+                source: alias.to_string(),
+                paid: true,
+                input: vec!["text".to_string()],
+                ..ModelDef::default()
             };
-            caps.insert(
-                id.to_string(),
-                caps_entry(
-                    CapsFlags::default()
-                        .with(
-                            CapsFlags::VISION,
-                            flag("vision")
-                                || synced
-                                    .lookup_modalities(alias, id)
-                                    .is_some_and(SyncedModalities::vision),
-                        )
-                        .with(CapsFlags::SEARCH, flag("search"))
-                        .with(CapsFlags::REASONING, flag("reasoning")),
-                    fill(
-                        row.get("contextWindow")
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default(),
-                        limits.map(|l| l.context_window),
-                    ),
-                    fill(
-                        row.get("maxOutput")
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default(),
-                        limits.map(|l| l.max_output),
-                    ),
-                ),
-            );
+            caps.insert(id.to_string(), caps_entry_resolved(&model, raw, synced));
         }
     }
 }
@@ -290,6 +286,15 @@ fn apply_caps_overrides(
                 }
                 if entry["reasoning"].as_bool() == Some(false) {
                     entry["thinkingLevels"] = json!([]);
+                }
+                // Context-only override on a seeded floor
+                // entry: output unknown, not 4k beside ctx.
+                if override_caps.contains_key("contextWindow")
+                    && !override_caps.contains_key("maxOutput")
+                    && entry["maxOutput"].as_i64() == Some(DEFAULT_MAX_OUTPUT)
+                    && entry["contextWindow"].as_i64() != Some(DEFAULT_CONTEXT_WINDOW)
+                {
+                    entry["maxOutput"] = json!(0);
                 }
             }
         }

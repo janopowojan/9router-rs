@@ -22,12 +22,16 @@ export interface WarpOptions {
 
 export interface WarpStatus {
   enabled: boolean
-  running: boolean
-  building?: boolean
+  // Null on a degraded (lock-timeout) snapshot: live
+  // state unknown, never guessed server-side.
+  running: boolean | null
+  building?: boolean | null
+  degraded?: boolean
   lastError?: string
   options: WarpOptions
   active: {
     egressIp: string
+    egressKey?: string
     country: string
     colo: string
     region: string
@@ -82,8 +86,23 @@ export interface WarpStatus {
       burntCount: number
       nextResetUnix: number
       resetInSeconds: number
+      byModel?: Array<{
+        model: string
+        burntCount: number
+        nextResetUnix: number
+        resetInSeconds: number
+      }>
     }
   >
+  quotaInventory?: Array<{
+    key: string
+    provider: string
+    model: string
+    servedRequests: number
+    state: string
+    resetUnix: number
+    resetInSeconds: number
+  }>
   quotaResetUnix: number
   quotaResetInSeconds: number
   lastEgress: { ip: string; country: string; colo: string; transport: string }
@@ -99,16 +118,28 @@ export interface WarpStatus {
     rank: number
     score: number
     provider?: string
+    model?: string
     kind: string
     value: string
+    exact?: boolean
+    reason?: string
+    servedRequests?: number
+    state?: string
+    resetSource?: string
     expiresUnix: number
     expiresInSeconds: number
   }>
   burnt?: Array<{
     key: string
     provider?: string
+    model?: string
     kind: string
     value: string
+    exact?: boolean
+    reason?: string
+    servedRequests?: number
+    state?: string
+    resetSource?: string
     burntAtUnix: number
     expiresUnix: number
     expiresInSeconds: number
@@ -135,6 +166,7 @@ export function clearBrokenWarpEndpoint(endpoint: string): string {
 export function automaticWarpState(status: WarpStatus | null): string {
   if (!status) return 'Automatic · checking'
   if (!status.enabled) return 'Automatic · off'
+  if (status.degraded) return 'Automatic · status unknown (supervisor busy)'
   if (status.building) return 'Automatic · building tunnel'
   if (status.active) return 'Automatic · connected'
   if (status.lastError) return 'Automatic · recovering'
@@ -144,8 +176,14 @@ export function automaticWarpState(status: WarpStatus | null): string {
 export interface CooldownRow {
   rank: number
   provider: string
+  model: string
   kind: string
   value: string
+  exact: boolean
+  reason: string
+  servedRequests: number
+  state: string
+  resetSource: string
   expiresUnix: number
 }
 
@@ -158,8 +196,14 @@ export function cooldownQueueRows(status: WarpStatus | null, limit = 8): Cooldow
     .map((entry, index) => ({
       rank: index + 1,
       provider: entry.provider ?? '',
+      model: entry.model ?? '',
       kind: entry.kind,
       value: entry.value,
+      exact: entry.exact ?? false,
+      reason: entry.reason ?? '',
+      servedRequests: entry.servedRequests ?? 0,
+      state: entry.state ?? (entry.exact ? 'parked' : 'cooling'),
+      resetSource: entry.resetSource ?? '',
       expiresUnix: entry.expiresUnix,
     }))
 }
@@ -264,11 +308,45 @@ export function warpSettingsPayload(
   return {
     warp: {
       ...options,
+      // Enabling Warp enables reactive 429 rotation —
+      // a stored reactive:false must never persist
+      // beside enabled:true (hop budget inactive, 429
+      // surfaces direct). Proactive stays as chosen.
+      reactive: enabled ? true : options.reactive,
       endpoint: clearBrokenWarpEndpoint(options.endpoint),
       enabled,
       lanes: [...new Set(laneList)],
     },
   }
+}
+
+/**
+ * Warning for the broken enabled-but-not-reactive
+ * state (stored config or a just-toggled-off switch):
+ * quota 429s surface direct instead of hopping.
+ * Saving heals reactive back on while Warp is enabled.
+ */
+export function warpReactiveWarning(
+  enabled: boolean,
+  options: WarpOptions | null | undefined
+): string | null {
+  if (!enabled || !options || options.reactive) return null
+  return 'Warp is on but reactive 429 rotation is off — quota 429s will surface instead of hopping egress. Saving re-enables reactive rotation while Warp is on.'
+}
+
+/**
+ * The one Settings save payload: form fields plus the Warp
+ * panel's pending payload. Stale `warp` inside the settings
+ * form is always stripped — the panel owns warp state, and
+ * saving settings must never clobber it (double-save bug:
+ * two Save buttons, two persistence paths).
+ */
+export function mergeSettingsSave(
+  formData: Record<string, unknown>,
+  warpPayload: { warp: unknown } | null
+): Record<string, unknown> {
+  const { warp: _staleWarp, ...rest } = formData
+  return warpPayload ? { ...rest, warp: warpPayload.warp } : rest
 }
 
 export function warpHeadline(status: WarpStatus | null): string {
@@ -283,7 +361,7 @@ export function warpHeadline(status: WarpStatus | null): string {
 export function benchKeypoolLabel(status: WarpStatus | null): string {
   const bench = status?.benchReady ?? status?.sparesReady ?? 0
   const keypool = status?.keypoolReady ?? status?.poolReady ?? 0
-  const hops = status?.autoHops?.maxHops ?? status?.options.maxHops ?? 15
+  const hops = status?.autoHops?.maxHops ?? status?.options.maxHops ?? 60
   const deadline = status?.autoHops?.deadlineSeconds ?? 180
   return `bench ${bench} ready · keypool ${keypool} registrations · auto-hops up to ${hops} in ${deadline}s until 200`
 }
@@ -300,4 +378,57 @@ export function quotaWindowLabel(
     return `${provider} ${scope} · no cooldown`
   }
   return `${provider} ${scope} · ${window.burntCount} burnt · resets in ${burntCountdown(window.nextResetUnix, nowSeconds)}`
+}
+
+export interface QuotaModelRow {
+  model: string
+  burntCount: number
+  nextResetUnix: number
+}
+
+/** Live per-model burnt rows for one provider, soonest reset first. */
+export function quotaModelRows(
+  status: WarpStatus | null,
+  provider: 'zen' | 'kilo',
+  nowSeconds: number
+): QuotaModelRow[] {
+  return [...(status?.quotaWindows?.[provider]?.byModel ?? [])]
+    .filter((row) => row.burntCount > 0 && row.nextResetUnix > nowSeconds)
+    .sort((a, b) => a.nextResetUnix - b.nextResetUnix)
+    .map((row) => ({
+      model: row.model || 'all models',
+      burntCount: row.burntCount,
+      nextResetUnix: row.nextResetUnix,
+    }))
+}
+
+export interface QuotaInventoryRow {
+  key: string
+  provider: string
+  model: string
+  servedRequests: number
+  state: string
+  resetUnix: number
+}
+
+const INVENTORY_STATE_RANK: Record<string, number> = { parked: 0, cooling: 1, available: 2 }
+
+/** Quota-unit inventory: parked/cooling first, then available; bounded. */
+export function quotaInventoryRows(status: WarpStatus | null, limit = 8): QuotaInventoryRow[] {
+  return [...(status?.quotaInventory ?? [])]
+    .sort(
+      (a, b) =>
+        (INVENTORY_STATE_RANK[a.state] ?? 3) - (INVENTORY_STATE_RANK[b.state] ?? 3) ||
+        (a.resetUnix || Number.MAX_SAFE_INTEGER) - (b.resetUnix || Number.MAX_SAFE_INTEGER) ||
+        b.servedRequests - a.servedRequests
+    )
+    .slice(0, limit)
+    .map((row) => ({
+      key: row.key,
+      provider: row.provider || '—',
+      model: row.model || 'all models',
+      servedRequests: row.servedRequests,
+      state: row.state,
+      resetUnix: row.resetUnix,
+    }))
 }

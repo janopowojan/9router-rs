@@ -21,6 +21,155 @@ model providers, with an embedded dashboard, for coding tools.
   `wbcn/`, `cbcn/`, `cbai/`), quota rows and chat; Agentastic
   browser PKCE login with three free Particle models
   (`agt/`), usage rows and Responses-wire chat.
+- **OVHcloud/Warp/stop/mobile fixes:** OVHcloud key
+  check surfaces the upstream remedy message (fresh-key
+  403 authorize URL) instead of a bare label; model sync
+  keeps the seeded catalogue on pre-dial failure and
+  retries a rejected keyed listing anonymously, and the
+  provider page renders the synced list once (no Custom
+  Providers duplicate). Warp status is read-only (never
+  triggers a generation build), settings/Warp saves time
+  out instead of hanging, and `stop` escalates
+  SIGTERM→SIGKILL itself after identity re-check. CLI
+  Tools dialog fits 360px (bounded height, internal
+  scroll, shrinkable tier/manual fields). WorkBuddy is
+  the only Buddy lane (CodeBuddy Intl/CN removed, stored
+  rows/aliases heal, never dial); WorkBuddy synced
+  models render, persist across restart, and ignore a
+  stored free-only mode.
+
+- **Warp wedge recovery, log truth, effort preservation:**
+  Warp initial-build/rotation/fresh/prewarm slot marks are
+  RAII-released and stale-stolen, every tunnel rebuild leg
+  is time-bounded, a dead active tunnel rebuilds instead
+  of serving 502s forever, and rotation/producer panics
+  are caught fail-closed with persist/log intact. A
+  post-200 provider error frame, a buffered error body, or
+  a post-record translation 502 now logs as the error the
+  client got (never 200/ok); a completed tool stream
+  (valid `finish_reason`, then a provider error chunk —
+  DeepSeek shape, including nameless index-only tool
+  deltas repaired with synthesized id/name) completes
+  with `[DONE]`, never a 502. Effort `max`/`xhigh`
+  survives Anthropic-compatible, MiniMax (M4 verbatim,
+  others thinking budget), Kiro, Qoder, Buddy, and custom
+  passthrough lanes; Gemini/Antigravity clamp honestly to
+  their `high` cap.
+
+- **Smart rotation stays in-request:** every
+  Warp-selected lane (Zen/Kilo, custom/builtin API-key
+  incl. TokenHarbor/Gemini, Kiro/Antigravity inference)
+  keeps rotating and retrying inside the same
+  client request on quota/transient 429 (including
+  `x-should-retry: false` quota and "try again" wording),
+  IP-flag 403, upstream 5xx, and network/SOCKS failures
+  (dead tunnel / Host unreachable rebuilds another egress
+  within the same claimed hop) until success or the
+  hop/deadline budget; the client never resends to trigger
+  the next rotation. Non-retryable 4xx and policy/shape
+  refusals still surface. Warp state persist/reload and
+  settings-save persist run on blocking threads outside
+  the supervisor lock, and Warp panel building polls are
+  read-only and bounded, so rotation/save no longer stall
+  the dashboard; disable-fallback stops cross-provider/model
+  fallback only — Warp egress rotation (same model) always runs; burnt egresses replenish on their original expiry (re-burns never extend), and a clean rotated egress is never lane-parked. Custom-provider chat streams are normalized:
+  missing `finish_reason` terminal synthesized
+  (`tool_calls` when tool deltas arrived), DeepSeek
+  tool-delta quirks repaired (missing index/type,
+  object arguments, singular `tool_call`), malformed
+  frames dropped, upstream mid-stream errors surfaced
+  without a fake finish.
+
+- **OVHcloud AI lane:** `ovh/<model>` models
+  (seeded catalogue, live model sync, direct only —
+  never Warp or a relay, 429 rate-limit parking).
+  Connect from the Free providers list with an
+  optional API key: a set key is sealed, sent as
+  Bearer, and multiple keyed connections fail over
+  in priority order; no key connects anonymous.
+  Sync offers all models / free only: the anonymous
+  listing is the free set, a keyed listing merges in
+  paid keyed-only models.
+
+- **WorkBuddy lane:** WorkBuddy (`wb/`, device
+  sign-in, account-discovered models from the
+  account's `/v3/config` catalogue) with
+  same-provider account failover. CodeBuddy CN/Intl
+  are not offered; stored CodeBuddy refs are pruned
+  on load and never dialed. No daily check-in.
+
+- **CLI Tools connect commands:** `9router-rs connect
+  --<tool>` for Claude Code (`--claude-code --haiku/--sonnet/
+  --opus/--fable` tier pins), Codex (`--model`,
+  `--subagent-model`), OpenCode (`--model`, `--small-model`,
+  `--explorer-model`), Droid, Crush, Kilo, Cline (`--model`,
+  `--plan-model`), Pi (repeatable `--model`), and omp
+  (discovery, optional `--default-model`/`--smol-model`/
+  `--slow-model` role pins). Each writes/merges the tool's
+  real config preserving existing settings, idempotently,
+  with `--dry-run` preview. The CLI Tools page shows the
+  exact command with a per-slot model picker sourced from
+  live `/v1/models`, declares model discovery per tool, and
+  the manual snippet reflects the same picks; the omp guide
+  moved there from the Endpoint page. Request Logs gains
+  Warnings and Errors + Warnings filters.
+
+- **Fast, honest startup:** the server binds before loading
+  state, the pricing catalog cache parses on a background
+  thread (static fallback until it swaps in), activity boot
+  scans history once with no startup `quick_check`, and
+  `start --bg` claims started only once `/health` answers
+  (failure kills the child and prints the log tail).
+  Disabled accounts get their own Disabled tab/badge and
+  leave Active counts, quota fetches, and test sweeps;
+  synced custom models drop the duplicate trash button
+  (eye disable is the exclusion). Qoder code 110/112
+  billing envelopes surface as a clear quota/plan error
+  with the pricing link, not raw nested JSON.
+
+
+- **Remaining-checklist slice:** Zen identity pool wired
+  env-gated with conversation-root affinity, Kilo replay
+  automatic once a replay model is configured (task and
+  machine ids rotate per hop), provider capture records
+  dial URL with secret headers masked, Kiro usage derived
+  from context-usage percentage (labelled estimated),
+  service-worker dist check moved out of the unit suite
+  (`bun run check:sw`).
+
+- **Qoder chat works:** Qoder / Qoder CN / Qoder Team models
+  now answer chat and model test instead of
+  `502 custom provider qoder is not configured` (the lane was
+  missing and requests fell through to the custom-node path).
+
+- **Warp countdown truth + rotation hardening.**
+  Cooldown rows now name provider, model, parked
+  (exact upstream reset) vs cooling (nominal window),
+  reason, and requests served per quota unit. The
+  burnt ledger merges across processes under lock,
+  concurrent 429 legs single-flight one rotation
+  (burn never lands on the fresh egress), pacing and
+  backoff are jittered, and proactive rotation is
+  opt-in (default: keep a working egress until 429).
+  429/403 triage reads structured error codes on
+  Zen, Kilo, and custom lanes; Zen burned sessions
+  persist with reset parking and identity-bound
+  TLS variant/UA (epoch-only, count no longer churns
+  shape). Request-log legs carry masked dispatch
+  egress key/epoch/reset; transient and rotation
+  pacing jitter per leg. Kilo replay is a config
+  knob (`warp.kiloReplay`/`kiloReplayModel`,
+  default off). Lane park: 8 burnt units + rotation
+  within 120s parks sibling churn. Unknown-epoch
+  legs never burn; Kilo replay keeps the caller
+  task id; served map prunes/caps; fresh-slot
+  builds claim their slot; transient overload
+  surfaces after 8 structured-code retries;
+  state lock carries PID (dead-owner steal only);
+  quota windows break down per model with a masked
+  quota-unit inventory; `?probe=0` status is
+  side-effect-free; active egress IP is masked
+  like the ledger; Zen hops record narrative legs.
 
 - **Caveman v5.1.0 exact:** Token Saver modes are now
   Caveman / Ultracave / Megacave with the upstream
@@ -76,15 +225,13 @@ model providers, with an embedded dashboard, for coding tools.
   standard 120s buffered bound (was 20s) and a mid-body cut
   is a named 502, never a silently truncated reply.
 
-- **Disable Fallback** is complete: one model/account/endpoint
-  per request (identical-request connect redial and the
-  same-endpoint bare-429 shape repair only) —
-  stored first combo model (no round-robin/smart/fusion
-  ordering), first-priority account/connection even if
-  cooling down, one host/endpoint, no auth moved-system or
-  forced-refresh redial, no Warp reactive/proactive
-  rotation, no Zen identity rotation; media likewise first
-  model/connection only, and the error surfaces as-is.
+- **Disable Fallback** stops fallback across providers
+  and models only: stored first combo model (no
+  round-robin/smart/fusion ordering), one host/endpoint,
+  no Warp rotation, no Zen identity rotation. Keys and
+  accounts inside the same provider still fail over in
+  priority order (custom/API-key, Kiro, Antigravity,
+  Qoder, MiniMax), including streaming requests.
   Dead routing controls (connection fallback strategy,
   force fallback, combo member attempt cap) are removed;
   request logs cap at a hard maximum of 1000 detail records
@@ -121,7 +268,10 @@ model providers, with an embedded dashboard, for coding tools.
   (401/403) on Antigravity and Kiro, and key rejection /
   quota on custom connections: a disabled or exhausted
   first account/key no longer terminally fails a request
-  another active account can serve. Token Saver page
+  another active account can serve. Limit shapes beyond
+  429 advance in priority order too — 402 credits,
+  quota-worded 400, and 200 error envelopes — while plain
+  request-shaped 4xx stays terminal. Token Saver page
   loading forever and Usage ⇄ Request Logs navigation
   desync are fixed. A bare Antigravity 429
   (`RESOURCE_EXHAUSTED` with no quota marker — a refusal
@@ -246,6 +396,13 @@ model providers, with an embedded dashboard, for coding tools.
 
 ### Changed
 
+- **Whizzler not adopted:** the v1.0.5 trial as a
+  cargo replacement measured `whizzler check` at
+  381s vs cargo 358s, failed on inline-asm `cmovz`,
+  and requires a nightly compiler plugin against
+  this repo's pinned stable toolchain; cargo +
+  clippy remain the gate.
+
 - Streaming is incremental on every lane: `stream:true`
   commits live and delivers frames as they arrive on chat,
   messages, and Responses, including combo/fusion legs,
@@ -271,13 +428,73 @@ model providers, with an embedded dashboard, for coding tools.
   already published on `/v1/models` — never appeared there.
   All twelve publishers now have their own group, shown even
   with no active connection.
+- **Connection priority/fallback/disabled:** creates
+  append at the end of their pool (UI `priority:1` no
+  longer ties every row), tied legacy priorities heal
+  by creation order, priority edits and reorders
+  renumber the whole pool (OAuth pools span legacy +
+  canonical Antigravity spellings), a key-only update
+  never re-enables a disabled connection, disabled
+  Zen/Kilo lanes refuse before any dial and combo
+  failover advances, custom walks advance on 404
+  (400 stays terminal), Antigravity/Kiro advance to
+  the next account on 5xx/network errors, and
+  per-provider round-robin strategy (sticky limit)
+  rotates the custom/OAuth connection start offset.
+- **Custom models read ctx=out (1M/1M, 256k/256k):**
+  a listing echoing its context as max output no longer
+  publishes it as an output cap — output unknown,
+  ctx-only chip. Baked equal manual rows and pre-fix
+  sync caches heal on load; import no longer bakes a
+  whole-window output. Output-only listings no longer
+  invent a context equal to the output, baked ctx=out
+  overrides heal, and every caps surface agrees.
+  Synced custom models can be deleted: removal writes a
+  persistent exclusion (absent from `/v1/models`,
+  survives resync), including manual rows also synced.
+- **429 rotation hardening (DeepSeek audit):** burned
+  Zen sessions are remembered in a bounded TTL set, so
+  parallel conversations burning different sessions no
+  longer forget each other; the TLS fingerprint variant
+  is bound to the minted identity + egress epoch instead
+  of cycling by global rotation count, and a fresh mint
+  never reuses the previous variant; identity-rotation
+  retries wait a jittered 100–500 ms backoff instead of
+  redialing in lockstep.
+- **Observability capture modes:** Full (default, every
+  request), Errors + Warnings (detail rows only for
+  errors and degraded successes — failover or upstream
+  error; clean successes keep only their usage-ledger
+  row), and Off (explicit zero-trace). A stored retired
+  `errors_only` setting still heals to Full on read and
+  on the next settings save.
+
+- **Qoder quota said no bucket; MiniMax check-in
+  "unavailable" showed as failed:** Qoder usage now reads
+  the sash usage envelope first (dedicated SOTA/QBot
+  packages are their own rows, snake_case buckets parse,
+  a free account's explicit zero pool renders as
+  0 credits left under a Free plan instead of "no quota
+  bucket reported"), with `quota/usage` as the enterprise
+  and fallback read and PAT sign-ins reading on their job
+  token. MiniMax signed calls preserve the envelope code:
+  Global's explicit per-account unavailability
+  (1406010471) and subscribers-only refusal (1406011050,
+  verified against the paid-plan read) are ineligible
+  outcomes with the reason on the card, not failures, and
+  no longer burn the 5xx retry budget.
 
 - **OpenCode playground 429 died without rotating to a
   clean IP:** reactive Warp hops were capped at the old
   default 3 hops / 75s, so the 4th burnt egress surfaced
   terminal 429 (reproduced locally: hop=3, 44s, dead).
-  Default is now 15 hops inside a 180s deadline and a
-  stored old-default `maxHops: 3` heals to 15.
+  Default is now 60 hops inside a 180s deadline and
+  stored old-default `maxHops: 3`/`15` heal to 60:
+  15 fast pooled hops exhausted in ~3s on device, so
+  omp had to retry ~8x to wait out rotation. Reactive
+  hops also no longer accept a known-burnt pooled
+  egress (a near-certain repeat 429); they resample
+  with pacing inside the same request instead.
   Responses-wire Zen models also never rotated: the 429
   shape check demanded the chat wire's `<env>` block,
   which the responses transform never injects.
@@ -302,13 +519,17 @@ model providers, with an embedded dashboard, for coding tools.
   no-expiry sentinel no longer counts down millions of
   days; no reported bucket is a named message.
 
-- **Custom-provider caps still showed ctx=out:** manual
-  rows baked by an earlier import carried context == max
-  output == the listing context, a valid-looking pair the
-  contradictory-snapshot heal did not catch. That baked
-  pair now heals to the synced listing, and Adaption
-  hosted ids publish their exact 32,768 output cap when
-  the listing omits output or declares the whole window.
+- **Custom-provider caps still showed ctx=out, then every
+  model "33k out":** manual rows baked by an earlier
+  import carried context == max output == the listing
+  context, a valid-looking pair the contradictory-snapshot
+  heal did not catch; that baked pair now heals to the
+  synced listing. The parser also stamped a static
+  32,768 output cap on Adaption hosted ids whose listing
+  declares context only — removed: output cap is listing
+  truth only (omitted stays unknown, never invented),
+  baked 32,768 rows heal, and pre-fix sync caches resync
+  promptly on serve.
 
 - **Usage Analytics counted errors only in Errors Only
   mode:** the mode gated the whole activity record, so

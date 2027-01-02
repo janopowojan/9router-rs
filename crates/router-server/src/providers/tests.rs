@@ -735,6 +735,157 @@ fn builtin_ollama_local_keyless_locked_matrix() {
 }
 
 #[test]
+fn builtin_ovh_live_listing_shaping() {
+    use super::builtin::{ovh_live_models, ovh_non_chat};
+    // Live listing shaping: non-chat + contextless
+    // drop, seeded caps with live context winning,
+    // unknown chat row keeps listing paid flag
+    // (keyed-only paid; anonymous merge clears it).
+    for non_chat in [
+        "bge-m3",
+        "whisper-large-v3",
+        "Qwen3Guard-Gen-8B",
+        "stable-diffusion-xl",
+        "nvr-embed",
+    ] {
+        assert!(ovh_non_chat(non_chat), "{non_chat}");
+    }
+    assert!(!ovh_non_chat("gpt-oss-120b"));
+    let listed = router_providers::models_sync::parse_generic_listing(
+        200,
+        r#"{"data":[
+            {"id":"gpt-oss-120b","context_length":131072},
+            {"id":"Qwen3.6-27B","context_length":200000},
+            {"id":"bge-m3","context_length":8192},
+            {"id":"whisper-large-v3","context_length":0},
+            {"id":"Qwen3Guard-Gen-8B","context_length":32768},
+            {"id":"brand-new-chat","context_length":32768,"max_completion_tokens":8192},
+            {"id":"contextless-chat"}
+        ]}"#,
+        "ovh",
+    )
+    .expect("ovh listing");
+    let live = ovh_live_models(listed);
+    let ids: Vec<&str> = live.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["gpt-oss-120b", "Qwen3.6-27B", "brand-new-chat"]);
+    assert_eq!(live[1].context_window, 200_000, "live context wins");
+    assert_eq!(live[1].max_tokens, 65_536, "seeded output cap stands");
+    assert_eq!(
+        (live[2].context_window, live[2].max_tokens),
+        (32_768, 8_192)
+    );
+    assert!(live[..2].iter().all(|m| !m.paid));
+    assert!(live[2].paid, "keyed-only row stays paid");
+    assert!(live.iter().all(|m| m.source == "ovh"));
+}
+
+#[test]
+fn builtin_ovh_optional_key_anonymous_locked_and_seeded() {
+    use super::builtin::{
+        OVH_BASE_URL, builtin, effective_base_url, static_model_defs, synced_model_paid,
+        warp_lane_refusal,
+    };
+    let row = builtin("ovh").expect("ovh row");
+    assert_eq!(builtin("ovhcloud").map(|r| r.id), Some("ovh"));
+    assert!(row.optional_api_key && !row.keyless() && !row.keyless_local);
+    assert_eq!(row.category, "free");
+    assert_eq!(row.base_url, OVH_BASE_URL);
+    assert!(!synced_model_paid(Some(row), "gpt-oss-120b", true));
+    assert!(warp_lane_refusal("ovh", true).is_some());
+    assert_eq!(warp_lane_refusal("ovh", false), None);
+
+    // Seeded catalogue: exactly the bansos 17, free,
+    // caps verbatim, ovh source, no reasoning effort.
+    let seeded = static_model_defs(row);
+    assert_eq!(seeded.len(), 17);
+    assert!(seeded.iter().all(|m| !m.paid && m.source == "ovh"));
+    assert!(
+        seeded
+            .iter()
+            .all(|m| !m.compat.supports_reasoning_effort && !m.compat.supports_developer_role)
+    );
+    let qwen = seeded
+        .iter()
+        .find(|m| m.id == "Qwen3.5-397B-A17B")
+        .expect("qwen seeded");
+    assert_eq!((qwen.context_window, qwen.max_tokens), (262_144, 65_536));
+    assert!(qwen.reasoning && qwen.input.iter().any(|i| i == "image"));
+    assert_eq!(qwen.name, "Qwen3.5 397B A17B (OVH)");
+
+    // Optional-key create: anonymous active without
+    // opt-in/login; a sent key is sealed for Bearer
+    // failover; client base refused, tamper refused.
+    let dir = temp_dir("ovh");
+    let mut store = Store::open(&dir, vault()).expect("open");
+    let refused = store
+        .create_connection(
+            &payload(&json!({"provider": "ovh", "name": "relay",
+                "providerSpecificData": {"baseUrl": "https://relay.example/v1"}})),
+            false,
+            0,
+        )
+        .expect_err("relay base refused");
+    assert_eq!(refused.status, 400);
+    let anon = store
+        .create_connection(
+            &payload(&json!({"provider": "ovhcloud", "name": "anon"})),
+            false,
+            1_700_000_000_000,
+        )
+        .expect("anonymous ovh create");
+    assert!(anon.is_active, "no key = anonymous, still active");
+    assert_eq!(anon.key_display, "");
+    assert_eq!(store.connection_key(&anon.id).expect("key"), None);
+    let conn = store
+        .create_connection(
+            &payload(&json!({"provider": "ovh", "name": "main",
+                "apiKey": "ovh-key-1234567890"})),
+            false,
+            1_700_000_001_000,
+        )
+        .expect("keyed ovh create");
+    assert!(conn.is_active);
+    assert!(!conn.key_display.is_empty(), "key masked display");
+    assert_eq!(
+        store.connection_key(&conn.id).expect("key").as_deref(),
+        Some("ovh-key-1234567890"),
+        "sent key sealed, Bearer at dial"
+    );
+    // Update: blank preserves sealed key; new key reseals.
+    let kept = store
+        .update_connection(
+            &conn.id,
+            &payload(&json!({"name": "main"})),
+            false,
+            1_700_000_002_000,
+        )
+        .expect("blank update");
+    assert_eq!(
+        store.connection_key(&kept.id).expect("key").as_deref(),
+        Some("ovh-key-1234567890")
+    );
+    let node = store.node(&conn.node_id).expect("read").expect("node");
+    assert_eq!(node.prefix, "ovh");
+    assert_eq!(node.base_url, OVH_BASE_URL);
+    assert_eq!(conn.view(&node)["provider"], "ovh");
+    assert_eq!(
+        effective_base_url(&node, &conn).as_deref(),
+        Ok(OVH_BASE_URL)
+    );
+    let mut tampered = node.clone();
+    tampered.base_url = "https://relay.example/v1".to_string();
+    assert!(effective_base_url(&tampered, &conn).is_err());
+    let repoint = store.update_node(
+        &node.id,
+        &payload(&json!({"baseUrl": "https://relay.example/v1"})),
+        false,
+        0,
+    );
+    assert!(repoint.is_err(), "node repoint refused");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn builtin_ollama_local_base_lock_and_opt_out() {
     use super::builtin::{OLLAMA_LOCAL_BASE, effective_base_url};
     let dir = temp_dir("ollama-local-lock");

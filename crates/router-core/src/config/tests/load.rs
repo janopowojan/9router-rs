@@ -168,17 +168,19 @@ fn caveman_legacy_levels_resolve_v510_flat_and_nested() {
 
 #[test]
 fn warp_defaults_off_fresh_and_imported() {
-    // Fresh: off, proactive on, Zen+Kilo, automatic
-    // 15 hops (hard max 15), 3 bench spares.
+    // Fresh: off, proactive off (until-429), Zen+Kilo
+    // 60 hops (hard max 60), 3 bench spares.
     let (config, invalid) = load_from_bytes(None);
     assert!(!invalid);
     assert!(!config.warp.enabled);
-    assert!(config.warp.proactive());
+    assert!(!config.warp.proactive());
     assert_eq!(config.warp.lanes, ["zen", "kilo"]);
-    assert_eq!(config.warp.max_hops, 15);
+    assert_eq!(config.warp.max_hops, 60);
     assert_eq!(config.warp.spare_count, 3);
     assert_eq!(config.warp.pool_size, 8);
     assert_eq!(config.warp.sample_attempts, 8);
+    assert_eq!(config.warp.kilo_replay, None);
+    assert_eq!(config.warp.kilo_replay_model, "");
     assert_eq!(config.warp.burnt_minutes, 60);
     // Imported without warp: same defaults.
     let (config, _) = load_from_bytes(Some(br#"{"port":20128}"#));
@@ -200,7 +202,7 @@ fn warp_defaults_off_fresh_and_imported() {
     assert!(alias.warp.lane_enabled("antigravity-cli"));
     assert!(alias.warp.lane_enabled("antigravity"));
     assert!(alias.warp.lane_enabled("agy"));
-    assert_eq!(config.warp.max_hops, 15);
+    assert_eq!(config.warp.max_hops, 60);
     // Junk heals to off/defaults, never enables.
     let (config, _) = load_from_bytes(Some(
         br#"{"warp":{"enabled":"yes","lanes":[],"maxHops":0}}"#,
@@ -208,6 +210,14 @@ fn warp_defaults_off_fresh_and_imported() {
     assert!(!config.warp.enabled);
     assert_eq!(config.warp.lanes, ["zen", "kilo"]);
     assert_eq!(config.warp.max_hops, 1);
+    // Stored old automatic defaults heal to 60: 15
+    // fast pooled hops exhausted in ~3s on device,
+    // forcing ~8 client retries to wait out rotation.
+    for old in [3, 15] {
+        let raw = format!(r#"{{"warp":{{"enabled":true,"maxHops":{old}}}}}"#);
+        let (config, _) = load_from_bytes(Some(raw.as_bytes()));
+        assert_eq!(config.warp.max_hops, 60, "old default {old}");
+    }
     let (config, _) = load_from_bytes(Some(br#"{"warp":true}"#));
     assert!(!config.warp.enabled);
     assert!(config.warp.doctor_line().contains("warp:     off"));
@@ -218,7 +228,13 @@ fn warp_defaults_off_fresh_and_imported() {
     let (config, _) = load_from_bytes(Some(
         br#"{"warp":{"enabled":true,"reactive":false,"proactiveTurns":0,"spareCount":99,"poolSize":0,"burntMinutes":99999,"transport":"bogus","endpoint":"not-an-ip","maxConcurrent":99999}}"#,
     ));
-    assert!(!config.warp.reactive());
+    // Exact device state: warp enabled + stored
+    // reactive:false surfaced zen 429 with no hop
+    // (budget inactive). Enabling Warp heals reactive
+    // on; proactive stays as stored (off here).
+    assert!(config.warp.enabled);
+    assert!(config.warp.reactive(), "enabled warp heals reactive on");
+    assert!(!config.warp.proactive());
     assert_eq!(config.warp.proactive_turns, 1);
     assert_eq!(config.warp.spare_count, 5);
     assert_eq!(config.warp.pool_size, 1);
@@ -275,4 +291,28 @@ fn atomic_write_never_follows_planted_temp_symlink() {
         0o600
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn warp_kilo_replay_config_knob() {
+    let (config, _) = load_from_bytes(Some(
+        br#"{"warp":{"enabled":true,"kiloReplay":true,"kiloReplayModel":"prime-intellect/intellect-4:free"}}"#,
+    ));
+    assert_eq!(config.warp.kilo_replay, Some(true));
+    assert_eq!(
+        config.warp.kilo_replay_model,
+        "prime-intellect/intellect-4:free"
+    );
+    let (config, _) = load_from_bytes(Some(
+        br#"{"warp":{"kiloReplay":"yes","kiloReplayModel":"bad model"}}"#,
+    ));
+    assert_eq!(config.warp.kilo_replay, None);
+    assert_eq!(config.warp.kilo_replay_model, "");
+    // Explicit false is preserved (never replay), absent is None.
+    let (config, _) = load_from_bytes(Some(
+        br#"{"warp":{"kiloReplay":false,"kiloReplayModel":"m"}}"#,
+    ));
+    assert_eq!(config.warp.kilo_replay, Some(false));
+    let (config, _) = load_from_bytes(Some(br#"{"warp":{}}"#));
+    assert_eq!(config.warp.kilo_replay, None);
 }

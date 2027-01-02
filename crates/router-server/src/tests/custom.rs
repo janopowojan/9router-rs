@@ -339,6 +339,42 @@ async fn builtin_provider_envelope_canonical_after_connect() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `OVHcloud` AI: keyless connect publishes the seeded
+/// `ovh/…` catalogue on `/v1/models` before first
+/// sync, and usage answers the bare rate-limit note.
+#[tokio::test]
+async fn ovh_keyless_connect_publishes_seeded_catalog() {
+    let dir = std::env::temp_dir().join(format!("ovh-publish-{}-{}", std::process::id(), now_ms()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join("config.json"), "{}").expect("seed config");
+    let config = Config {
+        data_dir: dir.clone(),
+        vault: router_core::vault::Vault::new([7u8; 32]),
+        ..Config::default()
+    };
+    let state = build_state(&config);
+    let conn_id = {
+        let mut guard = state.providers.lock().expect("providers lock");
+        let store = guard.as_mut().expect("providers store");
+        let payload = json!({"provider": "ovh", "name": "main"});
+        store
+            .create_connection(payload.as_object().expect("object"), false, now_ms())
+            .expect("keyless ovh connection")
+            .id
+    };
+    let (status, text, _) = call_state(&state, TestCall::get("/v1/models", None, LO)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("ovh/gpt-oss-120b"), "{text}");
+    assert!(text.contains("ovh/Qwen3.5-397B-A17B"), "{text}");
+    let uri = format!("/api/usage/{conn_id}");
+    let (status, text, _) = call_state(&state, TestCall::get(&uri, None, LO)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("no quota API"), "{text}");
+    assert!(text.contains("rate limit"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `MiniMax` Code sync (Jayden device): sync via the
 /// `mmc` alias spelling must land, provider-models
 /// must report it synced with the model list, and
@@ -1622,11 +1658,11 @@ async fn disable_fallback_combo_stored_head_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Disable-fallback custom: first-priority connection
-/// only, even while it is cooling down — no cooldown
-/// skip, no failover to the second connection on 429.
+/// Disable-fallback custom: cross-provider fallback off,
+/// intra-provider keys walk still runs — cooling first
+/// connection is skipped, second serves.
 #[tokio::test]
-async fn disable_fallback_custom_first_connection_only() {
+async fn disable_fallback_custom_intra_provider_walk_still_runs() {
     let chat_ok = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"model-a","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
     let (base, requests) = stub_upstream(vec![
         (
@@ -1650,20 +1686,6 @@ async fn disable_fallback_custom_first_connection_only() {
         },
     );
     seed_disable_fallback(&state, &[]);
-    // Park the first-priority connection in cooldown:
-    // the normal walk would skip to the second.
-    let first_id = {
-        let guard = state.providers.lock().expect("providers lock");
-        let store = guard.as_ref().expect("providers store");
-        let mut conns = store.connections().expect("connections");
-        conns.sort_by_key(|conn| conn.priority);
-        conns[0].id.clone()
-    };
-    state
-        .custom_cooldowns
-        .lock()
-        .expect("cooldown lock")
-        .insert(first_id, now_ms() + 60_000);
     let (status, text, _) = call_state(
         &state,
         TestCall::new(
@@ -1676,15 +1698,529 @@ async fn disable_fallback_custom_first_connection_only() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
-    assert!(text.contains("first quota"), "{text}");
     let seen = requests.lock().expect("requests");
-    assert_eq!(seen.len(), 1, "exactly one dial: {seen:?}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{text} dials={} first={}",
+        seen.len(),
+        seen.first().is_some_and(|r| r.contains("sk-first"))
+    );
+    assert_eq!(seen.len(), 2, "key1 then key2: {seen:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Synced-model delete = disabledModels exclusion keyed by
+/// node id with bare id (the web write shape): absent from
+/// /api/models + routable while the synced row still exists.
+#[tokio::test]
+async fn custom_synced_delete_exclusion_absent_from_models() {
+    let (dir, state, node_id, _conn_id) = seed_custom_synced("delete-exclusion");
+    let uri = format!("/api/models/disabled/{node_id}");
+    let (status, text, _) = call_state(
+        &state,
+        TestCall::new("PUT", &uri, Some(r#"["model-a"]"#), None, &[], LO),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, text, _) = call_state(&state, TestCall::get("/api/models", None, LO)).await;
+    assert!(!text.contains("mine/model-a"), "{text}");
+    let (_, text, _) = call_state(&state, TestCall::get("/api/models/routable", None, LO)).await;
+    assert!(!text.contains("mine/model-a"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const CHAT_OK: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"model-a","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+
+async fn custom_walk_case(
+    tag: &str,
+    responses: Vec<(u16, &'static str, String)>,
+    disable_first: bool,
+) -> (StatusCode, String, StubRequests, std::path::PathBuf) {
+    let (base, requests) = stub_upstream(responses);
+    let (dir, state) = disable_test_state(tag);
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Mine",
+            prefix: "mine",
+            suffix: "mine1",
+            keys: &["sk-first-123456", "sk-second-123456"],
+            bare: "model-a",
+        },
+    );
+    if disable_first {
+        let mut guard = state.providers.lock().expect("providers lock");
+        let store = guard.as_mut().expect("providers store");
+        let first = store
+            .connections()
+            .expect("connections")
+            .into_iter()
+            .min_by_key(|conn| conn.priority)
+            .expect("first");
+        let payload = json!({"isActive": 0});
+        store
+            .update_connection(
+                &first.id,
+                payload.as_object().expect("object"),
+                true,
+                now_ms(),
+            )
+            .expect("disable first");
+    }
+    let (status, text, _) = call_state(
+        &state,
+        TestCall::new(
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"mine/model-a","messages":[{"role":"user","content":"hi"}]}"#),
+            None,
+            &[],
+            LO,
+        ),
+    )
+    .await;
+    (status, text, requests, dir)
+}
+
+#[tokio::test]
+async fn custom_disabled_first_connection_never_dialed() {
+    let (status, text, requests, dir) = custom_walk_case(
+        "disabled-first",
+        vec![(200, "application/json", CHAT_OK.to_string())],
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let seen = requests.lock().expect("requests");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("sk-second-123456"), "{}", seen[0]);
+    assert!(!seen[0].contains("sk-first"), "{}", seen[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn custom_429_first_advances_to_second() {
+    let (status, text, requests, dir) = custom_walk_case(
+        "429-first",
+        vec![
+            (
+                429,
+                "application/json",
+                r#"{"error":{"message":"quota"}}"#.to_string(),
+            ),
+            (200, "application/json", CHAT_OK.to_string()),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let seen = requests.lock().expect("requests");
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].contains("sk-first-123456"), "{}", seen[0]);
+    assert!(seen[1].contains("sk-second-123456"), "{}", seen[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn custom_404_first_advances_400_terminal() {
+    let (status, text, requests, dir) = custom_walk_case(
+        "404-first",
+        vec![
+            (
+                404,
+                "application/json",
+                r#"{"error":{"message":"model not found"}}"#.to_string(),
+            ),
+            (200, "application/json", CHAT_OK.to_string()),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "404 must advance: {text}");
+    assert_eq!(requests.lock().expect("requests").len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (status, _text, requests, dir) = custom_walk_case(
+        "400-terminal",
+        vec![
+            (
+                400,
+                "application/json",
+                r#"{"error":{"message":"bad request"}}"#.to_string(),
+            ),
+            (200, "application/json", CHAT_OK.to_string()),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(requests.lock().expect("requests").len(), 1, "400 terminal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Device: first key limited, second not — request must
+/// fail over in order without manual reorder, whatever
+/// shape the limit takes (402 credits, quota-shaped 400,
+/// 200 error envelope). Plain 400 stays terminal (above).
+#[tokio::test]
+async fn custom_limit_first_advances_to_second() {
+    for (tag, first) in [
+        (
+            "402-first",
+            (
+                402,
+                "application/json",
+                r#"{"error":{"message":"insufficient credits"}}"#.to_string(),
+            ),
+        ),
+        (
+            "400-quota-first",
+            (
+                400,
+                "application/json",
+                r#"{"error":{"code":"insufficient_quota","message":"quota exceeded for this key"}}"#
+                    .to_string(),
+            ),
+        ),
+        (
+            "200-envelope-first",
+            (
+                200,
+                "application/json",
+                r#"{"error":{"code":"rate_limit_exceeded","message":"rate limit reached"}}"#
+                    .to_string(),
+            ),
+        ),
+    ] {
+        let (status, text, requests, dir) = custom_walk_case(
+            tag,
+            vec![first, (200, "application/json", CHAT_OK.to_string())],
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tag} must advance: {text}");
+        let seen = requests.lock().expect("requests");
+        assert_eq!(seen.len(), 2, "{tag}: {seen:?}");
+        assert!(seen[0].contains("sk-first-123456"), "{tag}: {}", seen[0]);
+        assert!(seen[1].contains("sk-second-123456"), "{tag}: {}", seen[1]);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Streaming (omp) intra-provider failover: key1 429 ->
+/// key2 stream, even with disableFallback on (that setting
+/// stops cross-provider/model fallback only, never the
+/// keys/accounts walk inside one provider).
+#[tokio::test]
+async fn custom_stream_intra_provider_failover_under_disable_fallback() {
+    let sse = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n";
+    for (tag, disable) in [("stream-intra", false), ("stream-intra-disable", true)] {
+        let (base, requests) = stub_upstream(vec![
+            (
+                429,
+                "application/json",
+                r#"{"error":{"message":"quota"}}"#.to_string(),
+            ),
+            (200, "text/event-stream", sse.to_string()),
+        ]);
+        let (dir, state) = disable_test_state(tag);
+        seed_custom_node(
+            &state,
+            &base,
+            &SeedNode {
+                node_type: "openai-compatible",
+                name: "Mine",
+                prefix: "mine",
+                suffix: "mine1",
+                keys: &["sk-first-123456", "sk-second-123456"],
+                bare: "model-a",
+            },
+        );
+        if disable {
+            seed_disable_fallback(&state, &[]);
+        }
+        let (status, text, _) = call_state(&state, TestCall::new(
+            "POST", "/v1/chat/completions",
+            Some(r#"{"model":"mine/model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}"#),
+            None, &[], LO,
+        )).await;
+        assert_eq!(status, StatusCode::OK, "{tag}: {text}");
+        let seen = requests.lock().expect("requests");
+        assert_eq!(seen.len(), 2, "{tag}: {seen:?}");
+        assert!(seen[0].contains("sk-first-123456"), "{tag}");
+        assert!(seen[1].contains("sk-second-123456"), "{tag}");
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Zen/Kilo disabled in connectionState: dispatch refuses
+/// before any dial, combo failover advances to custom.
+#[tokio::test]
+async fn zen_kilo_disabled_zero_dials_combo_advances() {
+    let (base, requests) = stub_upstream(vec![(200, "application/json", CHAT_OK.to_string())]);
+    let (dir, state) = disable_test_state("zen-kilo-disabled");
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Mine",
+            prefix: "mine",
+            suffix: "mine1",
+            keys: &["sk-first-123456"],
+            bare: "model-a",
+        },
+    );
+    {
+        let mut stored = state.stored.lock().expect("stored lock");
+        let raw = stored.raw.get_or_insert_with(Default::default);
+        raw.insert(
+            "connectionState".to_string(),
+            br#"{"opencode":{"isActive":false},"kilocode":{"isActive":false}}"#.to_vec(),
+        );
+        stored.combos.push(router_core::config_store::Combo {
+            name: "mix".to_string(),
+            models: vec!["big-pickle".to_string(), "mine/model-a".to_string()],
+        });
+    }
+    let (status, text, _) = call_state(
+        &state,
+        TestCall::new(
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"combo/mix","messages":[{"role":"user","content":"hi"}]}"#),
+            None,
+            &[],
+            LO,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "failover advances past disabled zen: {text}"
+    );
+    let seen = requests.lock().expect("requests");
+    assert_eq!(seen.len(), 1, "only custom dialed: {seen:?}");
+    assert!(seen[0].contains("sk-first-123456"), "{}", seen[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn provider_strategy_round_robin_rotates_custom_start() {
+    let (base, requests) = stub_upstream(vec![
+        (200, "application/json", CHAT_OK.to_string()),
+        (200, "application/json", CHAT_OK.to_string()),
+        (200, "application/json", CHAT_OK.to_string()),
+    ]);
+    let (dir, state) = disable_test_state("rr-custom");
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Mine",
+            prefix: "mine",
+            suffix: "mine1",
+            keys: &["sk-first-123456", "sk-second-123456"],
+            bare: "model-a",
+        },
+    );
+    {
+        let mut stored = state.stored.lock().expect("stored lock");
+        let raw = stored.raw.get_or_insert_with(Default::default);
+        raw.insert(
+            "providerStrategies".to_string(),
+            br#"{"mine":{"fallbackStrategy":"round-robin","stickyRoundRobinLimit":2}}"#.to_vec(),
+        );
+    }
+    for _ in 0..3 {
+        let (status, text, _) = call_state(
+            &state,
+            TestCall::new(
+                "POST",
+                "/v1/chat/completions",
+                Some(r#"{"model":"mine/model-a","messages":[{"role":"user","content":"hi"}]}"#),
+                None,
+                &[],
+                LO,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    let seen = requests.lock().expect("requests");
+    assert_eq!(seen.len(), 3, "{seen:?}");
     assert!(
         seen[0].contains("sk-first-123456"),
-        "first connection dialed despite cooldown: {}",
+        "sticky slot 1: {}",
         seen[0]
     );
-    assert!(!seen[0].contains("sk-second"), "{}", seen[0]);
+    assert!(
+        seen[1].contains("sk-first-123456"),
+        "sticky holds: {}",
+        seen[1]
+    );
+    assert!(seen[2].contains("sk-second-123456"), "rotates: {}", seen[2]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Disable-fallback dead head: stored combo head is
+/// unresolvable — its error surfaces, second member
+/// is never dialed.
+#[tokio::test]
+async fn disable_fallback_dead_head_surfaces_no_second_dial() {
+    let chat_ok = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"model-b","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+    let (base, requests) = stub_upstream(vec![(200, "application/json", chat_ok.to_string())]);
+    let (dir, state) = disable_test_state("dead-head");
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Yours",
+            prefix: "yours",
+            suffix: "yours1",
+            keys: &["sk-second-123456"],
+            bare: "model-b",
+        },
+    );
+    state
+        .stored
+        .lock()
+        .expect("stored lock")
+        .combos
+        .push(router_core::config_store::Combo {
+            name: "mix".to_string(),
+            models: vec!["dead/model-x".to_string(), "yours/model-b".to_string()],
+        });
+    seed_disable_fallback(&state, &[]);
+    let (status, text, _) = call_state(
+        &state,
+        TestCall::new(
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"combo/mix","messages":[{"role":"user","content":"hi"}]}"#),
+            None,
+            &[],
+            LO,
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("dead/model-x"), "head named: {text}");
+    assert_eq!(
+        requests.lock().expect("requests").len(),
+        0,
+        "second member never dialed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Disable-fallback connect failure: exactly one dial
+/// (accept-and-drop upstream counts dials), no redial.
+#[tokio::test]
+async fn disable_fallback_custom_connect_failure_one_dial() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accepts = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let counter = accepts.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stream.is_err() {
+                return;
+            }
+            *counter.lock().expect("counter") += 1;
+            // Drop at once: pre-response connect failure.
+        }
+    });
+    let base = format!("http://{addr}/v1");
+    let (dir, state) = disable_test_state("connect");
+    seed_custom_node(
+        &state,
+        &base,
+        &SeedNode {
+            node_type: "openai-compatible",
+            name: "Mine",
+            prefix: "mine",
+            suffix: "mine1",
+            keys: &["sk-first-123456"],
+            bare: "model-a",
+        },
+    );
+    seed_disable_fallback(&state, &[]);
+    let (status, text, _) = call_state(
+        &state,
+        TestCall::new(
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"mine/model-a","messages":[{"role":"user","content":"hi"}]}"#),
+            None,
+            &[],
+            LO,
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{text}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        *accepts.lock().expect("accepts"),
+        1,
+        "exactly one dial under disableFallback"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn provider_strategy_rotates_qoder_minimax_zen_kilo_keys() {
+    let (dir, state) = disable_test_state("rr-lanes");
+    {
+        let mut stored = state.stored.lock().expect("stored lock");
+        let raw = stored.raw.get_or_insert_with(Default::default);
+        raw.insert(
+            "providerStrategies".to_string(),
+            br#"{"qoder":{"fallbackStrategy":"round-robin"},"minimax-code":{"fallbackStrategy":"round-robin","stickyRoundRobinLimit":2},"opencode":{"fallbackStrategy":"round-robin"},"kilocode":{"fallbackStrategy":"round-robin"}}"#.to_vec(),
+        );
+    }
+    let order = |provider: &str, disable: bool| {
+        crate::forward::send::strategy_ordered(
+            &state,
+            provider,
+            vec!["a".to_string(), "b".to_string()],
+            disable,
+        )
+    };
+    // disableFallback pins first, counter untouched.
+    assert_eq!(order("qoder", true), ["a", "b"]);
+    assert_eq!(order("qoder", false), ["a", "b"]);
+    assert_eq!(order("qoder", false), ["b", "a"], "qoder rotates");
+    // Sticky limit 2: two a-starts, then b.
+    assert_eq!(order("minimax-code", false), ["a", "b"]);
+    assert_eq!(order("minimax-code", false), ["a", "b"]);
+    assert_eq!(
+        order("minimax-code", false),
+        ["b", "a"],
+        "minimax sticky rotates"
+    );
+    assert_eq!(order("opencode", false), ["a", "b"]);
+    assert_eq!(order("opencode", false), ["b", "a"], "zen key rotates");
+    assert_eq!(order("kilocode", false), ["a", "b"]);
+    assert_eq!(order("kilocode", false), ["b", "a"], "kilo key rotates");
+    // Per-lane keys: a sibling lane's strategy never
+    // rotates this lane (qoder-cn != qoder, buddy lanes
+    // isolated, minimax global != cn).
+    for lane in ["qoder-cn", "qoder-team", "minimax-code-global", "workbuddy"] {
+        assert_eq!(order(lane, false), ["a", "b"], "{lane} first");
+        assert_eq!(
+            order(lane, false),
+            ["a", "b"],
+            "{lane} must not rotate on sibling strategy"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

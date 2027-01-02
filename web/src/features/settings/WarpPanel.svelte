@@ -8,9 +8,12 @@
     clearBrokenWarpEndpoint,
     cooldownQueueRows,
     filterWarpLaneOptions,
+    quotaInventoryRows,
+    quotaModelRows,
     quotaWindowLabel,
     toggleWarpLane,
     warpHeadline,
+    warpReactiveWarning,
     warpLaneOptions,
     warpSettingsPayload,
     type WarpOptions,
@@ -25,10 +28,10 @@
   // automatic logic, no setup needed. Settings render
   // immediately; status fills in non-blocking.
   const defaultOptions: WarpOptions = {
-    proactive: true,
+    proactive: false,
     reactive: true,
     lanes: ['zen', 'kilo'],
-    maxHops: 15,
+    maxHops: 60,
     proactiveTurns: 20,
     proactiveMinutes: 20,
     minRotateSeconds: 45,
@@ -45,6 +48,10 @@
     maxConcurrent: 64,
     forceRegistration: false,
   }
+  // Pending warp payload owned by the Settings page's single
+  // Save button — this panel never persists on its own.
+  let { pendingWarp = $bindable(null) }: { pendingWarp?: { warp: unknown } | null } = $props()
+  let enabledIntent = $state<boolean | null>(null)
   let status = $state<WarpStatus | null>(null)
   let options = $state<WarpOptions | null>({ ...defaultOptions })
   // Provider selector like the combo model picker
@@ -64,6 +71,10 @@
 
   const queueRows = $derived(cooldownQueueRows(status))
   const queueTotal = $derived(status?.cooldownQueue?.length ?? status?.burnt?.length ?? 0)
+  const zenModelRows = $derived(quotaModelRows(status, 'zen', nowSeconds))
+  const kiloModelRows = $derived(quotaModelRows(status, 'kilo', nowSeconds))
+  const inventoryRows = $derived(quotaInventoryRows(status))
+  const inventoryTotal = $derived(status?.quotaInventory?.length ?? 0)
 
   onMount(() => {
     void load()
@@ -73,12 +84,21 @@
     return () => clearInterval(timer)
   })
 
-  async function load() {
+  let buildingPolls = 0
+  async function load(poll = false) {
     error = ''
     try {
-      status = await api.getWarpStatus()
+      // Polls are read-only (probe=0: never spawn an
+      // ensure build) and bounded — a stuck build must
+      // not poll status + provider nodes forever.
+      status = await api.getWarpStatus(!poll)
       statusLoading = false
-      if (status.building) setTimeout(() => void load(), 3000)
+      if (status.building && buildingPolls < 20) {
+        buildingPolls += 1
+        setTimeout(() => void load(true), 3000)
+      } else if (!status.building) {
+        buildingPolls = 0
+      }
       const endpoint = clearBrokenWarpEndpoint(status.options.endpoint)
       if (endpoint !== status.options.endpoint) {
         notice = 'Cleared broken endpoint override — automatic anycast restored.'
@@ -87,30 +107,31 @@
       selectedLanes = [...status.options.lanes]
       // Custom providers join the selector by prefix;
       // failure leaves built-ins + saved lanes selectable.
-      laneNodes = await api.getProviderNodes().catch(() => laneNodes)
+      if (!poll) laneNodes = await api.getProviderNodes().catch(() => laneNodes)
     } catch (err) {
       statusLoading = false
       error = err instanceof Error ? err.message : String(err)
     }
   }
 
-  async function apply(enabled: boolean, label: string) {
-    if (!options) return
-    busy = label
-    error = ''
-    notice = ''
-    try {
-      await api.patchSettings(warpSettingsPayload(enabled, options, selectedLanes))
-      notice = enabled
-        ? 'Automatic Warp on — tunnel starts on first Zen/Kilo request.'
-        : 'Warp disabled.'
-      await load()
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err)
-    } finally {
-      busy = ''
-    }
+  // Enable/disable and option edits only stage the pending
+  // payload; the Settings page Save persists everything in
+  // one request.
+  function apply(enabled: boolean) {
+    enabledIntent = enabled
+    // Enabling Warp enables reactive 429 rotation.
+    if (enabled && options) options = { ...options, reactive: true }
+    notice = enabled
+      ? 'Warp will turn on when you Save System State (top of page).'
+      : 'Warp will turn off when you Save System State (top of page).'
   }
+
+  $effect(() => {
+    if (!options || !status) return
+    pendingWarp = warpSettingsPayload(enabledIntent ?? status.enabled, options, selectedLanes) as {
+      warp: unknown
+    }
+  })
 
   async function rotate(fresh = false) {
     busy = fresh ? 'rotate-fresh' : 'rotate'
@@ -136,16 +157,24 @@
       label: 'Proactive rotation',
       hint: 'Rotate ahead of quota (turns/minutes)',
     },
-    { key: 'reactive', label: 'Reactive 429 rotation', hint: 'Burn egress + hop on quota 429' },
-    { key: 'sampleEgress', label: 'Sample spare egress', hint: 'Verify spare IP before swapping' },
+    {
+      key: 'reactive',
+      label: 'Reactive 429 rotation',
+      hint: 'Burn egress + hop on quota 429 (always on while Warp is enabled)',
+    },
+    {
+      key: 'sampleEgress',
+      label: 'Sample spare egress',
+      hint: 'Verify spare egress before swapping',
+    },
     {
       key: 'burntLedger',
       label: 'Burnt-egress ledger',
-      hint: 'Automatic per-IP cooldown (Zen UTC-day, Kilo hourly, exact upstream reset), shortest-first reuse',
+      hint: 'Automatic per-egress cooldown (Zen UTC-day, Kilo hourly, exact upstream reset), shortest-first reuse',
     },
   ]
   const numbers: Array<{ key: keyof WarpOptions; label: string }> = [
-    { key: 'maxHops', label: 'Auto-hops / request (default 15, max 15, 180s deadline)' },
+    { key: 'maxHops', label: 'Auto-hops / request (default 60, max 60, 180s deadline)' },
     { key: 'proactiveTurns', label: 'Proactive turns' },
     { key: 'proactiveMinutes', label: 'Proactive minutes' },
     { key: 'minRotateSeconds', label: 'Min rotate interval (s)' },
@@ -169,9 +198,9 @@
   </div>
   <p class="font-body text-xs text-text-muted max-w-2xl leading-relaxed">
     Zero-config: Zen/Kilo egress rotates automatically on quota 429 until 200 — reset-account
-    automatic (new registration, first egress accepted), quota-/64 per-IP cooldown (Zen UTC-day, Kilo hourly, exact upstream reset),
-    shortest-countdown reuse, bench/keypool fallback only. No endpoint or tuning needed.
-    Fail-closed: warp on + tunnel down never falls back to direct.
+    automatic (new registration, first egress accepted), quota-/64 per-egress cooldown (Zen UTC-day,
+    Kilo hourly, exact upstream reset), shortest-countdown reuse, bench/keypool fallback only. No
+    endpoint or tuning needed. Fail-closed: warp on + tunnel down never falls back to direct.
   </p>
 
   {#if error}
@@ -198,6 +227,14 @@
   {/if}
   {#if status?.lastError}
     <p class="text-xs text-red-500">Last warp error: {status.lastError}</p>
+  {/if}
+  {#if warpReactiveWarning(enabledIntent ?? status?.enabled ?? false, options)}
+    <p
+      class="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-600 dark:text-amber-400"
+      role="alert"
+    >
+      {warpReactiveWarning(enabledIntent ?? status?.enabled ?? false, options)}
+    </p>
   {/if}
 
   {#if options}
@@ -238,7 +275,7 @@
             <button
               type="button"
               disabled={!!busy}
-              onclick={() => apply(false, 'disable')}
+              onclick={() => apply(false)}
               class="px-3 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 text-text-main text-xs font-bold border border-border cursor-pointer disabled:opacity-50"
             >
               Disable
@@ -255,7 +292,7 @@
             <button
               type="button"
               disabled={!!busy}
-              onclick={() => apply(true, 'enable')}
+              onclick={() => apply(true)}
               class="px-3 py-1.5 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
             >
               Enable automatic warp
@@ -281,7 +318,36 @@
             '-'}{status?.bestRegionSource ? `, ${status.bestRegionSource}` : ''})
         </p>
         <p class="text-[11px] text-text-muted">{quotaWindowLabel(status, 'zen', nowSeconds)}</p>
+        {#each zenModelRows as row (row.model)}
+          <p class="font-code text-[11px] text-text-muted">
+            zen {row.model} · {row.burntCount} burnt · resets in
+            {burntCountdown(row.nextResetUnix, nowSeconds)}
+          </p>
+        {/each}
         <p class="text-[11px] text-text-muted">{quotaWindowLabel(status, 'kilo', nowSeconds)}</p>
+        {#each kiloModelRows as row (row.model)}
+          <p class="font-code text-[11px] text-text-muted">
+            kilo {row.model} · {row.burntCount} burnt · resets in
+            {burntCountdown(row.nextResetUnix, nowSeconds)}
+          </p>
+        {/each}
+        {#if inventoryRows.length > 0}
+          <div class="text-[11px] text-text-muted">
+            <p class="font-bold text-text-main">
+              Quota-unit inventory{inventoryTotal > inventoryRows.length
+                ? ` · showing ${inventoryRows.length}/${inventoryTotal}${inventoryTotal >= 256 ? ' (server-capped)' : ''}`
+                : ''}
+            </p>
+            {#each inventoryRows as row (row.key)}
+              <p class="font-code">
+                {row.provider} {row.model} · {row.key} · {row.state} · served
+                {row.servedRequests}{row.resetUnix > nowSeconds
+                  ? ` · resets in ${burntCountdown(row.resetUnix, nowSeconds)}`
+                  : ''}
+              </p>
+            {/each}
+          </div>
+        {/if}
         {#if queueRows.length > 0}
           <div class="text-[11px] text-text-muted">
             <p class="font-bold text-text-main">
@@ -291,8 +357,14 @@
             </p>
             {#each queueRows as entry (entry.rank)}
               <p class="font-code">
-                #{entry.rank} {entry.provider ? `${entry.provider} ` : ''}{entry.kind}
-                {entry.value} · reusable in {burntCountdown(entry.expiresUnix, nowSeconds)}
+                #{entry.rank} {entry.provider ? `${entry.provider} ` : ''}{entry.model
+                  ? `${entry.model} `
+                  : ''}{entry.kind} {entry.value} · {entry.state} · reusable in
+                {burntCountdown(entry.expiresUnix, nowSeconds)} ({entry.exact
+                  ? 'exact reset'
+                  : 'nominal window'}{entry.reason ? `, ${entry.reason}` : ''}{entry.servedRequests
+                  ? `, served ${entry.servedRequests}`
+                  : ''})
               </p>
             {/each}
           </div>
@@ -317,8 +389,7 @@
           <span class="font-semibold text-text-main">{status?.counters.burntEgresses ?? 0}</span>
         </p>
         <p class="text-[11px] text-text-muted">
-          Lanes {options.lanes.join(', ')} · transport {options.transport} · stored egress IPs
-          hidden
+          Lanes {options.lanes.join(', ')} · transport {options.transport} · egress IPs masked
         </p>
         {#if status?.bench?.length}
           <div class="text-[11px] text-text-muted">
@@ -475,14 +546,9 @@
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={!!busy}
-            onclick={() => apply(status?.enabled ?? false, 'save')}
-            class="px-3.5 py-2 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-          >
-            {busy === 'save' ? 'Saving…' : 'Save warp options'}
-          </button>
+          <span class="text-[11px] font-semibold text-text-muted">
+            Warp options save with Save System State at the top of this page — one save.
+          </span>
           {#if status?.enabled}
             <button
               type="button"

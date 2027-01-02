@@ -73,10 +73,9 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
             // connection is active, before first sync;
             // a synced list replaces them wholesale.
             if *enabled
-                && lane.synced_at_ms.is_none()
                 && node_models.is_empty()
                 && let Some(row) = crate::providers::builtin::row_for_node(node)
-                && !row.static_models.is_empty()
+                && row.has_static_models()
             {
                 node_models = crate::providers::builtin::static_model_defs(row);
             }
@@ -171,6 +170,7 @@ pub(crate) fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
         publish_tencent_synced(state, &store, &mut models);
         publish_agentastic_synced(state, &mut models);
         publish_qoder_synced(state, &store, &mut models);
+        publish_buddy_synced(state, &store, &mut models);
     }
     models
 }
@@ -227,7 +227,7 @@ fn publish_agentastic_synced(state: &AppState, models: &mut Vec<ModelDef>) {
 }
 
 /// Qoder sites publish their synced `COSY` catalogue only
-/// (no static server list; inference lane still pending),
+/// (no static server list),
 /// `qd/`/`qdcn/`/`qdteam/` prefixes. Without this the sync
 /// cache was never published and Sync Models changed
 /// nothing anywhere.
@@ -246,6 +246,38 @@ fn publish_qoder_synced(
         }
         let alias = crate::qoder::prefix(provider);
         models.extend(synced.models.into_iter().map(|mut model| {
+            let bare = model
+                .id
+                .strip_prefix(&format!("{alias}/"))
+                .unwrap_or(&model.id)
+                .to_string();
+            model.id = format!("{alias}/{bare}");
+            model.source = provider.into();
+            model
+        }));
+    }
+}
+
+/// `WorkBuddy` publishes `wb/` from its synced
+/// per-account `/v3/config` roster only (no static
+/// list; nothing before first sync).
+fn publish_buddy_synced(
+    state: &AppState,
+    store: &crate::sync::models::Store,
+    models: &mut Vec<ModelDef>,
+) {
+    for provider in crate::buddy::PROVIDERS {
+        if !crate::buddy::has_active(state, provider) {
+            continue;
+        }
+        let synced = store.lane(provider);
+        let lane_models = if synced.synced_at_ms.is_some() {
+            synced.models
+        } else {
+            Vec::new()
+        };
+        let alias = crate::buddy::prefix(provider);
+        models.extend(lane_models.into_iter().map(|mut model| {
             let bare = model
                 .id
                 .strip_prefix(&format!("{alias}/"))

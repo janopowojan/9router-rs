@@ -36,6 +36,8 @@ fn identity_file_round_trip() {
         supersedes: "ses_old".to_string(),
         egress_epoch: Some(42),
         rotation_count: 7,
+        burned_set: vec![("ses_old".to_string(), 1_798_761_600_000)],
+        variant: Some(2),
     };
     let text = identity.to_file_json();
     assert_eq!(Identity::from_file_json(&text), Some(identity));
@@ -60,6 +62,8 @@ fn headers_burned_passthrough_discarded() {
         supersedes: "ses_burned".to_string(),
         egress_epoch: None,
         rotation_count: 1,
+        burned_set: Vec::new(),
+        variant: None,
     });
     store.last_check_ms = 1_000_000;
     store.burned = "ses_burned".to_string();
@@ -73,12 +77,12 @@ fn headers_burned_passthrough_discarded() {
         "X-Opencode-Project".to_string(),
         vec!["proj_burned".to_string()],
     );
-    let headers = store
-        .opencode_headers(Some(&caller), false, 1_001_000)
-        .expect("headers");
+    let headers = store.opencode_headers(Some(&caller), false, 1_001_000);
     assert_eq!(headers["x-opencode-session"], "ses_rot");
     assert_eq!(headers["x-opencode-project"], "proj_rot");
-    assert_eq!(headers["User-Agent"], "opencode/latest/2.6.4/cli");
+    // Epoch-only variant hash (count dropped): ses_rot@epoch0
+    // derives variant 0, UA pool index 0.
+    assert_eq!(headers["User-Agent"], "opencode/latest/2.1.3/cli");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -146,9 +150,7 @@ fn manual_rotation_burns_caller_session() {
         "x-opencode-project".to_string(),
         vec!["proj_caller".to_string()],
     );
-    let headers = store
-        .opencode_headers(Some(&caller), false, 3_000_100)
-        .expect("headers");
+    let headers = store.opencode_headers(Some(&caller), false, 3_000_100);
     assert_eq!(headers["x-opencode-session"], minted.session);
     assert_eq!(headers["x-opencode-project"], minted.project);
     assert_eq!(headers["x-opencode-parent-session-id"], minted.parent);
@@ -174,17 +176,141 @@ fn rotation_count_survives_restart_for_ua_and_variant() {
     assert!(store.bind_egress_epoch(300, 4_000_000, None));
     assert!(store.bind_egress_epoch(301, 4_000_100, None));
     assert_eq!(store.rotation_count, 2);
-    assert_eq!(store.fingerprint_variant(), 2);
+    let variant_before = store.fingerprint_variant();
 
     let mut restarted = ZenIdentityStore::new(dir.clone());
     restarted.ua_env = String::new();
     restarted.rotation_env = String::new();
     restarted.random = RandomSource::Deterministic(37);
-    let headers = restarted
-        .opencode_headers(None, false, 4_000_200)
-        .expect("headers");
+    let headers = restarted.opencode_headers(None, false, 4_000_200);
     assert_eq!(restarted.rotation_count, 2);
-    assert_eq!(restarted.fingerprint_variant(), 2);
-    assert_eq!(headers["User-Agent"], "opencode/local/2.6.4/cli");
+    // Variant is identity-bound: same identity file after
+    // restart reproduces it (not a count slot reset).
+    assert_eq!(restarted.fingerprint_variant(), variant_before);
+    // UA derives from the persisted variant (one profile).
+    assert_eq!(
+        headers["User-Agent"],
+        zen_ua_for_variant(variant_before, "")
+    );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn burned_set_remembers_parallel_burns() {
+    // DeepSeek audit P0: two parallel conversations burn
+    // different sessions; the first must not be forgotten
+    // when the second burn lands.
+    let dir = std::env::temp_dir().join(format!("zenid-burned-set-{}", std::process::id()));
+    let mut store = ZenIdentityStore::new(dir.clone());
+    store.mark_burned("ses_first", 1_000);
+    store.mark_burned("ses_second", 2_000);
+    assert!(store.is_burned("ses_first", 3_000));
+    assert!(store.is_burned("ses_second", 3_000));
+    assert!(!store.is_burned("ses_other", 3_000));
+    // TTL: a day-old burn expires.
+    assert!(!store.is_burned("ses_first", 1_000 + 24 * 60 * 60 * 1_000 + 1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn identity_pool_health_cooldown_inflight() {
+    let mut pool = IdentityPool::new(2);
+    let a = pool.insert(Identity::default()).unwrap();
+    let b = pool.insert(Identity::default()).unwrap();
+    assert_eq!(pool.checkout(0), Some(a));
+    // a busy, b idle wins next.
+    assert_eq!(pool.checkout(0), Some(b));
+    pool.checkin(a, false, 0);
+    pool.checkin(b, true, 0);
+    // a cooling + unhealthy, b healthy idle.
+    assert_eq!(pool.checkout(1_000), Some(b));
+    pool.checkin(b, true, 1_000);
+    // After cooldown a is eligible again but b healthier.
+    assert_eq!(pool.checkout(61_000), Some(b));
+}
+
+#[test]
+fn variant_epoch_only_count_does_not_churn() {
+    let dir = std::env::temp_dir().join(format!("zenid-variant-{}", std::process::id()));
+    let mut store = ZenIdentityStore::new(dir.clone());
+    store.random = RandomSource::Deterministic(41);
+    assert!(store.bind_egress_epoch(400, 5_000_000, None));
+    let variant = store.fingerprint_variant();
+    store.rotation_count += 7;
+    assert_eq!(store.fingerprint_variant(), variant);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn root_affinity_harness_stable_across_rotation() {
+    // A/B harness: same root, quota session rotates;
+    // affinity must stay root, session must change.
+    // Live gate-key proof still device-owed.
+    let dir = std::env::temp_dir().join(format!("zenid-root-{}", std::process::id()));
+    let mut store = ZenIdentityStore::new(dir.clone());
+    store.random = RandomSource::Deterministic(43);
+    assert!(store.bind_egress_epoch(500, 6_000_000, None));
+    let mut prev = BTreeMap::new();
+    prev.insert(
+        "x-session-affinity".to_string(),
+        vec!["ses_root".to_string()],
+    );
+    prev.insert(
+        "x-opencode-session".to_string(),
+        vec![store.load(6_000_000).session],
+    );
+    let (headers, _, _) = store
+        .rotate_for_egress(&prev, 501, 6_000_100)
+        .expect("rotate");
+    assert_eq!(headers["x-session-affinity"][0], "ses_root");
+    assert_eq!(headers["x-session-id"][0], "ses_root");
+    assert_ne!(
+        headers["x-opencode-session"][0],
+        prev["x-opencode-session"][0]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn identity_pool_root_affinity_stable() {
+    let mut pool = IdentityPool::new(2);
+    let a = pool.insert(Identity::default()).unwrap();
+    let _b = pool.insert(Identity::default()).unwrap();
+    assert_eq!(pool.checkout_root("root-1", 0), Some(a));
+    pool.checkin(a, true, 0);
+    // Same conversation root reuses its identity even
+    // though another idle entry exists; other root differs.
+    assert_eq!(pool.checkout_root("root-1", 1), Some(a));
+    pool.checkin(a, true, 1);
+    assert_ne!(pool.checkout_root("root-2", 2), Some(a));
+}
+
+#[test]
+fn identity_pool_mints_up_to_cap_on_new_root() {
+    let mut pool = IdentityPool::new(2);
+    let n = std::cell::Cell::new(0);
+    let mut mint = || {
+        n.set(n.get() + 1);
+        Identity {
+            session: format!("ses_{}", n.get()),
+            ..Default::default()
+        }
+    };
+    let a = pool.checkout_root_minting("root-1", 0, &mut mint).unwrap();
+    pool.checkin(a, true, 0);
+    let b = pool.checkout_root_minting("root-2", 1, &mut mint).unwrap();
+    pool.checkin(b, true, 1);
+    assert_ne!(a, b);
+    assert_eq!(pool.entries.len(), 2);
+    assert_ne!(
+        pool.entries[a].identity.session,
+        pool.entries[b].identity.session
+    );
+    // At cap: third root shares, no mint.
+    let c = pool.checkout_root_minting("root-3", 2, &mut mint).unwrap();
+    assert_eq!(pool.entries.len(), 2);
+    assert_eq!(n.get(), 2);
+    pool.checkin(c, true, 2);
+    // Same root stable.
+    assert_eq!(pool.checkout_root_minting("root-1", 3, &mut mint), Some(a));
 }

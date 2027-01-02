@@ -10,8 +10,7 @@
     type Settings,
   } from '../../api/client'
   import { emailPrivacy, formatEmailLabel } from '../../shared/lib/privacy'
-  import { isConnectionError } from './types'
-  import { isBannedConnection } from '../../shared/lib/ban'
+  import { partitionConnections, type ConnectionTab } from './types'
   import {
     canProbeRow,
     probeOutcomeFrom,
@@ -95,30 +94,17 @@
   let leaseError = $state('')
 
   // Connection tab partition: every connection appears in exactly one tab.
-  let connTab = $state<'active' | 'error' | 'banned'>('active')
-  let bannedConnections = $derived(providerConnections.filter(isBannedConnection))
-  let errorConnections = $derived(
-    providerConnections.filter((c) => !isBannedConnection(c) && isConnectionError(c))
-  )
-  let activeConnections = $derived(
-    providerConnections.filter((c) => !isBannedConnection(c) && !isConnectionError(c))
-  )
-  let tabConnections = $derived(
-    connTab === 'banned'
-      ? bannedConnections
-      : connTab === 'error'
-        ? errorConnections
-        : activeConnections
-  )
+  let connTab = $state<ConnectionTab>('active')
+  let parts = $derived(partitionConnections(providerConnections))
+  let tabConnections = $derived(parts[connTab])
   let tabCounts = $derived({
-    active: activeConnections.length,
-    error: errorConnections.length,
-    banned: bannedConnections.length,
+    active: parts.active.length,
+    disabled: parts.disabled.length,
+    error: parts.error.length,
+    banned: parts.banned.length,
   })
   function tabMatches(c: ProviderConnection): boolean {
-    if (connTab === 'banned') return isBannedConnection(c)
-    if (connTab === 'error') return !isBannedConnection(c) && isConnectionError(c)
-    return !isBannedConnection(c) && !isConnectionError(c)
+    return parts[connTab].some((row) => row.id === c.id)
   }
 
   // Quota & Cooldown tracking state
@@ -184,6 +170,7 @@
         if (!live.has(id)) delete connectionQuotas[id]
       }
       for (const c of conns) {
+        if (c.isActive === 0) continue
         api
           .getConnectionUsage(c.id)
           .then((usage) => {
@@ -291,13 +278,14 @@
   // One-by-One Health Test (upstream handleRunOneByOneTest): sequential probes
   // with a pause between them, a live summary, and a cooperative stop.
   async function runOneByOneTest() {
-    if (isTestingOneByOne || providerConnections.length === 0) return
+    const sweep = providerConnections.filter((c) => c.isActive !== 0)
+    if (isTestingOneByOne || sweep.length === 0) return
 
     const queued: Record<
       string,
       { state: 'queued' | 'testing' | 'success' | 'failed'; error?: string | null }
     > = {}
-    for (const c of providerConnections) {
+    for (const c of sweep) {
       queued[c.id] = { state: 'queued', error: null }
     }
 
@@ -306,7 +294,7 @@
     oneByOneCurrentId = null
     oneByOneStatuses = queued
     oneByOneSummary = {
-      total: providerConnections.length,
+      total: sweep.length,
       completed: 0,
       passed: 0,
       failed: 0,
@@ -318,10 +306,10 @@
     let failed = 0
 
     try {
-      for (let index = 0; index < providerConnections.length; index += 1) {
+      for (let index = 0; index < sweep.length; index += 1) {
         if (isStopTesting) {
           oneByOneSummary = {
-            total: providerConnections.length,
+            total: sweep.length,
             completed: index,
             passed,
             failed,
@@ -330,7 +318,7 @@
           break
         }
 
-        const conn = providerConnections[index]
+        const conn = sweep[index]
         oneByOneCurrentId = conn.id
         oneByOneStatuses = { ...oneByOneStatuses, [conn.id]: testingStatus() }
 
@@ -348,14 +336,14 @@
         }
 
         oneByOneSummary = {
-          total: providerConnections.length,
+          total: sweep.length,
           completed: index + 1,
           passed,
           failed,
           stopped: false,
         }
 
-        if (index < providerConnections.length - 1) {
+        if (index < sweep.length - 1) {
           await new Promise((r) => setTimeout(r, ONE_BY_ONE_DELAY_MS))
         }
       }
@@ -378,6 +366,7 @@
   // opening the edit modal. Reuses the one-by-one badge state so the row
   // shows the live testing/success/failed indicator for free.
   async function refreshOneConnection(conn: ProviderConnection) {
+    if (conn.isActive === 0) return
     if (!canProbeRow(isTestingOneByOne, oneByOneStatuses[conn.id])) return
     oneByOneStatuses = { ...oneByOneStatuses, [conn.id]: testingStatus() }
     try {
@@ -420,7 +409,11 @@
   // literal no-op — the pair became permanently un-reorderable through the UI.
   // The in-flight flag also stops a second click from firing a swap computed
   // from the same stale list (last-write-wins, so the list appeared frozen).
-  async function swapPriority(idx: number, delta: -1 | 1) {
+  // Reorder by connection id: the row index is tab-filtered,
+  // providerConnections is not — indexing one with the other
+  // swapped the wrong pair whenever a tab hid rows.
+  async function swapPriority(connId: string, delta: -1 | 1) {
+    const idx = providerConnections.findIndex((c) => c.id === connId)
     const conn = providerConnections[idx]
     if (!conn || reorderingConnId) return
     const target = providerConnections[idx + delta]
@@ -645,11 +638,11 @@
     <div
       class="relative z-50 flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1"
     >
-      {#each tabConnections as conn, idx (conn.id)}
+      {#each tabConnections as conn (conn.id)}
         {#if tabMatches(conn)}
           <ConnectionRow
             {conn}
-            {idx}
+            idx={providerConnections.findIndex((c) => c.id === conn.id)}
             totalConnections={providerConnections.length}
             {providerId}
             {isFreebuff}

@@ -487,9 +487,59 @@ fn parse_retry_after_header(header: &str) -> Option<i64> {
         }
         return None;
     }
-    // HTTP-date form needs a clock; the executor passes message/header
-    // seconds in practice. Named gap in the unit evidence.
-    None
+    // HTTP-date form: absolute reset instant; wait is
+    // date - now (system clock; stale date = no wait).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    parse_http_date_unix(header)
+        .filter(|reset| *reset > now)
+        .map(|reset| (reset - now) * 1000)
+}
+
+/// HTTP-date (RFC 7231 IMF-fixdate, plus obsolete
+/// RFC 850 / asctime shapes) to unix seconds.
+fn parse_http_date_unix(text: &str) -> Option<i64> {
+    let text = text.trim();
+    // IMF-fixdate: `Fri, 01 Jan 2027 00:00:00 GMT`
+    // RFC 850:     `Friday, 01-Jan-27 00:00:00 GMT`
+    // asctime:     `Fri Jan  1 00:00:00 2027`
+    let month_of = |name: &str| {
+        [
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ]
+        .iter()
+        .position(|m| *m == name.to_ascii_lowercase())
+        .map(|at| i64::try_from(at + 1).unwrap_or(0))
+    };
+    let (day, month, year, clock) = if let Some((_, rest)) = text.split_once(", ") {
+        let rest = rest.strip_suffix(" GMT").unwrap_or(rest);
+        let mut parts = rest.split_whitespace();
+        let date = parts.next()?;
+        if let Some((d, rest)) = date.split_once('-') {
+            let (m, y) = rest.split_once('-')?;
+            let year: i64 = y.parse().ok()?;
+            (
+                d.parse().ok()?,
+                month_of(m)?,
+                if year < 70 { year + 2000 } else { year + 1900 },
+                parts.next()?,
+            )
+        } else {
+            let month = month_of(parts.next()?)?;
+            let year: i64 = parts.next()?.parse().ok()?;
+            (date.parse().ok()?, month, year, parts.next()?)
+        }
+    } else {
+        let mut parts = text.split_whitespace();
+        let _weekday = parts.next()?;
+        let month = month_of(parts.next()?)?;
+        let day: i64 = parts.next()?.parse().ok()?;
+        let clock = parts.next()?;
+        (day, month, parts.next()?.parse().ok()?, clock)
+    };
+    // Reuse the RFC3339 civil-date math.
+    parse_rfc3339_unix(&format!("{year:04}-{month:02}-{day:02}T{clock}Z"))
 }
 
 fn retry_after_from_message(msg: &str) -> Option<i64> {
@@ -933,6 +983,75 @@ pub fn gate_shape_ok(transformed: &Value, responses_wire: bool) -> bool {
     names.iter().any(|n| n == "read") && names.iter().any(|n| n == "shell")
 }
 
+/// Structured provider error code/type from a 429 body
+/// (`error.code`, `error.type`, top-level `code`/`type`),
+/// lowercased. Substring body matching alone classified
+/// `FreeUsageLimitError` / `security_policy_error` as
+/// generic burns; the code field is the upstream's own
+/// taxonomy and wins over message wording.
+fn structured_error_code(resp_body: &[u8]) -> String {
+    let Ok(body) = Value::parse_bytes(resp_body) else {
+        return String::new();
+    };
+    for holder in [obj_get(&body, "error"), Some(&body)] {
+        let Some(holder) = holder else { continue };
+        for field in ["code", "type", "name"] {
+            if let Some(Value::String(text)) = obj_get(holder, field)
+                && !text.trim().is_empty()
+            {
+                return text.trim().to_ascii_lowercase();
+            }
+        }
+    }
+    String::new()
+}
+
+fn code_is_quota(code: &str) -> bool {
+    code.contains("freeusagelimit")
+        || code.contains("free_usage")
+        || code.contains("quota")
+        || code.contains("insufficient")
+}
+
+fn code_is_policy(code: &str) -> bool {
+    code.contains("security_policy") || code.contains("policy_error") || code.contains("forbidden")
+}
+
+/// Transient overload 429: structured code first,
+/// wording only when no code field present.
+#[must_use]
+pub fn transient_429(resp_body: &[u8]) -> bool {
+    let code = structured_error_code(resp_body);
+    if !code.is_empty() {
+        return code_is_transient(&code);
+    }
+    let body = String::from_utf8_lossy(resp_body).to_lowercase();
+    ["overload", "capacity", "temporarily", "try again"]
+        .iter()
+        .any(|word| body.contains(word))
+}
+
+fn code_is_transient(code: &str) -> bool {
+    code.contains("overload")
+        || code.contains("capacity")
+        || code.contains("service_unavailable")
+        || code.contains("temporarily")
+}
+
+/// Per-leg jitter entropy: body+rotation hashing made
+/// identical parallel 429 legs redial in lockstep.
+/// Mix a process counter + clock nanos so each leg
+/// draws its own wait inside the same bounds.
+fn jitter_entropy() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ nanos.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
 /// 429 rotation decision. Identity rotation on 429 is our kept
 /// improvement (Jayden 2026-12-23); this refines when it fires.
 /// Uniform Zen 429s are indistinguishable from quota, so the
@@ -963,6 +1082,10 @@ pub fn rotation_decision(
         return RotationDecision::NoRotate("x-should-retry-false");
     }
     let body = String::from_utf8_lossy(resp_body).to_lowercase();
+    let code = structured_error_code(resp_body);
+    if code_is_policy(&code) {
+        return RotationDecision::NoRotate("security-policy");
+    }
     let wait = retry_after_ms(
         resp_headers.get("retry-after").map_or("", String::as_str),
         resp_headers
@@ -970,7 +1093,7 @@ pub fn rotation_decision(
             .map_or("", String::as_str),
         &body,
     );
-    if body.contains("daily") || wait.is_some_and(|ms| ms > 3_600_000) {
+    if code_is_quota(&code) || body.contains("daily") || wait.is_some_and(|ms| ms > 3_600_000) {
         return RotationDecision::NoRotate("daily-limit");
     }
     let session_shaped = ["session", "identity", "fingerprint"]
@@ -982,7 +1105,22 @@ pub fn rotation_decision(
     match wait {
         Some(ms) if ms > 2_000 => RotationDecision::NoRotate("retry-after"),
         Some(ms) => RotationDecision::Rotate { wait_ms: ms },
-        None => RotationDecision::Rotate { wait_ms: 0 },
+        // Jittered backoff (DeepSeek audit): parallel legs
+        // hitting the same 429 must not redial in lockstep.
+        // Deterministic per body+rotation so tests pin it;
+        // 100..500ms, growing with rotations spent.
+        None => {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in resp_body {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash ^= u64::from(rotations).wrapping_mul(0x9e37_79b9);
+            hash ^= jitter_entropy();
+            let jitter = i64::try_from(hash % 400).unwrap_or(0);
+            RotationDecision::Rotate {
+                wait_ms: 100 + jitter + i64::from(rotations) * 100,
+            }
+        }
     }
 }
 
@@ -1020,10 +1158,25 @@ pub fn warp_429_decision(
     if !shape_ok {
         return Warp429Decision::Surface("shape-invalid");
     }
-    if resp_headers.get("x-should-retry").map(String::as_str) == Some("false") {
-        return Warp429Decision::Surface("x-should-retry-false");
-    }
     let body = String::from_utf8_lossy(resp_body).to_lowercase();
+    // Structured code wins over message wording:
+    // policy refusals surface (rotation cannot fix
+    // them), free-usage/quota codes burn, overload
+    // codes hop clean.
+    let code = structured_error_code(resp_body);
+    if code_is_policy(&code) {
+        return Warp429Decision::Surface("security-policy");
+    }
+    if code_is_quota(&code) {
+        return Warp429Decision::BurnHop;
+    }
+    // x-should-retry:false only surfaces non-quota 429s:
+    // quota burns+hops to a fresh egress regardless (the
+    // header refuses this egress, not rotation itself).
+    let no_retry = resp_headers.get("x-should-retry").map(String::as_str) == Some("false");
+    if code_is_transient(&code) {
+        return Warp429Decision::HopNoBurn("transient");
+    }
     // Hard quota markers first; generic "rate limit"
     // after the session check, because a session-shaped
     // body ("session rate limited") contains it too and
@@ -1034,6 +1187,7 @@ pub fn warp_429_decision(
         "limit reached",
         "free limit",
         "free tier",
+        "free usage",
         "exhausted",
     ]
     .iter()
@@ -1041,23 +1195,30 @@ pub fn warp_429_decision(
     if quota_shaped {
         return Warp429Decision::BurnHop;
     }
+    if no_retry {
+        return Warp429Decision::Surface("x-should-retry-false");
+    }
     if ["session", "identity", "fingerprint"]
         .iter()
         .any(|word| body.contains(word))
     {
         return Warp429Decision::HopNoBurn("session-shaped");
     }
-    if ["rate limit", "rate_limit", "too many requests"]
-        .iter()
-        .any(|word| body.contains(word))
-    {
-        return Warp429Decision::BurnHop;
-    }
+    // Transient overload wording before generic
+    // "rate limit": an overloaded inference service
+    // that also says "rate limited" is pacing, not a
+    // burnt /64 (pi-bansos triage ordering).
     if ["overload", "capacity", "temporarily", "try again"]
         .iter()
         .any(|word| body.contains(word))
     {
         return Warp429Decision::HopNoBurn("transient");
+    }
+    if ["rate limit", "rate_limit", "too many requests"]
+        .iter()
+        .any(|word| body.contains(word))
+    {
+        return Warp429Decision::BurnHop;
     }
     let wait = retry_after_ms(
         resp_headers.get("retry-after").map_or("", String::as_str),
@@ -1077,6 +1238,66 @@ pub fn warp_429_decision(
     // Unlabelled Zen/Kilo free-lane 429: quota-shaped
     // in practice (uniform gate response).
     Warp429Decision::BurnHop
+}
+
+/// 403 triage (pi-bansos): IP-flag wording hops egress
+/// clean; fingerprint/shape-gate and policy 403s
+/// surface (identity rotation is the executor's job,
+/// egress burn never). Unknown 403 surfaces: account/
+/// permission errors must not churn egresses.
+#[must_use]
+pub fn warp_403_decision(
+    _resp_headers: &BTreeMap<String, String>,
+    resp_body: &[u8],
+) -> Warp429Decision {
+    let code = structured_error_code(resp_body);
+    if code_is_policy(&code) {
+        return Warp429Decision::Surface("security-policy");
+    }
+    let body = String::from_utf8_lossy(resp_body).to_lowercase();
+    // Shape gate: identity/shape refusal, egress
+    // movement cannot fix it and must not burn.
+    if body.contains("only be used from within")
+        || body.contains("fingerprint")
+        || body.contains("shape")
+    {
+        return Warp429Decision::Surface("shape-gate");
+    }
+    if [
+        "ip blocked",
+        "ip flagged",
+        "ip address blocked",
+        "access denied from your ip",
+        "your ip",
+        "egress blocked",
+    ]
+    .iter()
+    .any(|word| body.contains(word))
+    {
+        return Warp429Decision::HopNoBurn("ip-flag");
+    }
+    Warp429Decision::Surface("forbidden")
+}
+
+/// Unified in-request rotation classification: keep
+/// rotating inside the same client request on every
+/// retryable upstream error — quota/transient 429,
+/// IP-flag 403, upstream 5xx (network/connect failures
+/// are classified by the caller, no response exists).
+/// Non-retryable 4xx and policy/shape refusals surface.
+#[must_use]
+pub fn warp_retry_decision(
+    status: u16,
+    shape_ok: bool,
+    resp_headers: &BTreeMap<String, String>,
+    resp_body: &[u8],
+) -> Warp429Decision {
+    match status {
+        429 => warp_429_decision(shape_ok, resp_headers, resp_body),
+        403 => warp_403_decision(resp_headers, resp_body),
+        500 | 502 | 503 | 504 => Warp429Decision::HopNoBurn("upstream-5xx"),
+        _ => Warp429Decision::Surface("non-retryable"),
+    }
 }
 
 /// One recorded Zen attempt: endpoint, plan and lane flags.
@@ -1388,10 +1609,12 @@ mod tests {
             RotationDecision::NoRotate("shape-invalid")
         );
         // Session-shaped: rotate once, then stop.
-        assert_eq!(
-            rotation_decision(true, 0, &none, b"session rate limited"),
-            RotationDecision::Rotate { wait_ms: 0 }
-        );
+        match rotation_decision(true, 0, &none, b"session rate limited") {
+            RotationDecision::Rotate { wait_ms } => {
+                assert!((100..500).contains(&wait_ms), "jitter {wait_ms}");
+            }
+            other @ RotationDecision::NoRotate(_) => panic!("expected rotate, got {other:?}"),
+        }
         assert_eq!(
             rotation_decision(true, 1, &none, b"session rate limited"),
             RotationDecision::NoRotate("session-shaped-once")
@@ -1461,10 +1684,13 @@ mod tests {
             warp_429_decision(false, &none, b"daily limit reached"),
             Warp429Decision::Surface("shape-invalid")
         );
+        // x-should-retry:false means "don't retry this
+        // egress/identity" — a quota 429 still burns+hops
+        // to a fresh egress inside the same client request.
         let no = BTreeMap::from([("x-should-retry".to_string(), "false".to_string())]);
         assert_eq!(
             warp_429_decision(true, &no, b"daily limit reached"),
-            Warp429Decision::Surface("x-should-retry-false")
+            Warp429Decision::BurnHop
         );
         // Long Retry-After = quota window; short = pacing.
         let long = BTreeMap::from([("retry-after".to_string(), "7200".to_string())]);
@@ -1480,6 +1706,55 @@ mod tests {
     }
 
     #[test]
+    fn warp_retry_decision_covers_retryable_classes() {
+        let none = BTreeMap::new();
+        // 429 quota with transient wording still hops.
+        assert_eq!(
+            warp_retry_decision(429, true, &none, b"free limit reached, try again later"),
+            Warp429Decision::BurnHop
+        );
+        // 403 IP-flag hops clean; policy/shape surfaces.
+        assert_eq!(
+            warp_retry_decision(403, true, &none, b"your ip is blocked"),
+            Warp429Decision::HopNoBurn("ip-flag")
+        );
+        assert!(matches!(
+            warp_retry_decision(403, true, &none, b"forbidden"),
+            Warp429Decision::Surface(_)
+        ));
+        // 5xx upstream errors rotate clean, keep retrying
+        // in-request; non-retryable 4xx surfaces.
+        for status in [500, 502, 503, 504] {
+            assert_eq!(
+                warp_retry_decision(status, true, &none, b"upstream error"),
+                Warp429Decision::HopNoBurn("upstream-5xx"),
+                "{status}"
+            );
+        }
+        for status in [400, 401, 404, 422] {
+            assert!(
+                matches!(
+                    warp_retry_decision(status, true, &none, b"bad request"),
+                    Warp429Decision::Surface(_)
+                ),
+                "{status}"
+            );
+        }
+        // Single client request: 429, 429, 200 = hop, hop, done.
+        let sequence = [429u16, 429, 200];
+        let hops = sequence
+            .iter()
+            .filter(|status| {
+                matches!(
+                    warp_retry_decision(**status, true, &none, b"daily limit reached"),
+                    Warp429Decision::BurnHop | Warp429Decision::HopNoBurn(_)
+                )
+            })
+            .count();
+        assert_eq!(hops, 2);
+    }
+
+    #[test]
     fn catalog_fetch_classification() {
         let listing = r#"{"data":[{"id":"big-pickle","type":"chat"}]}"#;
         let index = r#"{"opencode":{"models":{"big-pickle":{"cost":{"input":0,"output":0}}}}}"#;
@@ -1487,5 +1762,80 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert!(classify_catalog_fetch(500, listing, 200, index).is_none());
         assert!(classify_catalog_fetch(200, listing, 200, "not json").is_none());
+    }
+
+    #[test]
+    fn http_date_forms_parse() {
+        let want = super::parse_rfc3339_unix("2027-01-01T00:00:00Z").unwrap();
+        assert_eq!(
+            super::parse_http_date_unix("Fri, 01 Jan 2027 00:00:00 GMT"),
+            Some(want)
+        );
+        assert_eq!(
+            super::parse_http_date_unix("Friday, 01-Jan-27 00:00:00 GMT"),
+            Some(want)
+        );
+        assert_eq!(
+            super::parse_http_date_unix("Fri Jan  1 00:00:00 2027"),
+            Some(want)
+        );
+        assert_eq!(super::parse_http_date_unix("garbage"), None);
+    }
+
+    #[test]
+    fn structured_codes_and_403_triage() {
+        use std::collections::BTreeMap;
+        let h = BTreeMap::new();
+        assert_eq!(
+            super::warp_429_decision(true, &h, br#"{"error":{"code":"FreeUsageLimitError"}}"#),
+            super::Warp429Decision::BurnHop
+        );
+        assert!(matches!(
+            super::warp_429_decision(true, &h, br#"{"error":{"code":"security_policy_error"}}"#),
+            super::Warp429Decision::Surface(_)
+        ));
+        assert!(matches!(
+            super::warp_429_decision(true, &h, br#"{"error":{"code":"overloaded_error"}}"#),
+            super::Warp429Decision::HopNoBurn(_)
+        ));
+        assert!(matches!(
+            super::warp_403_decision(&h, b"access denied from your ip"),
+            super::Warp429Decision::HopNoBurn("ip-flag")
+        ));
+        assert!(matches!(
+            super::warp_403_decision(&h, b"forbidden"),
+            super::Warp429Decision::Surface(_)
+        ));
+        // Recorded-shape fixtures (AUDIT v3 P0):
+        // transient / quota / shape-gate bodies.
+        assert!(matches!(
+            super::warp_429_decision(true, &h, b"inference service overloaded, rate limited"),
+            super::Warp429Decision::HopNoBurn("transient")
+        ));
+        assert_eq!(
+            super::warp_429_decision(true, &h, br#"{"error":{"message":"Free usage exceeded"}}"#),
+            super::Warp429Decision::BurnHop
+        );
+        assert!(matches!(
+            super::warp_403_decision(&h, b"this model can only be used from within OpenCode"),
+            super::Warp429Decision::Surface("shape-gate")
+        ));
+        // Classifier matrix: structured code wins over
+        // wording; transient structured-first.
+        assert!(super::transient_429(
+            br#"{"error":{"code":"overloaded_error","message":"quota"}}"#
+        ));
+        assert!(!super::transient_429(
+            br#"{"error":{"code":"FreeUsageLimitError","message":"overloaded"}}"#
+        ));
+        assert!(super::transient_429(b"capacity, try again"));
+        assert_eq!(
+            super::warp_429_decision(true, &h, br#"{"error":{"code":"quota_exceeded"}}"#),
+            super::Warp429Decision::BurnHop
+        );
+        assert!(matches!(
+            super::warp_429_decision(true, &h, b"fingerprint mismatch, rate limit"),
+            super::Warp429Decision::HopNoBurn("session-shaped")
+        ));
     }
 }

@@ -6,6 +6,8 @@ import {
   clearBrokenWarpEndpoint,
   cooldownQueueRows,
   filterWarpLaneOptions,
+  quotaInventoryRows,
+  quotaModelRows,
   quotaWindowLabel,
   toggleWarpLane,
   warpHeadline,
@@ -77,7 +79,7 @@ describe('warp panel helpers', () => {
         enabled: true,
         running: true,
         active: {
-          egressIp: '104.28.1.2',
+          egressIp: 'egress#1a2b3c4d',
           country: 'US',
           colo: 'SEA',
           region: 'US (SEA)',
@@ -92,7 +94,7 @@ describe('warp panel helpers', () => {
           turns: 1,
         },
       })
-    ).toBe('104.28.1.2 · US (SEA) · h2-connect-ip · warp=on')
+    ).toBe('egress#1a2b3c4d · US (SEA) · h2-connect-ip · warp=on')
   })
 })
 
@@ -160,12 +162,12 @@ describe('bench/keypool automatic label', () => {
     const status = {
       benchReady: 3,
       keypoolReady: 8,
-      autoHops: { maxHops: 15, deadlineSeconds: 180, benchReady: 3, keypoolReady: 8 },
+      autoHops: { maxHops: 60, deadlineSeconds: 180, benchReady: 3, keypoolReady: 8 },
     } as unknown as WarpStatus
     expect(benchKeypoolLabel(status)).toBe(
-      'bench 3 ready · keypool 8 registrations · auto-hops up to 15 in 180s until 200'
+      'bench 3 ready · keypool 8 registrations · auto-hops up to 60 in 180s until 200'
     )
-    expect(benchKeypoolLabel(null)).toContain('auto-hops up to 15 in 180s')
+    expect(benchKeypoolLabel(null)).toContain('auto-hops up to 60 in 180s')
   })
 })
 
@@ -207,6 +209,18 @@ describe('per-provider quota windows', () => {
 describe('automatic warp panel', () => {
   it('states automatic mode and clears the broken endpoint override', () => {
     expect(automaticWarpState(null)).toContain('Automatic')
+    // Degraded lock-timeout snapshot: unknown, not
+    // idle/building/recovering guesses.
+    expect(
+      automaticWarpState({
+        enabled: true,
+        running: null,
+        building: null,
+        degraded: true,
+        active: null,
+        lastError: 'warp status unavailable: supervisor busy, live state unknown',
+      } as unknown as WarpStatus)
+    ).toContain('status unknown')
     expect(clearBrokenWarpEndpoint('162.159.198.2')).toBe('')
     expect(clearBrokenWarpEndpoint('162.159.198.2:443')).toBe('')
     expect(clearBrokenWarpEndpoint('162.159.197.1')).toBe('162.159.197.1')
@@ -240,5 +254,105 @@ describe('automatic warp panel', () => {
     const rows = cooldownQueueRows(status)
     expect(rows.map((row) => row.provider)).toEqual(['kilo', 'zen'])
     expect(rows[0].rank).toBe(1)
+  })
+})
+
+describe('per-model quota + inventory wiring', () => {
+  const status = {
+    quotaWindows: {
+      zen: {
+        provider: 'zen',
+        scope: 'per-ip-utc-day',
+        windowSeconds: 86_400,
+        burntCount: 3,
+        nextResetUnix: 10_000,
+        resetInSeconds: 9_000,
+        byModel: [
+          { model: 'big-pickle', burntCount: 2, nextResetUnix: 10_000, resetInSeconds: 9_000 },
+          { model: '', burntCount: 1, nextResetUnix: 9_000, resetInSeconds: 8_000 },
+          { model: 'stale', burntCount: 1, nextResetUnix: 500, resetInSeconds: 0 },
+        ],
+      },
+    },
+    quotaInventory: [
+      {
+        key: 'egress#aaaa',
+        provider: 'kilo',
+        model: 'prime',
+        servedRequests: 5,
+        state: 'available',
+        resetUnix: 0,
+        resetInSeconds: 0,
+      },
+      {
+        key: 'egress#bbbb',
+        provider: 'zen',
+        model: '',
+        servedRequests: 9,
+        state: 'parked',
+        resetUnix: 10_000,
+        resetInSeconds: 9_000,
+      },
+      {
+        key: 'egress#cccc',
+        provider: 'zen',
+        model: 'big-pickle',
+        servedRequests: 3,
+        state: 'cooling',
+        resetUnix: 8_000,
+        resetInSeconds: 7_000,
+      },
+    ],
+  } as unknown as WarpStatus
+  it('byModel rows live only, empty model labelled, soonest reset first', () => {
+    expect(quotaModelRows(status, 'zen', 1_000)).toEqual([
+      { model: 'all models', burntCount: 1, nextResetUnix: 9_000 },
+      { model: 'big-pickle', burntCount: 2, nextResetUnix: 10_000 },
+    ])
+    expect(quotaModelRows(status, 'kilo', 1_000)).toEqual([])
+    expect(quotaModelRows(null, 'zen', 1_000)).toEqual([])
+  })
+  it('inventory parked/cooling before available, bounded, labels healed', () => {
+    const rows = quotaInventoryRows(status, 2)
+    expect(rows.map((r) => r.key)).toEqual(['egress#bbbb', 'egress#cccc'])
+    expect(rows[0].model).toBe('all models')
+    expect(quotaInventoryRows(null)).toEqual([])
+  })
+})
+
+import { mergeSettingsSave, warpReactiveWarning } from './warp'
+
+describe('single settings save', () => {
+  it('warp payload wins over stale warp in settings form, one payload', () => {
+    const merged = mergeSettingsSave(
+      { requireApiKey: true, warp: { enabled: false, maxHops: 1 } },
+      { warp: { enabled: true, maxHops: 60 } }
+    )
+    expect(merged).toEqual({ requireApiKey: true, warp: { enabled: true, maxHops: 60 } })
+  })
+  it('enabling warp forces reactive on, proactive untouched, through single save', () => {
+    const payload = warpSettingsPayload(true, { ...options, reactive: false, proactive: false }, [
+      'zen',
+      'kilo',
+    ])
+    expect(payload.warp.enabled).toBe(true)
+    expect(payload.warp.reactive).toBe(true)
+    expect(payload.warp.proactive).toBe(false)
+    const merged = mergeSettingsSave({ warp: { enabled: false, reactive: false } }, payload)
+    expect((merged.warp as { reactive: boolean }).reactive).toBe(true)
+    // Disabled warp keeps the stored toggle as-is.
+    expect(warpSettingsPayload(false, { ...options, reactive: false }, ['zen']).warp.reactive).toBe(
+      false
+    )
+  })
+  it('warns when warp is on but reactive is off', () => {
+    expect(warpReactiveWarning(true, { ...options, reactive: false })).toContain('429')
+    expect(warpReactiveWarning(true, options)).toBeNull()
+    expect(warpReactiveWarning(false, { ...options, reactive: false })).toBeNull()
+  })
+  it('no warp edits: stale warp stripped so panel state is never clobbered', () => {
+    expect(mergeSettingsSave({ requireApiKey: false, warp: { enabled: true } }, null)).toEqual({
+      requireApiKey: false,
+    })
   })
 })

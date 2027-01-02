@@ -36,6 +36,9 @@
   }
 
   let { s }: Props = $props()
+  let enabledRows = $derived(s.filteredRows.filter((row) => !row.disabled))
+  let disabledRows = $derived(s.filteredRows.filter((row) => row.disabled))
+  let orderedRows = $derived([...enabledRows, ...disabledRows])
 </script>
 
 <div
@@ -61,8 +64,8 @@
       </div>
     </div>
     <p class="text-sm text-text-muted">
-      Models sync automatically from this endpoint's /models listing, like every other provider —
-      no manual import. Add an id by hand only when the endpoint has no /models listing.
+      Models sync automatically from this endpoint's /models listing, like every other provider — no
+      manual import. Add an id by hand only when the endpoint has no /models listing.
     </p>
     {#if syncMetaLine(s.providerId, s.syncMeta)}
       <p class="text-xs text-text-muted">{syncMetaLine(s.providerId, s.syncMeta)}</p>
@@ -224,7 +227,10 @@
     {/if}
     {#if s.compatibleRows.length > 0}
       <div class="flex flex-col gap-3">
-        {#each s.filteredRows as row (row.id)}
+        {#each orderedRows as row, rowIndex (row.id)}
+          {#if row.disabled && rowIndex === enabledRows.length}
+            <h3 class="mt-2 text-sm font-semibold">Disabled models ({disabledRows.length})</h3>
+          {/if}
           {const level = $derived(s.resolveThinkingSuffix(row.id))}
           {const fullModelId = $derived(
             `${s.displayAlias()}/${row.id}${level ? `(${level})` : ''}`
@@ -314,17 +320,17 @@
                     </div>
                   </div>
                 {/if}
-                  {#if capsLabel(row.caps)}
-                    <span
-                      class="inline-flex items-center text-[9px] font-medium px-1 py-px rounded bg-sidebar text-text-muted border border-border"
-                      title="Context window · max output tokens"
-                    >
-                      {capsLabel(row.caps)}
-                    </span>
-                  {/if}
-                  {#if effortLabel(row.caps)}
-                    <span class="text-[9px] text-text-muted/70">{effortLabel(row.caps)}</span>
-                  {/if}
+                {#if capsLabel(row.caps)}
+                  <span
+                    class="inline-flex items-center text-[9px] font-medium px-1 py-px rounded bg-sidebar text-text-muted border border-border"
+                    title="Context window · max output tokens"
+                  >
+                    {capsLabel(row.caps)}
+                  </span>
+                {/if}
+                {#if effortLabel(row.caps)}
+                  <span class="text-[9px] text-text-muted/70">{effortLabel(row.caps)}</span>
+                {/if}
                 {#if row.caps.jailbreak}
                   <div class="relative inline-flex group/tt">
                     <span
@@ -397,20 +403,19 @@
                     class="p-0.5 rounded text-text-muted transition-colors hover:text-primary cursor-pointer {row.disabled
                       ? 'text-amber-500'
                       : ''}"
-                    title={
-                      row.disabled
-                        ? 'Enable this model — it returns to /v1/models and the pickers'
-                        : 'Disable this model — it stops appearing in /v1/models and the pickers'
-                    }
+                    title={row.disabled ? 'Enable model' : 'Disable model'}
+                    aria-label={row.disabled ? 'Enable model' : 'Disable model'}
                   >
-                    <span class="material-symbols-outlined text-sm">
-                      {row.disabled ? 'visibility_off' : 'visibility'}
-                    </span>
+                    {#if row.disabled}
+                      <span class="px-1.5 py-0.5 text-xs font-medium">Re-enable</span>
+                    {:else}
+                      <span class="material-symbols-outlined text-sm">close</span>
+                    {/if}
                   </button>
                   <span
                     class="pointer-events-none absolute top-5 left-1/2 -translate-x-1/2 text-[10px] text-text-muted whitespace-nowrap opacity-0 group-hover/btn:opacity-100 transition-opacity"
                   >
-                    {row.disabled ? 'Disabled — enable' : 'Disable'}
+                    {row.disabled ? 'Enable model' : 'Disable model'}
                   </span>
                 </div>
               </div>
@@ -437,6 +442,11 @@
               {/if}
             </div>
             {#if row.source !== 'synced'}
+              <!-- Synced rows have no trash: the X disable
+                   already excludes them from /v1/models
+                   across resyncs; a delete button duplicated
+                   it under a false label. Manual rows keep
+                   real removal. -->
               <button
                 type="button"
                 onclick={() => handleDeleteCompatibleModel(s, row)}

@@ -131,6 +131,25 @@ fn oauth_device_entry(id: &str, name: &str, alias: &str, website: &str) -> Value
         "notice": {"signupUrl": website, "text": "RISK_NOTICE: routing through a third-party proxy may violate provider terms; connect only if you accept the risk. Device connect stores sealed tokens; inference lane pending."}})
 }
 
+/// `WorkBuddy` catalog entry (Go registry row): device
+/// `OAuth`-only with a per-account discovered catalogue.
+fn buddy_catalog_entry(
+    id: &str,
+    name: &str,
+    alias: &str,
+    website: &str,
+    color: &str,
+    auth_modes: &[&str],
+    notice: &str,
+) -> Value {
+    json!({"id": id, "name": name, "alias": alias, "modelPrefix": alias,
+        "category": "oauth", "color": color, "icon": "smart_toy",
+        "serviceKinds": ["llm"], "website": website,
+        "authType": "oauth-device", "authModes": auth_modes,
+        "signInMethods": ["device-code", "import-token"],
+        "notice": {"signupUrl": website, "text": notice}})
+}
+
 /// One built-in provider catalog entry, from the
 /// registry row. No `modelsFetcher`: the listings need
 /// the connection key (or, Ollama Local, the loopback
@@ -154,7 +173,8 @@ fn builtin_catalog_entry(row: crate::providers::builtin::Builtin) -> Value {
         "color": row.color,
         "icon": row.icon,
         "serviceKinds": ["llm"],
-        "authType": if row.keyless_local { "none" } else { "apikey" },
+        "authType": if row.keyless() { "none" } else { "apikey" },
+        "apiKeyOptional": row.optional_api_key,
         "apiKeyUrl": row.signup_url,
         "website": row.website,
         "notice": notice,
@@ -192,6 +212,15 @@ pub fn catalog_view() -> Value {
             "MiniMax Code (Global)",
             "mmg",
             "https://agent.minimax.io",
+        ),
+        buddy_catalog_entry(
+            "workbuddy",
+            "WorkBuddy",
+            "wb",
+            "https://www.workbuddy.ai",
+            "#1A73E8",
+            &["oauth"],
+            "Tencent WorkBuddy account sign-in (device flow). Streaming-only gateway; the model catalog is discovered from the account.",
         ),
         oauth_device_entry(
             "copilot",
@@ -276,14 +305,12 @@ pub fn parse_positive_int_query(value: &str, fallback: i64) -> i64 {
 
 /// Usage-supported provider order (`sortProviderConnections`
 /// groups by it; unlisted providers sort after, by name).
-const USAGE_SUPPORTED_PROVIDERS: [&str; 44] = [
+const USAGE_SUPPORTED_PROVIDERS: [&str; 42] = [
     "agentastic",
     "antigravity-cli",
     "claude",
     "clinepass",
     "cloudflare-ai",
-    "codebuddy-cn",
-    "codebuddy-intl",
     "codex",
     "commandcode",
     "commandcode-go",
@@ -358,7 +385,8 @@ const QUOTA_TRACKER_OAUTH_PROVIDERS: [&str; 13] = [
 /// fabricated balance).
 fn quota_eligible(provider: &str) -> bool {
     QUOTA_TRACKER_OAUTH_PROVIDERS.contains(&provider)
-        || crate::providers::builtin::builtin(provider).is_some_and(|row| row.category == "apikey")
+        || crate::providers::builtin::builtin(provider)
+            .is_some_and(|row| row.category == "apikey" || row.optional_api_key)
 }
 
 /// Heal legacy stored provider to canonical so

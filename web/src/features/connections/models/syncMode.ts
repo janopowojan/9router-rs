@@ -17,6 +17,10 @@ export const BUILTIN_SYNC_PROVIDERS = [
   'antigravity-cli',
   'antigravity',
   'cf',
+  // OVHcloud AI: anonymous listing is the free set,
+  // a keyed listing adds paid keyed-only models —
+  // both sync modes are real choices.
+  'ovh',
 ] as const
 
 // Providers whose rendered model list is the server-synced
@@ -79,6 +83,10 @@ export const BUILTIN_INTERNAL_NODE_PREFIXES = [
   'openai',
   'anthropic',
   'openrouter',
+  // OVHcloud AI materializes as openai-compatible-chat-ovh;
+  // free-section card is the only display, never a Custom
+  // Providers duplicate.
+  'ovh',
 ] as const
 
 export function isBuiltinInternalNode(node: { prefix?: string }): boolean {

@@ -41,6 +41,17 @@ pub fn zen_ua_for_count(count: i64, ua_env: &str) -> Result<String, String> {
         .ok_or_else(|| format!("runtime error: index out of range [{index}]"))
 }
 
+/// UA bound to a TLS fingerprint variant: one client
+/// profile, UA index = variant % pool len.
+#[must_use]
+pub fn zen_ua_for_variant(variant: i64, ua_env: &str) -> String {
+    if !ua_env.trim().is_empty() {
+        return open_code_ua(ua_env);
+    }
+    let index = variant.rem_euclid(i64::try_from(ZEN_UA_POOL.len()).unwrap_or(3));
+    ZEN_UA_POOL[usize::try_from(index).unwrap_or(0)].to_string()
+}
+
 /// Rotation kill switch: only `off` (trimmed, case-insensitive).
 #[must_use]
 pub fn zen_rotation_disabled(rotation_env: &str) -> bool {
@@ -118,6 +129,7 @@ pub fn canonical_header_key(key: &str) -> String {
 pub fn header_get<'a>(headers: &'a BTreeMap<String, Vec<String>>, name: &str) -> &'a str {
     headers
         .get(&canonical_header_key(name))
+        .or_else(|| headers.get(&name.to_lowercase()))
         .and_then(|values| values.first())
         .map_or("", String::as_str)
 }
@@ -136,4 +148,26 @@ pub fn lower_header_clone(prev: &BTreeMap<String, Vec<String>>) -> BTreeMap<Stri
         }
     }
     out
+}
+
+/// Mint a fresh session id from OS randomness
+/// (pool identities; never persisted as main identity).
+#[must_use]
+pub fn fresh_session_id(now: i64, counter: i64) -> String {
+    let mut random = [0u8; 14];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let _ = file.read_exact(&mut random);
+    }
+    if random.iter().all(|b| *b == 0) {
+        let seed = u64::try_from(now).unwrap_or(0)
+            ^ u64::try_from(counter)
+                .unwrap_or(0)
+                .wrapping_mul(0x9e37_79b9);
+        for (i, byte) in random.iter_mut().enumerate() {
+            *byte = u8::try_from((seed >> (i % 8 * 8)) & 0xff).unwrap_or(0)
+                ^ u8::try_from(i).unwrap_or(0).wrapping_mul(0x9e);
+        }
+    }
+    session_id_at(now, counter, &random)
 }

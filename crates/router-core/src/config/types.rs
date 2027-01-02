@@ -117,6 +117,12 @@ pub struct WarpConfig {
     /// still fail-closed). One-shot: CLI `warp rotate
     /// --fresh`, API `POST /api/warp/rotate?fresh=1`.
     pub force_registration: bool,
+    /// Kilo replay on Zen Warp-terminal 429:
+    /// None = automatic when model configured,
+    /// Some(false) = explicit never, Some(true) = on.
+    pub kilo_replay: Option<bool>,
+    /// Kilo model id for replay; empty = no replay.
+    pub kilo_replay_model: String,
 }
 
 /// Proactive/reactive rotation toggles.
@@ -146,10 +152,16 @@ impl WarpConfig {
         self.rotation.proactive
     }
 
-    /// Reactive 429 rotation toggle.
+    /// Reactive 429 rotation: invariant while Warp is
+    /// enabled — enabling Warp enables reactive hops
+    /// (device: enabled + stored reactive:false left
+    /// the hop budget inactive and zen 429 surfaced
+    /// direct). Proactive stays its own default-off
+    /// toggle. Stored false heals in `normalize_warp`;
+    /// this accessor heals in-memory/stale configs too.
     #[must_use]
     pub fn reactive(&self) -> bool {
-        self.rotation.reactive
+        self.enabled || self.rotation.reactive
     }
 
     /// Sample spare egress before swap.

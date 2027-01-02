@@ -357,6 +357,18 @@ pub struct Identity {
     pub machine_id: String,
 }
 
+/// Fresh task/machine ids for a Warp hop: both rotate
+/// with egress.
+#[must_use]
+pub fn fresh_machine_id() -> String {
+    kilo_uuid()
+}
+
+#[must_use]
+pub fn fresh_task_id() -> String {
+    kilo_uuid()
+}
+
 fn kilo_uuid() -> String {
     let mut bytes = [0u8; 16];
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {

@@ -45,7 +45,7 @@
   let requireLogin = $state(false)
   let defaultPassword = $state(false)
   let sessionTimeout = $state('24h')
-  let observabilityMode = $state<'full' | 'errors_only' | 'off'>('full')
+  let observabilityMode = $state<'full' | 'errors_warnings' | 'off'>('full')
   // Defaults match the backend retention defaults (30d / 1000):
   // a save landing before settings load must not silently raise
   // the stored cap to 5000 and stop the prune draining.
@@ -144,7 +144,7 @@
       defaultPassword = settings.defaultPassword === true
       if (
         settings.observabilityMode === 'full' ||
-        settings.observabilityMode === 'errors_only' ||
+        settings.observabilityMode === 'errors_warnings' ||
         settings.observabilityMode === 'off'
       ) {
         observabilityMode = settings.observabilityMode

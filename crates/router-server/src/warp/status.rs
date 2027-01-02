@@ -13,13 +13,42 @@ use std::sync::Arc;
 use router_core::config_store::WarpConfig;
 
 use super::Trace;
-use super::fresh::{effective_expiry, prune_burnt};
+use super::fresh::{effective_expiry, is_burnt_for, prune_burnt};
 use super::regions::{
-    colo_continent, colo_country, colo_region, colo_subregion, quota_provider, quota_scope_label,
-    quota_window_seconds,
+    colo_continent, colo_country, colo_region, colo_subregion, quota_provider, quota_scope,
+    quota_scope_label, quota_window_seconds,
 };
 use super::register;
 use super::supervisor::{Inner, Supervisor, load_persisted, now_unix};
+
+/// Lane-park thresholds: >=8 live burnt units for
+/// one model lane + rotation within 120s parks
+/// sibling churn (omp caption) instead of redialing.
+pub(crate) const LANE_PARK_MIN_BURNT: usize = 8;
+pub(crate) const LANE_PARK_RECENT_ROTATION_SECONDS: i64 = 120;
+
+/// Park decision: many burnt + recent rotation parks
+/// sibling churn, but never a clean active egress,
+/// and retry-after is when the park actually lifts
+/// (window remaining or soonest reset, whichever is
+/// sooner) — the old soonest-reset value told clients
+/// to wait up to an hour for a 120s park.
+fn lane_park_retry_after(
+    burnt_count: usize,
+    soonest_expiry: i64,
+    now: i64,
+    last_rotation_unix: i64,
+    active_clean: bool,
+) -> Option<i64> {
+    if active_clean || burnt_count < LANE_PARK_MIN_BURNT {
+        return None;
+    }
+    let park_remaining = LANE_PARK_RECENT_ROTATION_SECONDS - (now - last_rotation_unix);
+    if park_remaining <= 0 {
+        return None;
+    }
+    Some(park_remaining.min(soonest_expiry - now).clamp(1, 3_600))
+}
 
 impl Supervisor {
     /// Per-provider quota window for quota tracker:
@@ -30,48 +59,95 @@ impl Supervisor {
         quota_window_value(&inner.persisted, lane, burnt_minutes, now_unix())
     }
 
+    /// Model-lane park check: many live burnt units
+    /// for this lane + a rotation just failed to find
+    /// clean egress => repeated sibling requests (omp
+    /// subagents on a Kilo model while the main session
+    /// runs another provider) churn rotations/burns
+    /// every few seconds. Park briefly with the
+    /// soonest reset instead of redialing.
+    pub async fn lane_parked(&self, lane: &str) -> Option<i64> {
+        let inner = self.inner.lock().await;
+        let now = now_unix();
+        // lane is `kilo:<model>`; keys are
+        // `provider:kilo:model:<sanitized-model>:...`
+        // (quota_scope lowercases/sanitizes — the raw
+        // model id never matched those keys).
+        let provider = quota_provider(lane);
+        let model = quota_scope(lane)?;
+        let prefix = format!("provider:{provider}:model:{model}:");
+        let mut count = 0usize;
+        let mut soonest = i64::MAX;
+        for (key, expiry) in &inner.persisted.burnt {
+            let expiry = effective_expiry(&inner.persisted, key, *expiry);
+            if key.starts_with(&prefix) && expiry > now {
+                count += 1;
+                soonest = soonest.min(expiry);
+            }
+        }
+        // A clean active egress (fresh rotation landed
+        // after the burns) is never parked: dialing it
+        // is the whole point of rotating. Parking it
+        // made Kilo stuck-429 while a usable egress sat
+        // active.
+        let active_clean = inner.active.as_ref().is_some_and(|active| {
+            !active.trace.ip.is_empty()
+                && !is_burnt_for(&inner.persisted, &active.trace.ip, lane, now)
+        });
+        lane_park_retry_after(
+            count,
+            soonest,
+            now,
+            inner.persisted.last_rotation_unix,
+            active_clean,
+        )
+    }
+
     /// Rich status view (no secrets): config options, live
     /// egress IP/country/colo/transport/endpoint/latency,
     /// spares, counters, burnt count, cooldown.
     pub async fn status(self: &Arc<Self>, config: &WarpConfig) -> serde_json::Value {
-        // Enabled warp must be running in THIS process:
-        // a CLI enable builds its generation in the CLI
-        // process, which dies on exit, so the server
-        // supervisor builds its own on first status/
-        // request instead of reporting running=false
-        // with a usable pool on disk (device probe
-        // PASS11 FAIL5). Build failure stays honest:
-        // running=false + lastError, never fake success.
-        // Non-blocking (Harry device 2026-12-29): status
-        // must never wait on a tunnel dial — a reset
-        // endpoint (quinn sendmsg EIO) left Settings stuck
-        // on "checking warp status" with no settings UI.
-        // Kick ensure-active in the background (single
-        // flight via building_slots) and answer from
-        // cached/persisted state immediately; the panel
-        // polls and shows building/lastError honestly.
-        let building = {
-            let inner = self.inner.lock().await;
-            config.enabled && inner.active.is_none() && !inner.building_slots.contains(&usize::MAX)
+        self.status_probe(config, true).await
+    }
+
+    /// Read-only, always: status never triggers or
+    /// blocks on a generation build (device log:
+    /// "warp status ensure-active failed generation
+    /// build timed out fail-closed" — a status read
+    /// spawned the build it then reported on, and
+    /// Settings lagged behind it). Builds start on
+    /// request/rotate only; `probe` is accepted for
+    /// route compatibility and ignored. The inner
+    /// lock wait is bounded too: a wedged holder
+    /// answers from persisted state instead of
+    /// hanging the dashboard, marked `degraded` with
+    /// live `running`/`building` null (unknown).
+    pub async fn status_probe(
+        self: &Arc<Self>,
+        config: &WarpConfig,
+        _probe: bool,
+    ) -> serde_json::Value {
+        let Ok(mut inner) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), self.inner.lock()).await
+        else {
+            // Persisted snapshot only: live running/
+            // building are unknown behind the wedged
+            // lock, never guessed from `enabled` or the
+            // persisted emptiness. Nulls + `degraded`
+            // say so; the rest is last persisted state.
+            let mut value = Self::persisted_status(&self.data_dir, config);
+            value["degraded"] = serde_json::json!(true);
+            value["running"] = serde_json::Value::Null;
+            value["building"] = serde_json::Value::Null;
+            value["lastError"] =
+                serde_json::json!("warp status unavailable: supervisor busy, live state unknown");
+            value["rotating"] = serde_json::json!(self.rotation.try_lock().is_err());
+            return value;
         };
-        if building {
-            let supervisor = Arc::clone(self);
-            let config = config.clone();
-            tokio::spawn(async move {
-                if let Err(error) = supervisor
-                    .ensure_active_counted(&config, false, "", true)
-                    .await
-                {
-                    tracing::warn!(%error, "warp status ensure-active failed");
-                }
-            });
-        }
-        let mut inner = self.inner.lock().await;
         let mut value = status_value(config, &mut inner, &self.cooldown_path(), &self.warp_dir());
+        value["degraded"] = serde_json::json!(false);
         value["building"] = serde_json::json!(
-            config.enabled
-                && (building || inner.building_slots.contains(&usize::MAX))
-                && inner.active.is_none()
+            config.enabled && inner.building_slots.contains(&usize::MAX) && inner.active.is_none()
         );
         // Rotation builds no longer hold the inner
         // lock, so this status answered mid-rotation;
@@ -90,8 +166,12 @@ impl Supervisor {
             persisted: load_persisted(data_dir),
             last_used_unix: 0,
             building_slots: std::collections::HashSet::new(),
+            building_started_unix: std::collections::HashMap::new(),
+            building_tokens: std::collections::HashMap::new(),
+            next_building_token: 0,
             config_fingerprint: String::new(),
             last_error: String::new(),
+            next_persist_seq: 0,
         };
         let mut value = status_value(
             config,
@@ -100,6 +180,7 @@ impl Supervisor {
             &data_dir.join("warp"),
         );
         value["rotating"] = serde_json::json!(false);
+        value["degraded"] = serde_json::json!(false);
         value
     }
 }
@@ -169,7 +250,9 @@ pub(super) fn status_value(
         "keypool": keypool,
         "autoHops": {
             "maxHops": config.max_hops,
-            "deadlineSeconds": 180,
+            "deadlineSeconds": crate::forward::send::WARP_HOP_DEADLINE_SECONDS,
+            "laneParkMinBurnt": LANE_PARK_MIN_BURNT,
+            "laneParkRecentRotationSeconds": LANE_PARK_RECENT_ROTATION_SECONDS,
             "benchReady": inner.spares.len(),
             "keypoolReady": pool_ready,
         },
@@ -193,6 +276,9 @@ pub(super) fn status_value(
             "burntEgresses": burnt_live,
         },
         "lastRotationUnix": persisted.last_rotation_unix,
+        "lastRotationReason": persisted.last_rotation_reason,
+        "providerEgress": provider_egress(persisted, now),
+        "quotaInventory": quota_inventory(persisted, now),
         "registrationCooldownUntilUnix": register::cooldown_until(cooldown_path),
         "lastError": inner.last_error,
     })
@@ -271,6 +357,8 @@ pub(super) fn quota_window_value(
     let provider = quota_provider(lane);
     let mut burnt_count = 0usize;
     let mut next_reset = 0i64;
+    let mut by_model: std::collections::BTreeMap<String, (usize, i64)> =
+        std::collections::BTreeMap::new();
     for (key, raw_expiry) in &persisted.burnt {
         let expiry = &effective_expiry(persisted, key, *raw_expiry);
         if *expiry <= now {
@@ -287,12 +375,34 @@ pub(super) fn quota_window_value(
         if next_reset == 0 || *expiry < next_reset {
             next_reset = *expiry;
         }
+        let model = key
+            .split(":model:")
+            .nth(1)
+            .and_then(|rest| rest.split_once(':'))
+            .map_or("", |(model, _)| model)
+            .to_string();
+        let row = by_model.entry(model).or_insert((0, 0));
+        row.0 += 1;
+        if row.1 == 0 || *expiry < row.1 {
+            row.1 = *expiry;
+        }
     }
+    let by_model: Vec<serde_json::Value> = by_model
+        .into_iter()
+        .map(|(model, (count, reset))| {
+            serde_json::json!({
+                "model": model, "burntCount": count,
+                "nextResetUnix": reset,
+                "resetInSeconds": if reset > now { reset - now } else { 0 },
+            })
+        })
+        .collect();
     serde_json::json!({
         "provider": provider,
         "scope": quota_scope_label(&provider),
         "windowSeconds": quota_window_seconds(&provider, burnt_minutes),
         "burntCount": burnt_count,
+        "byModel": by_model,
         "nextResetUnix": next_reset,
         "resetInSeconds": if next_reset > now { next_reset - now } else { 0 },
     })
@@ -335,6 +445,17 @@ fn burnt_ledger(persisted: &super::supervisor::Persisted, now: i64) -> Vec<serde
                 Some((provider, bare)) => (provider, bare),
                 None => ("", key.as_str()),
             };
+            // Model scope (`model:<model>:quota64:…`)
+            // was dropped here, so every countdown row
+            // looked provider-wide (pi-bansos rows name
+            // the model whose quota burnt).
+            let (model, bare) = match bare
+                .strip_prefix("model:")
+                .and_then(|rest| rest.split_once(':'))
+            {
+                Some((model, bare)) => (model, bare),
+                None => ("", bare),
+            };
             let (kind, value) = if let Some(colo) = bare.strip_prefix("colo:") {
                 ("colo", colo)
             } else if let Some(country) = bare.strip_prefix("country:") {
@@ -352,10 +473,24 @@ fn burnt_ledger(persisted: &super::supervisor::Persisted, now: i64) -> Vec<serde
                 value
             };
             serde_json::json!({
-                "key": format!("{provider}:{kind}:{shown_value}:{expiry}"),
+                "key": format!("{provider}:{model}:{kind}:{shown_value}:{expiry}"),
                 "provider": provider,
+                "model": model,
                 "kind": kind,
                 "value": shown_value,
+                // Exact upstream reset vs nominal window
+                // fallback, and why it cooled: countdown
+                // honesty per entry, not a shared label.
+                "exact": persisted.burnt_exact.contains(key),
+                "reason": persisted.burnt_reason.get(key).map_or(
+                    if persisted.burnt_exact.contains(key) { "quota-429" } else { "quota-429-nominal" },
+                    String::as_str,
+                ),
+                "servedRequests": persisted.egress_served.get(key).copied().unwrap_or(0),
+                // Parked = exact upstream reset known;
+                // cooling = nominal window fallback.
+                "state": if persisted.burnt_exact.contains(key) { "parked" } else { "cooling" },
+                "resetSource": if persisted.burnt_exact.contains(key) { "upstream" } else { "nominal-window" },
                 "burntAtUnix": persisted.burnt_at.get(key).copied().unwrap_or(0),
                 "expiresUnix": expiry,
                 "expiresInSeconds": expiry - now,
@@ -364,10 +499,94 @@ fn burnt_ledger(persisted: &super::supervisor::Persisted, now: i64) -> Vec<serde
         .collect()
 }
 
+/// Per-provider egress state: burnt count, soonest
+/// reset, served requests aggregated from scoped keys
+/// (IPs never leave the ledger mask).
+fn provider_egress(persisted: &super::supervisor::Persisted, now: i64) -> Vec<serde_json::Value> {
+    let mut rows: std::collections::BTreeMap<String, (usize, i64, u64)> =
+        std::collections::BTreeMap::new();
+    for (key, expiry) in &persisted.burnt {
+        if *expiry <= now {
+            continue;
+        }
+        let provider = key
+            .strip_prefix("provider:")
+            .and_then(|rest| rest.split_once(':'))
+            .map_or("", |(provider, _)| provider);
+        if provider.is_empty() {
+            continue;
+        }
+        let row = rows.entry(provider.to_string()).or_insert((0, 0, 0));
+        row.0 += 1;
+        if row.1 == 0 || *expiry < row.1 {
+            row.1 = *expiry;
+        }
+    }
+    for (key, served) in &persisted.egress_served {
+        let provider = key
+            .strip_prefix("provider:")
+            .and_then(|rest| rest.split_once(':'))
+            .map_or("", |(provider, _)| provider);
+        if provider.is_empty() {
+            continue;
+        }
+        rows.entry(provider.to_string()).or_insert((0, 0, 0)).2 += served;
+    }
+    rows.into_iter()
+        .map(|(provider, (burnt, next_reset, served))| {
+            serde_json::json!({
+                "provider": provider,
+                "burntCount": burnt,
+                "nextResetUnix": next_reset,
+                "resetInSeconds": if next_reset > now { next_reset - now } else { 0 },
+                "servedRequests": served,
+            })
+        })
+        .collect()
+}
+
+/// Quota-unit inventory: every tracked unit with
+/// provider/model/served/burn state/reset, masked.
+fn quota_inventory(persisted: &super::supervisor::Persisted, now: i64) -> Vec<serde_json::Value> {
+    let mut keys: std::collections::BTreeSet<&String> = persisted.egress_served.keys().collect();
+    keys.extend(persisted.burnt.keys());
+    keys.into_iter()
+        .take(256)
+        .map(|key| {
+            let expiry = persisted
+                .burnt
+                .get(key)
+                .map(|raw| effective_expiry(persisted, key, *raw))
+                .filter(|expiry| *expiry > now)
+                .unwrap_or(0);
+            let provider = key
+                .strip_prefix("provider:")
+                .and_then(|rest| rest.split_once(':'))
+                .map_or("", |(provider, _)| provider);
+            let model = key
+                .split(":model:")
+                .nth(1)
+                .and_then(|rest| rest.split_once(':'))
+                .map_or("", |(model, _)| model);
+            serde_json::json!({
+                "key": super::fresh::masked_scoped_key(key),
+                "provider": provider, "model": model,
+                "servedRequests": persisted.egress_served.get(key).copied().unwrap_or(0),
+                "state": if expiry > now {
+                    if persisted.burnt_exact.contains(key) { "parked" } else { "cooling" }
+                } else { "available" },
+                "resetUnix": expiry,
+                "resetInSeconds": if expiry > now { expiry - now } else { 0 },
+            })
+        })
+        .collect()
+}
+
 fn active_value(inner: &Inner, now: i64) -> Option<serde_json::Value> {
     inner.active.as_ref().map(|generation| {
         serde_json::json!({
-            "egressIp": generation.trace.ip,
+            "egressIp": super::fresh::masked_egress_key(&generation.trace.ip),
+            "egressKey": super::fresh::masked_egress_key(&generation.trace.ip),
             "country": generation.trace.country,
             "colo": generation.trace.colo,
             "region": region(&generation.trace),
@@ -445,7 +664,13 @@ pub fn status_line(status: &serde_json::Value) -> String {
         } else {
             "off"
         },
-        status["running"].as_bool() == Some(true),
+        // Degraded (lock-timeout) snapshots carry
+        // running=null: print unknown, never a guess.
+        match status["running"].as_bool() {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        },
         if ip.is_empty() { "-" } else { ip },
         if region.is_empty() { "-" } else { region },
         if transport.is_empty() { "-" } else { transport },
@@ -460,11 +685,18 @@ pub fn status_line(status: &serde_json::Value) -> String {
             use std::fmt::Write as _;
             let _ = write!(
                 line,
-                "\nwarp burnt: {} {} {} expires in {}s",
+                "\nwarp burnt: {} {} {} {} expires in {}s ({}{})",
                 entry["provider"].as_str().unwrap_or(""),
+                entry["model"].as_str().unwrap_or(""),
                 entry["kind"].as_str().unwrap_or("egress"),
                 entry["value"].as_str().unwrap_or(""),
                 entry["expiresInSeconds"],
+                entry["reason"].as_str().unwrap_or("quota-429"),
+                if entry["exact"].as_bool() == Some(true) {
+                    ", exact reset"
+                } else {
+                    ", nominal window"
+                },
             );
         }
     }
@@ -472,191 +704,4 @@ pub fn status_line(status: &serde_json::Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::fresh::is_burnt_for;
-    use super::super::regions::{
-        colo_continent, colo_country, colo_region, quota_reset_unix, region_matches,
-    };
-    use super::super::supervisor::Inner;
-    use super::super::supervisor::{Persisted, Supervisor};
-    use super::{burnt_ledger, quota_window_value, status_line, status_value};
-    use router_core::config_store::normalize_warp;
-
-    #[test]
-    fn status_shape_no_secrets() {
-        let config = normalize_warp(None);
-        let status =
-            Supervisor::persisted_status(std::path::Path::new("/nonexistent-warp-test"), &config);
-        assert_eq!(status["enabled"], false);
-        assert_eq!(status["options"]["maxHops"], 15);
-        assert_eq!(status["options"]["transport"], "auto");
-        assert!(status["options"].get("countries").is_none());
-        assert!(status.get("currentCountry").is_none());
-        assert_eq!(status["quotaWindows"]["zen"]["windowSeconds"], 86_400);
-        assert_eq!(status["quotaWindows"]["kilo"]["windowSeconds"], 3_600);
-        assert_eq!(status["quotaWindows"]["kilo"]["scope"], "per-ip-hour");
-        assert_eq!(status["quotaWindows"]["zen"]["scope"], "per-ip-utc-day");
-        assert_eq!(status["quotaResetUnix"], 0);
-        assert_eq!(status["bestRegionSource"], "none");
-        assert_eq!(status["benchReady"], 0);
-        assert_eq!(status["keypoolReady"], 0);
-        assert_eq!(status["autoHops"]["maxHops"], 15);
-        assert_eq!(status["autoHops"]["deadlineSeconds"], 180);
-        let line = status_line(&status);
-        assert!(line.contains("warp:"), "{line}");
-        let text = status.to_string();
-        assert!(!text.contains("token"), "{text}");
-        assert!(!text.contains("private"), "{text}");
-    }
-
-    #[test]
-    fn region_classification() {
-        assert_eq!(colo_region("SIN"), "asia");
-        assert_eq!(colo_region("SYD"), "oceania");
-        assert_eq!(colo_region("FRA"), "europe");
-        assert_eq!(colo_region("IAD"), "north-america");
-        assert_eq!(colo_region("GRU"), "south-america");
-        assert!(region_matches("apac", "SIN"));
-        assert!(region_matches("apac", "SYD"));
-        assert!(!region_matches("apac", "IAD"));
-        assert!(region_matches("any", "IAD"));
-        assert!(!region_matches("europe", "SIN"));
-        assert!(region_matches("america", "GRU"));
-        assert!(region_matches("america", "IAD"));
-        assert!(region_matches("auto", "SIN"));
-        assert!(!region_matches("auto", "IAD"));
-        assert_eq!(colo_country("SIN"), "SG");
-        assert_eq!(colo_country("CGK"), "ID");
-        assert_eq!(colo_country("KUL"), "MY");
-        assert_eq!(colo_country("XXX"), "");
-        assert_eq!(quota_reset_unix(0), 86_400);
-        assert_eq!(quota_reset_unix(86_399), 86_400);
-        assert_eq!(colo_continent("SIN"), "apac");
-        assert_eq!(colo_continent("GRU"), "america");
-    }
-
-    #[test]
-    fn partial_pool_setup_usable_under_cooldown() {
-        // Device regression: registration 429 at pool
-        // 6/8 + persisted cooldown bricked enable/rotate
-        // all-or-nothing. Partial pool >= min viable must
-        // set up from registered slots, no API call.
-        let dir =
-            std::env::temp_dir().join(format!("warp-partial-pool-test-{}", std::process::id()));
-        let warp = dir.join("warp");
-        std::fs::create_dir_all(&warp).unwrap();
-        for index in 0..6 {
-            std::fs::write(warp.join(format!("pool-{index}.json")), b"{}").unwrap();
-        }
-        std::fs::write(warp.join("cooldown.json"), br#"{"untilUnix":9999999999}"#).unwrap();
-        let config = normalize_warp(None);
-        assert_eq!(config.pool_size, 8);
-        let supervisor = Supervisor::new(&dir);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let ready = runtime.block_on(supervisor.setup(&config)).unwrap();
-        assert_eq!(ready, 6);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn burnt_ledger_expiry() {
-        let mut persisted = Persisted::default();
-        persisted.burnt.insert("104.28.1.1".to_string(), 2_000);
-        assert!(is_burnt_for(&persisted, "104.28.1.1", "", 1_999));
-        assert!(!is_burnt_for(&persisted, "104.28.1.1", "", 2_000));
-        // Ledger view: kind/value/countdown, expired dropped.
-        persisted.burnt.insert("colo:SIN".to_string(), 3_000);
-        persisted.burnt_at.insert("colo:SIN".to_string(), 1_500);
-        let ledger = burnt_ledger(&persisted, 1_999);
-        assert_eq!(ledger.len(), 2);
-        assert_eq!(ledger[0]["kind"], "egress");
-        assert_eq!(ledger[0]["expiresInSeconds"], 1);
-        assert_eq!(ledger[1]["kind"], "colo");
-        assert_eq!(ledger[1]["value"], "SIN");
-        assert_eq!(ledger[1]["burntAtUnix"], 1_500);
-        assert!(!is_burnt_for(&persisted, "", "", 1_000));
-    }
-
-    #[test]
-    fn config_fingerprint_tracks_generation_shape() {
-        use super::super::fresh::config_fingerprint;
-        let base = normalize_warp(None);
-        assert_eq!(config_fingerprint(&base), config_fingerprint(&base.clone()));
-        let mut h3 = base.clone();
-        h3.transport = "h3".to_string();
-        assert_ne!(config_fingerprint(&base), config_fingerprint(&h3));
-        // Reactive/proactive toggles do not rebuild egress.
-        let mut toggled = base.clone();
-        toggled.rotation.reactive = false;
-        assert_eq!(config_fingerprint(&base), config_fingerprint(&toggled));
-    }
-
-    #[test]
-    fn status_disabled_does_not_build() {
-        let dir = std::env::temp_dir().join(format!("warp-status-off-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = normalize_warp(None);
-        assert!(!config.enabled);
-        let supervisor = Supervisor::new(&dir);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let status = runtime.block_on(supervisor.status(&config));
-        assert_eq!(status["running"], false);
-        assert_eq!(status["lastError"], "");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-    #[test]
-    fn provider_quota_windows_and_best_region_default() {
-        let config = normalize_warp(None);
-        let mut persisted = Persisted {
-            last_colo: "SIN".to_string(),
-            ..Persisted::default()
-        };
-        persisted
-            .burnt
-            .insert("provider:zen:104.28.1.1".to_string(), 20_000);
-        persisted
-            .burnt
-            .insert("provider:zen:colo:SIN".to_string(), 21_000);
-        // Zen burn does not block Kilo on same egress.
-        assert!(is_burnt_for(&persisted, "104.28.1.1", "zen", 10_000));
-        assert!(!is_burnt_for(&persisted, "104.28.1.1", "kilo", 10_000));
-        let zen = quota_window_value(&persisted, "opencode", 60, 10_000);
-        assert_eq!(zen["windowSeconds"], 86_400);
-        assert_eq!(zen["burntCount"], 2);
-        assert_eq!(zen["nextResetUnix"], 20_000);
-        assert_eq!(zen["resetInSeconds"], 10_000);
-        let kilo = quota_window_value(&persisted, "kilocode", 60, 10_000);
-        assert_eq!(kilo["windowSeconds"], 3_600);
-        assert_eq!(kilo["scope"], "per-ip-hour");
-        assert_eq!(kilo["burntCount"], 0);
-        assert_eq!(kilo["nextResetUnix"], 0);
-        // No endpoint probes: last sampled colo is the
-        // default best region, not "none probed".
-        let mut inner = Inner {
-            active: None,
-            spares: std::collections::VecDeque::new(),
-            persisted,
-            last_used_unix: 0,
-            building_slots: std::collections::HashSet::new(),
-            config_fingerprint: String::new(),
-            last_error: String::new(),
-        };
-        let status = status_value(
-            &config,
-            &mut inner,
-            std::path::Path::new("/nonexistent-warp-test/cooldown.json"),
-            std::path::Path::new("/nonexistent-warp-test"),
-        );
-        assert_eq!(status["bestColo"], "SIN");
-        assert_eq!(status["bestRegion"], "asia");
-        assert_eq!(status["bestRegionSource"], "last");
-        assert_eq!(status["bestRegionScore"], 30);
-        assert_eq!(status["quotaWindows"]["zen"]["windowSeconds"], 86_400);
-    }
-}
+mod tests;

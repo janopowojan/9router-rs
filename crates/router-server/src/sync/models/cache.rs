@@ -8,6 +8,17 @@ use serde_json::{Map, Value, json};
 use super::settings::{SyncSettings, is_node_id_key};
 
 /// On-disk cache shape (`provider-models.json`).
+/// Version 2: version-1 caches may carry a static 32,768
+/// output cap the listing parser invented for Adaption
+/// hosted ids (every custom model read "33k out"); they
+/// load with the attempt stamp cleared so every lane is
+/// due a prompt resync, last-good models still serving.
+/// Version 3: version-2 caches may carry whole-window
+/// ctx=out caps (listing context echoed as max output,
+/// every row "1M ctx · 1M out"); load heals output to
+/// unknown and likewise prompts a resync.
+const CACHE_VERSION: u32 = 3;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct CacheFile {
@@ -85,7 +96,12 @@ impl Store {
             tracing::warn!("provider-models.json unreadable; starting from static fallback");
             return store;
         };
+        let stale_schema = cache.version < CACHE_VERSION;
         for (lane, mut cached) in cache.providers {
+            if stale_schema {
+                cached.last_attempt_ms = None;
+                cached.consecutive_failures = 0;
+            }
             // Lane keys plus custom node ids (C2a: cache key
             // is the node id, models carry bare upstream ids);
             // junk keys drop. Legacy `antigravity` lane /
@@ -96,15 +112,41 @@ impl Store {
                 None if lane == "antigravity" => "antigravity-cli".to_string(),
                 None => lane,
             };
-            if lane == "kiro"
-                || lane == "antigravity-cli"
-                || is_connection_key(&lane)
+            // Aggregate lanes for every union-synced OAuth
+            // provider must survive restart too: keeping
+            // only kiro/antigravity dropped the WorkBuddy
+            // (and Qoder/MiniMax) aggregate on load, so a
+            // synced catalogue vanished until the next
+            // sync even though per-connection keys loaded.
+            if matches!(
+                lane.as_str(),
+                "kiro"
+                    | "antigravity-cli"
+                    | "minimax-code"
+                    | "minimax-code-global"
+                    | "qoder"
+                    | "qoder-cn"
+                    | "qoder-team"
+                    | "workbuddy"
+            ) || is_connection_key(&lane)
                 || lane_source(&lane).is_some()
                 || is_node_id_key(&lane)
             {
                 for model in &mut cached.models {
                     if model.source == "antigravity" {
                         model.source = "antigravity-cli".to_string();
+                    }
+                    // Custom-node whole-window output is the
+                    // context restated, not a cap (ctx=out
+                    // rows); builtin lanes keep declared pairs.
+                    if (is_node_id_key(&lane)
+                        || lane
+                            .split_once(':')
+                            .is_some_and(|(provider, _)| is_node_id_key(provider)))
+                        && model.context_window > 0
+                        && model.max_tokens >= model.context_window
+                    {
+                        model.max_tokens = 0;
                     }
                 }
                 let incoming = SyncedProvider::from(cached);
@@ -145,7 +187,7 @@ impl Store {
     /// the in-memory state.
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
         let cache = CacheFile {
-            version: 1,
+            version: CACHE_VERSION,
             providers: self
                 .providers
                 .iter()

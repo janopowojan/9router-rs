@@ -158,11 +158,44 @@ pub(crate) fn client() -> Result<wreq::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn bounded_json(resp: wreq::Response) -> Result<(u16, Value), String> {
-    let status = resp.status().as_u16();
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > 1 << 20 {
+/// Append one chunk under `cap`: an over-cap chunk is
+/// rejected whole, never buffered first.
+pub(crate) fn capped_push(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), String> {
+    if buf
+        .len()
+        .checked_add(chunk.len())
+        .is_none_or(|total| total > cap)
+    {
         return Err("reply too large".into());
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// JSON reply read under a hard 1 `MiB` stream cap (see
+/// [`bounded_json_capped`]).
+pub(crate) async fn bounded_json(resp: wreq::Response) -> Result<(u16, Value), String> {
+    bounded_json_capped(resp, 1 << 20).await
+}
+
+/// JSON reply read under a hard `cap`-byte stream cap:
+/// the body is consumed chunk by chunk and aborted the
+/// moment it exceeds the cap, never buffered whole
+/// before the check. Callers with a legitimately larger
+/// catalogue (`WorkBuddy` `/v3/config`) pass their own
+/// cap instead of reading the body unbounded.
+pub(crate) async fn bounded_json_capped(
+    resp: wreq::Response,
+    cap: usize,
+) -> Result<(u16, Value), String> {
+    use futures_core::Stream as _;
+    let status = resp.status().as_u16();
+    let mut stream = crate::forward::stream::wreq_chunk_stream(resp);
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
+    {
+        capped_push(&mut bytes, &chunk?, cap)?;
     }
     Ok((
         status,
@@ -331,6 +364,7 @@ fn url_escape(s: &str) -> String {
 // --- MiniMax Code signed account API ---
 
 pub(crate) struct MiniMaxSite {
+    pub id: &'static str,
     pub account: &'static str,
     pub agent: &'static str,
     pub agent_fallback: Option<&'static str>,
@@ -344,6 +378,7 @@ pub(crate) struct MiniMaxSite {
 pub(crate) fn minimax_site(provider: &str) -> Option<MiniMaxSite> {
     match provider {
         "minimax-code" => Some(MiniMaxSite {
+            id: "minimax-code",
             account: "https://account.minimax.cn",
             agent: "https://agent.minimaxi.com",
             agent_fallback: Some("https://agent.minimax.cn"),
@@ -352,6 +387,7 @@ pub(crate) fn minimax_site(provider: &str) -> Option<MiniMaxSite> {
             lang: "zh",
         }),
         "minimax-code-global" => Some(MiniMaxSite {
+            id: "minimax-code-global",
             account: "https://account.minimax.io",
             agent: "https://agent.minimax.io",
             agent_fallback: None,
@@ -620,6 +656,60 @@ fn tz_offset_negated() -> i64 {
     0
 }
 
+/// Business-envelope refusal inside a reply: `(code, message)`
+/// from `statusInfo` or `base_resp`, whichever fired.
+fn minimax_envelope_error(env: &Value) -> Option<(i64, String)> {
+    let code = num_i64(&env["statusInfo"]["code"]).unwrap_or(0);
+    if code != 0 {
+        let msg = env["statusInfo"]["message"]
+            .as_str()
+            .or_else(|| env["statusInfo"]["msg"].as_str())
+            .filter(|m| !m.trim().is_empty())
+            .map_or_else(|| format!("status {code}"), str::to_string);
+        return Some((code, msg));
+    }
+    let base_code = num_i64(&env["base_resp"]["status_code"]).unwrap_or(0);
+    if base_code != 0 {
+        let msg = env["base_resp"]["status_msg"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+            .map_or_else(|| format!("status {base_code}"), str::to_string);
+        return Some((base_code, msg));
+    }
+    // Top-level code/message shape some refusals use.
+    let top = num_i64(&env["code"])
+        .or_else(|| num_i64(&env["error_code"]))
+        .unwrap_or(0);
+    if top != 0 {
+        let msg = env["message"]
+            .as_str()
+            .or_else(|| env["msg"].as_str())
+            .filter(|m| !m.trim().is_empty())
+            .map_or_else(|| format!("status {top}"), str::to_string);
+        return Some((top, msg));
+    }
+    None
+}
+
+/// Global check-in ineligibility codes (magpie): explicit
+/// per-account unavailability, and subscribers-only refusal.
+/// Neither is a transient failure; neither retries.
+const GLOBAL_CHECKIN_UNAVAILABLE_CODE: i64 = 1_406_010_471;
+const GLOBAL_CHECKIN_PAID_CODE: i64 = 1_406_011_050;
+
+fn minimax_checkin_ineligible(site: &MiniMaxSite, msg: &str) -> Option<&'static str> {
+    if site.id != "minimax-code-global" {
+        return None;
+    }
+    if msg.contains(&GLOBAL_CHECKIN_UNAVAILABLE_CODE.to_string()) {
+        Some(
+            "Daily check-in Credits are currently unavailable for this account              (code 1406010471)",
+        )
+    } else {
+        None
+    }
+}
+
 /// Signed `MiniMax` account call. Err((status,msg)); status 401 distinct.
 pub(crate) async fn minimax_signed_call(
     site: &MiniMaxSite,
@@ -713,22 +803,22 @@ async fn minimax_signed_once(
     if status == 401 || status == 403 {
         return Err((status, "MiniMax Code sign-in expired — unauthorized".into()));
     }
+    // Preserve the envelope code + message on every refusal
+    // (magpie `checked`/`replyCodes`): discarding them turned
+    // explicit ineligibility (1406010471) into a bare failure
+    // and the paid-plan 500 (1406011050) into "HTTP 500".
+    if let Some((code, msg)) = minimax_envelope_error(&env) {
+        let status = if code == 1_000_048 {
+            401
+        } else if status != 200 {
+            status
+        } else {
+            400
+        };
+        return Err((status, format!("{msg} (code {code})")));
+    }
     if status != 200 {
         return Err((status, format!("HTTP {status}")));
-    }
-    let code = num_i64(&env["statusInfo"]["code"]).unwrap_or(0);
-    if code != 0 {
-        return Err((
-            if code == 1_000_048 { 401 } else { 400 },
-            format!("statusInfo code {code}"),
-        ));
-    }
-    let base_code = num_i64(&env["base_resp"]["status_code"]).unwrap_or(0);
-    if base_code != 0 {
-        let msg = env["base_resp"]["status_msg"]
-            .as_str()
-            .unwrap_or("base_resp error");
-        return Err((400, msg.to_string()));
     }
     Ok(env)
 }
@@ -841,17 +931,52 @@ fn checkin_query() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Whether the account holds an active paid plan, per
+/// `coding_plan/remains` (magpie `hasPaidPlan`): active
+/// model rows = yes, 2062 = no, anything else = unknown.
+async fn minimax_has_paid_plan(site: &MiniMaxSite, token: &str) -> Option<bool> {
+    let resp = client()
+        .ok()?
+        .get(format!(
+            "{}/v1/api/openplatform/coding_plan/remains",
+            site.platform
+        ))
+        .header("accept", "application/json")
+        .header("authorization", format!("Bearer {}", token.trim()))
+        .send()
+        .await
+        .ok()?;
+    let (status, body) = bounded_json(resp).await.ok()?;
+    if status != 200 {
+        return None;
+    }
+    let code = num_i64(&body["base_resp"]["status_code"]).unwrap_or(0);
+    if code == 2062 {
+        return Some(false);
+    }
+    if code == 0
+        && body["model_remains"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    {
+        return Some(true);
+    }
+    None
+}
+
 async fn minimax_attempt(
     site: &MiniMaxSite,
     token: &str,
     user_id: &str,
-) -> Result<(String, f64, i64), (u16, String)> {
+) -> Result<(String, f64, i64, String), (u16, String)> {
     let user_id = if user_id.trim().is_empty() {
         minimax_identity(site, token).await?
     } else {
         user_id.to_string()
     };
-    // 5xx retry x10, backoff 500ms doubling cap 3s (Go retry layer).
+    // 5xx retry x10, backoff 500ms doubling cap 3s (Go retry
+    // layer) — except the known ineligibility codes, which
+    // answer the same every time.
     let query = checkin_query();
     let call_retry = |path: &'static str, body: Option<Value>| {
         let user_id = user_id.clone();
@@ -864,7 +989,12 @@ async fn minimax_attempt(
                 match minimax_signed_call(site, path, &token, &user_id, body.as_ref(), &query).await
                 {
                     Ok(v) => return Ok(v),
-                    Err(e) if e.0 >= 500 && attempt < 9 => {
+                    Err(e)
+                        if e.0 >= 500
+                            && attempt < 9
+                            && !e.1.contains(&GLOBAL_CHECKIN_PAID_CODE.to_string())
+                            && !e.1.contains(&GLOBAL_CHECKIN_UNAVAILABLE_CODE.to_string()) =>
+                    {
                         last = e;
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                         delay = (delay * 2).min(3000);
@@ -875,14 +1005,40 @@ async fn minimax_attempt(
             Err(last)
         }
     };
-    let env = call_retry("/minimax-cloud/api/v1/signin/status", None).await?;
+    let env = match call_retry("/minimax-cloud/api/v1/signin/status", None).await {
+        Ok(env) => env,
+        Err((status, msg)) => {
+            // Explicit per-account ineligibility is an outcome,
+            // not a failure (magpie): the card said "failed"
+            // for an account MiniMax simply won't pay.
+            if let Some(message) = minimax_checkin_ineligible(site, &msg) {
+                return Ok(("ineligible".into(), 0.0, 0, message.to_string()));
+            }
+            if site.id == "minimax-code-global"
+                && status == 500
+                && msg.contains(&GLOBAL_CHECKIN_PAID_CODE.to_string())
+                && minimax_has_paid_plan(site, token).await != Some(true)
+            {
+                return Ok((
+                    "ineligible".into(),
+                    0.0,
+                    0,
+                    "MiniMax Code (Global) daily check-in requires an active paid plan \
+                     (code 1406011050)"
+                        .to_string(),
+                ));
+            }
+            return Err((status, msg));
+        }
+    };
     let (outcome, credit, streak, need_claim) =
         evaluate_minimax_panel(&env).map_err(|e| (400, e))?;
     if !need_claim {
-        return Ok((outcome, credit, streak));
+        return Ok((outcome, credit, streak, String::new()));
     }
     let claim = call_retry("/minimax-cloud/api/v1/signin/claim", Some(json!({}))).await?;
-    evaluate_minimax_claim(&claim, streak).map_err(|e| (400, e))
+    let (outcome, credit, streak) = evaluate_minimax_claim(&claim, streak).map_err(|e| (400, e))?;
+    Ok((outcome, credit, streak, String::new()))
 }
 
 /// Spent-refresh cache: refresh grants are single-use, so a
@@ -1004,14 +1160,14 @@ async fn check_minimax_inner(state: &AppState, creds: &OAuthCredentials, name: &
         }
     }
     match outcome {
-        Ok((outcome, credit, streak)) => result(
+        Ok((outcome, credit, streak, message)) => result(
             &outcome,
             &creds.provider,
             name,
             &creds.id,
             credit,
             streak,
-            "",
+            &message,
         ),
         Err((_, msg)) => failed(&msg),
     }
@@ -1593,25 +1749,54 @@ fn minimax_convert(status: u16, bytes: Vec<u8>, stream: bool, bare: &str) -> (u1
     (out_status, out_body)
 }
 
+/// `MiniMax-M4` takes `output_config.effort` verbatim
+/// (`max` stays `max`); other `MiniMax` models reject it,
+/// so effort maps to a thinking budget instead of being
+/// dropped. Budget stays below `max_tokens`.
+fn minimax_body(mut body: Value, parsed: &Value, bare: &str) -> Value {
+    if bare == "MiniMax-M4" {
+        return body;
+    }
+    let effort = crate::forward::log_detail::effort_level_serde(parsed);
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("output_config");
+        if matches!(effort.as_str(), "none" | "off" | "disabled") {
+            obj.insert(
+                "thinking".to_string(),
+                serde_json::json!({"type": "disabled"}),
+            );
+        } else if let Some(budget) = crate::forward::log_detail::effort_budget(&effort) {
+            let max_tokens = obj
+                .get("max_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(4096);
+            let budget = budget.min((max_tokens - 1024).max(1024));
+            obj.insert(
+                "thinking".to_string(),
+                serde_json::json!({"type": "enabled", "budget_tokens": budget}),
+            );
+        }
+    }
+    body
+}
+
 async fn minimax_dial(
     site: &MiniMaxSite,
     token: &str,
     parsed: &Value,
     bare: &str,
     capture: &crate::ProviderCapture,
+    disable_fallback: bool,
 ) -> Result<wreq::Response, Box<crate::ForwardError>> {
     let chat_tt = router_translator::value::Value::parse(&parsed.to_string())
         .unwrap_or(router_translator::value::Value::Null);
     let anthropic = router_translator::anthropic::chat_request_to_anthropic(&chat_tt, bare);
-    let mut body: Value = serde_json::from_str(&anthropic.to_json_string()).unwrap_or(Value::Null);
-    if bare != "MiniMax-M4"
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.remove("output_config");
-    }
+    let body: Value = serde_json::from_str(&anthropic.to_json_string()).unwrap_or(Value::Null);
+    let body = minimax_body(body, parsed, bare);
     let stream = parsed["stream"] == true;
-    crate::capture_provider_request(
+    crate::capture_provider_request_url(
         capture,
+        site.chat,
         body.to_string().as_bytes(),
         [
             ("content-type".to_string(), "application/json".to_string()),
@@ -1659,15 +1844,16 @@ async fn minimax_dial(
             },
         )
         .body(body.to_string());
-    minimax_send_retry(request).await
+    minimax_send_retry(request, disable_fallback).await
 }
 
 /// Pre-response connect failure redials identical.
 async fn minimax_send_retry(
     request: wreq::RequestBuilder,
+    disable_fallback: bool,
 ) -> Result<wreq::Response, Box<crate::ForwardError>> {
     use crate::forward::stream::{
-        CONNECT_RETRIES, connect_retry_delay, is_connect_failure, transport_label,
+        connect_retries, connect_retry_delay, is_connect_failure, transport_label,
     };
     let mut request = request;
     let mut attempt = 0usize;
@@ -1675,7 +1861,7 @@ async fn minimax_send_retry(
         let retry = request.try_clone();
         match request.send().await {
             Ok(response) => return Ok(response),
-            Err(e) if is_connect_failure(&e) && attempt < CONNECT_RETRIES => {
+            Err(e) if is_connect_failure(&e) && attempt < connect_retries(disable_fallback) => {
                 let Some(next) = retry else {
                     return Err(crate::forward_error(
                         502,
@@ -1701,19 +1887,19 @@ async fn minimax_send_retry(
     }
 }
 
-fn minimax_error_reply(
+fn minimax_reply(
     model: &crate::ModelDef,
     provider: &str,
     connection_id: &str,
-    message: &str,
+    status: u16,
+    content_type: &str,
+    body: Vec<u8>,
 ) -> crate::UpstreamReply {
     crate::UpstreamReply {
-        status: 502,
-        content_type: Some("application/json".into()),
+        status,
+        content_type: Some(content_type.into()),
         headers: std::collections::BTreeMap::new(),
-        body: json!({"error":{"message":message}})
-            .to_string()
-            .into_bytes(),
+        body,
         model_id: model.id.clone(),
         source: provider.to_string(),
         connection_id: connection_id.to_string(),
@@ -1721,10 +1907,29 @@ fn minimax_error_reply(
         extra_activity: vec![],
         guardrail_stream_block: false,
         warp: crate::WarpMark::new(false, false),
+        egress: crate::EgressAttribution::default(),
         provider_request_payload: String::new(),
         provider_request_headers: std::collections::BTreeMap::new(),
         provider_response_payload: String::new(),
     }
+}
+
+fn minimax_error_reply(
+    model: &crate::ModelDef,
+    provider: &str,
+    connection_id: &str,
+    message: &str,
+) -> crate::UpstreamReply {
+    minimax_reply(
+        model,
+        provider,
+        connection_id,
+        502,
+        "application/json",
+        json!({"error":{"message":message}})
+            .to_string()
+            .into_bytes(),
+    )
 }
 
 /// Buffered chat send (Anthropic Messages on mavis).
@@ -1739,17 +1944,22 @@ pub(crate) async fn minimax_send_chat(
     let site = minimax_site(&provider)
         .ok_or_else(|| crate::forward_error(400, "unknown MiniMax Code site".into()))?;
     let bare = model.id.rsplit('/').next().unwrap_or(&model.id).to_string();
-    let accounts: Vec<OAuthCredentials> = active_accounts(state, &[&provider])
-        .into_iter()
-        .filter(|c| c.auth_type == "oauth" && !c.access.trim().is_empty())
-        .collect();
+    let accounts: Vec<OAuthCredentials> = crate::forward::send::strategy_ordered(
+        state,
+        &provider,
+        active_accounts(state, &[&provider])
+            .into_iter()
+            .filter(|c| c.auth_type == "oauth" && !c.access.trim().is_empty())
+            .collect(),
+        disable_fallback,
+    );
     if accounts.is_empty() {
         return Err(crate::forward_error(
             401,
             format!("no active {provider} connection; connect first"),
         ));
     }
-    let tries = if disable_fallback { 1 } else { accounts.len() };
+    let tries = accounts.len();
     let mut last: Option<crate::UpstreamReply> = None;
     for creds in accounts.iter().take(tries) {
         let mut token = creds.access.clone();
@@ -1761,7 +1971,7 @@ pub(crate) async fn minimax_send_chat(
         }
         for attempt in 0..2 {
             let stream = parsed["stream"] == true;
-            let resp = minimax_dial(&site, &token, parsed, &bare, capture).await;
+            let resp = minimax_dial(&site, &token, parsed, &bare, capture, disable_fallback).await;
             let resp = match resp {
                 Ok(r) => r,
                 Err(e) => {
@@ -1797,27 +2007,29 @@ pub(crate) async fn minimax_send_chat(
             }
             crate::capture_provider_response(capture, &bytes);
             let (out_status, out_body) = minimax_convert(status, bytes, stream, &bare);
-            let reply = crate::UpstreamReply {
-                status: out_status,
-                content_type: Some(if stream && (200..300).contains(&status) {
-                    "text/event-stream".into()
+            let reply = minimax_reply(
+                model,
+                &provider,
+                &creds.id,
+                out_status,
+                if stream && (200..300).contains(&status) {
+                    "text/event-stream"
                 } else {
-                    "application/json".into()
-                }),
-                headers: std::collections::BTreeMap::new(),
-                body: out_body,
-                model_id: model.id.clone(),
-                source: provider.clone(),
-                connection_id: creds.id.clone(),
-                responses_wire: false,
-                extra_activity: vec![],
-                guardrail_stream_block: false,
-                warp: crate::WarpMark::new(false, false),
-                provider_request_payload: String::new(),
-                provider_request_headers: std::collections::BTreeMap::new(),
-                provider_response_payload: String::new(),
-            };
-            if (200..300).contains(&status) || disable_fallback {
+                    "application/json"
+                },
+                out_body,
+            );
+            if (200..300).contains(&status) {
+                return Ok(reply);
+            }
+            // Plain request-shaped 4xx (400 bad request)
+            // is terminal: every account rejects it
+            // identically, so do not dial them all.
+            if !crate::failover::connection_retryable(
+                reply.status,
+                &reply.body,
+                reply.content_type.as_deref(),
+            ) {
                 return Ok(reply);
             }
             last = Some(reply);
@@ -1830,6 +2042,25 @@ pub(crate) async fn minimax_send_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimax_effort_max_m4_verbatim_others_budget() {
+        let parsed = json!({"reasoning_effort":"max"});
+        let m4 = minimax_body(
+            json!({"max_tokens":8192,"output_config":{"effort":"max"}}),
+            &parsed,
+            "MiniMax-M4",
+        );
+        assert_eq!(m4["output_config"]["effort"], "max");
+        let m3 = minimax_body(
+            json!({"max_tokens":8192,"output_config":{"effort":"max"}}),
+            &parsed,
+            "MiniMax-M3",
+        );
+        assert!(m3.get("output_config").is_none());
+        assert_eq!(m3["thinking"]["type"], "enabled");
+        assert!(m3["thinking"]["budget_tokens"].as_i64().unwrap() < 8192);
+    }
 
     #[test]
     fn md5_vectors() {
@@ -1921,5 +2152,33 @@ mod tests {
                 "codebuddy-intl"
             ]
         );
+    }
+
+    #[test]
+    fn minimax_checkin_ineligible_codes() {
+        // Device reply: HTTP 200 + base_resp 1406010471. The
+        // code must survive the envelope read and classify
+        // as ineligible on Global, never as a failure.
+        let env = json!({"base_resp": {
+            "status_code": 1_406_010_471_i64,
+            "status_msg": "Daily check-in Credits are currently unavailable for this account.",
+        }});
+        let (code, msg) = minimax_envelope_error(&env).expect("envelope");
+        assert_eq!(code, GLOBAL_CHECKIN_UNAVAILABLE_CODE);
+        let global = minimax_site("minimax-code-global").expect("site");
+        let message =
+            minimax_checkin_ineligible(&global, &format!("{msg} (code {code})")).expect("classify");
+        assert!(message.contains("unavailable for this account"));
+        assert!(message.contains("1406010471"));
+        // Same code on the China site is not this outcome.
+        let cn = minimax_site("minimax-code").expect("site");
+        assert!(minimax_checkin_ineligible(&cn, &format!("{msg} (code {code})")).is_none());
+        // Paid-plan 500 envelope keeps its code too.
+        let env = json!({"statusInfo": {"code": 1_406_011_050_i64, "message": "paid only"}});
+        assert_eq!(
+            minimax_envelope_error(&env),
+            Some((GLOBAL_CHECKIN_PAID_CODE, "paid only".to_string()))
+        );
+        assert!(minimax_envelope_error(&json!({"data": {}})).is_none());
     }
 }

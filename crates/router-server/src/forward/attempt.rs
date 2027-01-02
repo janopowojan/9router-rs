@@ -387,9 +387,19 @@ async fn dispatch_combo(
         .await;
         return result;
     }
-    let queue = match failover::combo_queue(combo, catalog, combos) {
-        Ok(queue) => queue,
-        Err(message) => return Err(forward_error(400, message)),
+    // Disable-fallback: stored head only, and a dead
+    // head surfaces its error — combo_queue would skip
+    // it and dial the second member.
+    let queue = if disable_fallback {
+        match failover::combo_head(combo, catalog, combos) {
+            Ok(head) => vec![head],
+            Err(message) => return Err(forward_error(400, message)),
+        }
+    } else {
+        match failover::combo_queue(combo, catalog, combos) {
+            Ok(queue) => queue,
+            Err(message) => return Err(forward_error(400, message)),
+        }
     };
     let mut opts = AttemptOpts {
         trigger_override: if disable_fallback {
@@ -584,9 +594,16 @@ impl<'a> AttemptRun<'a> {
     fn leg_reply(&self, reply: &UpstreamReply, message: &str) -> ActivityLeg {
         ActivityLeg {
             model: if reply.model_id.is_empty() {
-                self.current.id.clone()
+                super::auth::published_model_id(&self.current)
             } else {
-                reply.model_id.clone()
+                super::auth::published_id(
+                    if reply.source.is_empty() {
+                        &self.current.source
+                    } else {
+                        &reply.source
+                    },
+                    &reply.model_id,
+                )
             },
             upstream: if reply.source.is_empty() {
                 self.current.source.clone()
@@ -595,6 +612,7 @@ impl<'a> AttemptRun<'a> {
             },
             connection_id: reply.connection_id.clone(),
             warp_routed: reply.warp_routed(),
+            egress: reply.egress.clone(),
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
@@ -623,9 +641,16 @@ impl<'a> AttemptRun<'a> {
     fn leg_error(&self, error: &ForwardError) -> ActivityLeg {
         ActivityLeg {
             model: if error.model.is_empty() {
-                self.current.id.clone()
+                super::auth::published_model_id(&self.current)
             } else {
-                error.model.clone()
+                super::auth::published_id(
+                    if error.source.is_empty() {
+                        &self.current.source
+                    } else {
+                        &error.source
+                    },
+                    &error.model,
+                )
             },
             upstream: if error.source.is_empty() {
                 self.current.source.clone()
@@ -634,6 +659,7 @@ impl<'a> AttemptRun<'a> {
             },
             connection_id: error.connection_id.clone(),
             warp_routed: error.warp_routed,
+            egress: error.egress.clone(),
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
@@ -832,6 +858,7 @@ impl<'a> AttemptRun<'a> {
                         connection_id: error.connection_id.clone(),
                         responses_wire: false,
                         warp: crate::WarpMark::new(false, error.warp_routed),
+                        egress: crate::EgressAttribution::default(),
                         provider_request_payload: error.provider_request_payload.clone(),
                         provider_request_headers: error.provider_request_headers.clone(),
                         provider_response_payload: error.provider_response_payload.clone(),

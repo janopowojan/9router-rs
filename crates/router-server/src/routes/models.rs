@@ -379,9 +379,7 @@ pub(crate) async fn fetch_zen_models_inner(state: &AppState) -> Result<Vec<Model
         .map_err(|error| format!("zen fingerprint client: {error}"))?;
     let headers = {
         let mut store = state.store.lock().await;
-        store
-            .opencode_headers(None, true, now_ms())
-            .map_err(|error| format!("zen identity headers: {error}"))?
+        store.opencode_headers(None, true, now_ms())
     };
     let url = router_providers::models_sync::models_url("opencode")
         .ok_or_else(|| "zen models url unknown".to_string())?;
@@ -619,6 +617,22 @@ pub(crate) async fn fetch_custom_models_all(
     results
 }
 
+/// Pre-dial guard + listing client; errors name the
+/// failure only (never the operator-private base URL).
+async fn listing_client(
+    base_url: &str,
+    allow_private: bool,
+    auth_on: bool,
+) -> Result<wreq::Client, String> {
+    crate::providers::check_base_url(base_url, allow_private, auth_on)?;
+    crate::providers::check_base_url_dns(base_url, allow_private, auth_on).await?;
+    wreq::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(wreq::redirect::Policy::none())
+        .build()
+        .map_err(|_| "models client build failed".to_string())
+}
+
 async fn fetch_custom_connection_models(
     state: &AppState,
     node: &crate::providers::Node,
@@ -634,13 +648,20 @@ async fn fetch_custom_connection_models(
     let base_url = crate::providers::builtin::effective_base_url(&node, &conn)?;
     let auth_on =
         crate::auth_snapshot(state).is_ok_and(crate::auth::Snapshot::gate_requires_session);
-    crate::providers::check_base_url(&base_url, allow_private, auth_on)?;
-    crate::providers::check_base_url_dns(&base_url, allow_private, auth_on).await?;
-    let client = wreq::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(wreq::redirect::Policy::none())
-        .build()
-        .map_err(|_| format!("{} models client build failed", node.prefix))?;
+    // Pre-dial failures keep the seeded catalogue for
+    // static-catalogue builtins (OVHcloud/GLM), same as a
+    // listing that never answers: a device DNS/guard
+    // failure otherwise syncs zero models while the
+    // seeded list is right there (OVH device 2027-01-02).
+    let client = match listing_client(&base_url, allow_private, auth_on).await {
+        Ok(client) => client,
+        Err(error) => {
+            if let Some(models) = static_fallback_models(&node) {
+                return Ok(models);
+            }
+            return Err(error);
+        }
+    };
     // Cloudflare Workers AI: official models/search
     // listing (OpenAI-compat /v1/models answers 405),
     // bounded pagination; parser flags
@@ -668,17 +689,43 @@ async fn fetch_custom_connection_models(
         }
         return Err(format!("{} models listing fetch failed", node.prefix));
     };
-    let status = i64::from(response.status().as_u16());
-    let body = response
+    let mut status = i64::from(response.status().as_u16());
+    let mut body = response
         .text()
         .await
         .map_err(|_| format!("{} models listing body failed", node.prefix))?;
+    // OVHcloud optional key: the listing is public
+    // (anonymous 200 live-verified) while a rejected /
+    // still-propagating key 403s it. Sync must not show
+    // zero models for a bad key — retry the listing
+    // anonymous; validate/chat still judge the key.
+    if ovh_anonymous_listing_retry(&node, key.is_some(), status)
+        && let Ok(retry) = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+    {
+        let retry_status = i64::from(retry.status().as_u16());
+        if (200..=299).contains(&retry_status)
+            && let Ok(retry_body) = retry.text().await
+        {
+            tracing::warn!(
+                prefix = %node.prefix,
+                status,
+                "keyed models listing rejected; anonymous listing synced"
+            );
+            status = retry_status;
+            body = retry_body;
+        }
+    }
     let prefix = node.prefix.clone();
     let parsed = tokio::task::spawn_blocking(move || {
         router_providers::models_sync::parse_generic_listing(status, &body, &prefix)
     })
     .await
     .map_err(|_| format!("{} models listing parse task failed", node.prefix))?;
+    let parsed = ovh_keyed_merge(&client, &node, &url, key.is_some(), status, parsed).await;
     let mut models = glm_intersect(&node, parsed)?;
     // Built-in id normalization (Google lists
     // `models/gemini-…`, chat takes the bare id), then
@@ -706,6 +753,54 @@ async fn fetch_custom_connection_models(
         }
     }
     Ok(models)
+}
+
+/// `OVHcloud` keyed catalogue merge leg: with a key, the
+/// keyed listing may carry models the anonymous (free)
+/// listing does not. Fetch anonymous and merge —
+/// anonymous rows free, keyed-only extras paid — so
+/// sync-all keeps the union and free-only filters the
+/// extras. Any anonymous-leg failure keeps the keyed
+/// list (seeded ids still judge free downstream).
+async fn ovh_keyed_merge(
+    client: &wreq::Client,
+    node: &crate::providers::Node,
+    url: &str,
+    has_key: bool,
+    status: i64,
+    parsed: Result<Vec<ModelDef>, String>,
+) -> Result<Vec<ModelDef>, String> {
+    if !has_key
+        || !(200..=299).contains(&status)
+        || !crate::providers::builtin::row_for_node(node).is_some_and(|row| row.optional_api_key)
+    {
+        return parsed;
+    }
+    let Ok(keyed) = parsed else { return parsed };
+    let Ok(anon) = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    else {
+        return Ok(keyed);
+    };
+    if !anon.status().is_success() {
+        return Ok(keyed);
+    }
+    let anon_status = i64::from(anon.status().as_u16());
+    let Ok(anon_body) = anon.text().await else {
+        return Ok(keyed);
+    };
+    let prefix = node.prefix.clone();
+    let anonymous = tokio::task::spawn_blocking(move || {
+        router_providers::models_sync::parse_generic_listing(anon_status, &anon_body, &prefix)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default();
+    Ok(merge_ovh_keyed_free(keyed, anonymous))
 }
 
 /// Gemini details: the OpenAI-compat listing carries
@@ -736,11 +831,42 @@ async fn merge_gemini_details(
     }
 }
 
+/// Merge OVH keyed + anonymous listings: anonymous
+/// rows free (win on duplicate id), keyed-only extras
+/// paid. Order: anonymous first, then keyed extras.
+fn merge_ovh_keyed_free(keyed: Vec<ModelDef>, anonymous: Vec<ModelDef>) -> Vec<ModelDef> {
+    let free_ids: std::collections::BTreeSet<String> =
+        anonymous.iter().map(|model| model.id.clone()).collect();
+    let mut merged: Vec<ModelDef> = anonymous
+        .into_iter()
+        .map(|mut model| {
+            model.paid = false;
+            model
+        })
+        .collect();
+    for mut model in keyed {
+        if !free_ids.contains(&model.id) {
+            model.paid = true;
+            merged.push(model);
+        }
+    }
+    merged
+}
+
+/// Whether a rejected keyed listing retries anonymous:
+/// only the optional-key lane (`OVHcloud`), only with a
+/// key actually sent, only on an auth rejection.
+fn ovh_anonymous_listing_retry(node: &crate::providers::Node, has_key: bool, status: i64) -> bool {
+    has_key
+        && matches!(status, 401 | 403)
+        && crate::providers::builtin::row_for_node(node).is_some_and(|row| row.optional_api_key)
+}
+
 /// Static fallback rows for a built-in node with a
 /// static set (GLM plan models), else `None`.
 fn static_fallback_models(node: &crate::providers::Node) -> Option<Vec<ModelDef>> {
     crate::providers::builtin::row_for_node(node)
-        .filter(|row| !row.static_models.is_empty())
+        .filter(crate::providers::builtin::Builtin::has_static_models)
         .map(crate::providers::builtin::static_model_defs)
 }
 
@@ -754,6 +880,25 @@ fn glm_intersect(
     node: &crate::providers::Node,
     parsed: Result<Vec<ModelDef>, String>,
 ) -> Result<Vec<ModelDef>, String> {
+    // OVHcloud: live listing shaped by the seeded
+    // catalogue (non-chat filtered, seeded caps, live
+    // context wins); a failed/empty listing keeps the
+    // seeded 17 instead of erroring sync.
+    if let Some(row) =
+        crate::providers::builtin::row_for_node(node).filter(|row| row.optional_api_key)
+    {
+        return Ok(match parsed {
+            Ok(models) => {
+                let shaped = crate::providers::builtin::ovh_live_models(models);
+                if shaped.is_empty() {
+                    crate::providers::builtin::static_model_defs(row)
+                } else {
+                    shaped
+                }
+            }
+            Err(_) => crate::providers::builtin::static_model_defs(row),
+        });
+    }
     let Some(row) =
         crate::providers::builtin::row_for_node(node).filter(|row| !row.static_models.is_empty())
     else {
@@ -853,4 +998,60 @@ fn op_error_message(error: &crate::providers::OpError) -> String {
         })
         .unwrap_or("providers store error")
         .to_string()
+}
+
+#[cfg(test)]
+mod ovh_sync_tests {
+    use super::{merge_ovh_keyed_free, ovh_anonymous_listing_retry};
+
+    fn node(id: &str, prefix: &str) -> crate::providers::Node {
+        crate::providers::Node {
+            id: id.to_string(),
+            node_type: "openai-compatible".to_string(),
+            name: prefix.to_string(),
+            prefix: prefix.to_string(),
+            api_type: "chat".to_string(),
+            base_url: crate::providers::builtin::OVH_BASE_URL.to_string(),
+            url_suffix: prefix.to_string(),
+            url_suffix_generated: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn ovh_merge_keyed_paid_free_anonymous() {
+        let def = |id: &str| crate::ModelDef {
+            id: id.to_string(),
+            ..Default::default()
+        };
+        let merged = merge_ovh_keyed_free(
+            vec![def("free-a"), def("keyed-only")],
+            vec![def("free-a"), def("free-b")],
+        );
+        let rows: Vec<(&str, bool)> = merged
+            .iter()
+            .map(|model| (model.id.as_str(), model.paid))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![("free-a", false), ("free-b", false), ("keyed-only", true)]
+        );
+    }
+
+    #[test]
+    fn ovh_keyed_listing_rejection_retries_anonymous() {
+        let ovh = node("openai-compatible-chat-ovh", "ovh");
+        // Fresh-key 403 (device): public listing retries
+        // anonymous so sync never shows zero models.
+        assert!(ovh_anonymous_listing_retry(&ovh, true, 403));
+        assert!(ovh_anonymous_listing_retry(&ovh, true, 401));
+        // Anonymous already, success, or server error: no.
+        assert!(!ovh_anonymous_listing_retry(&ovh, false, 403));
+        assert!(!ovh_anonymous_listing_retry(&ovh, true, 200));
+        assert!(!ovh_anonymous_listing_retry(&ovh, true, 500));
+        // Other lanes keep their auth verdict.
+        let other = node("openai-compatible-chat-openai", "openai");
+        assert!(!ovh_anonymous_listing_retry(&other, true, 403));
+    }
 }

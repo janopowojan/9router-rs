@@ -2,8 +2,8 @@
 //! attempt walks the node's active connections in priority
 //! order. 429/5xx/network failures fail over to the next
 //! connection (last error wins); other 4xx return at once.
-//! Disable-fallback truncates the walk to the first
-//! priority connection with no cooldown skip.
+//! Disable-fallback stops cross-provider/model fallback
+//! only; the keys walk inside this provider always runs.
 //! Per-connection cooldown is in-memory on the app state:
 //! a 429/5xx parks the connection (Retry-After when sent,
 //! else 60s) unless it ignores rate limits; cooling
@@ -15,13 +15,12 @@
 use std::net::{IpAddr, SocketAddr};
 
 use super::stream::{
-    CONNECT_RETRIES, FIRST_FRAME_SECONDS_NO_FALLBACK, LiveReply, Peek, SendOutcome,
-    connect_retry_delay, first_frame_deadline, is_connect_failure, peek_first_frame,
-    transport_label, wreq_chunk_stream,
+    FIRST_FRAME_SECONDS_NO_FALLBACK, LiveReply, Peek, SendOutcome, connect_retry_delay,
+    first_frame_deadline, is_connect_failure, peek_first_frame, transport_label, wreq_chunk_stream,
 };
 use crate::{
     AppState, BTreeMap, ForwardError, ModelDef, ProviderCapture, TtValue, UpstreamReply,
-    auth_snapshot, capture_provider_request, endpoint, forward_error_for, hooks, now_ms,
+    auth_snapshot, capture_provider_request_url, endpoint, forward_error_for, hooks, now_ms,
 };
 
 const DEFAULT_COOLDOWN_MS: i64 = 60_000;
@@ -347,7 +346,7 @@ async fn send_attempt(
             Err(e)
                 if job.warp_port.is_none()
                     && is_connect_failure(&e)
-                    && attempt < CONNECT_RETRIES =>
+                    && attempt < super::stream::connect_retries(job.policy.disable_fallback) =>
             {
                 let Some(next) = retry else {
                     return Err(failed(format!(
@@ -472,7 +471,7 @@ async fn attempt_connection(job: &Job<'_>, conn: &crate::providers::Connection) 
     } else if let Some(key) = &key {
         provider_headers.insert("authorization".to_string(), format!("Bearer {key}"));
     }
-    capture_provider_request(&job.policy.capture, &job.payload, provider_headers);
+    capture_provider_request_url(&job.policy.capture, &url, &job.payload, provider_headers);
     let mut request = request
         .header("content-type", job.content_type.clone())
         // Ask for the wire the caller asked for: `*/*`
@@ -543,6 +542,7 @@ fn custom_reply(
         extra_activity: Vec::new(),
         guardrail_stream_block: false,
         warp: crate::WarpMark::new(false, false),
+        egress: crate::EgressAttribution::default(),
         provider_request_payload: String::new(),
         provider_request_headers: std::collections::BTreeMap::new(),
         provider_response_payload: String::new(),
@@ -672,6 +672,7 @@ async fn finish_attempt(
                 body,
                 extra_activity: Vec::new(),
                 warp_routed: false,
+                egress: crate::EgressAttribution::default(),
                 provider_request_payload: String::new(),
                 provider_request_headers: std::collections::BTreeMap::new(),
                 provider_capture: None,
@@ -765,6 +766,20 @@ fn snapshot(
         (node, connections)
     };
     Ok((node, connections))
+}
+
+/// Drop the top-level thinking controls `OVHcloud`
+/// rejects (`preserve_thinking`,
+/// `chat_template_kwargs`, `enable_thinking`).
+fn strip_ovh_thinking_fields(parsed: &mut TtValue) {
+    if let TtValue::Object(members) = parsed {
+        members.retain(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "preserve_thinking" | "chat_template_kwargs" | "enable_thinking"
+            )
+        });
+    }
 }
 
 /// Clamp declared output budget down to the catalog cap
@@ -877,6 +892,12 @@ async fn send_custom_path_live(
         if media_path.is_none() {
             crate::normalize_gemini_body(&mut parsed, &bare);
         }
+    }
+    if media_path.is_none() && node.prefix == "ovh" {
+        // OVHcloud is strict: vLLM/OMP thinking
+        // controls 400 there (bansos openai-chat
+        // UNSUPPORTED_TOP_LEVEL_FIELDS).
+        strip_ovh_thinking_fields(&mut parsed);
     }
     if media_path.is_none() {
         parsed = clamp_custom_output(&parsed, model.max_tokens);
@@ -1012,6 +1033,72 @@ pub(crate) async fn send_custom_multipart(
     }
 }
 
+/// One custom-lane Warp hop: rotate egress scoped to
+/// this model; `None` = rotation exhausted (caller
+/// surfaces its verbatim reply/error).
+async fn custom_warp_hop(
+    state: &std::sync::Arc<AppState>,
+    model: &ModelDef,
+    config: &router_core::config_store::WarpConfig,
+    budget: &super::send::WarpHopBudget,
+    burn: bool,
+    reset_unix: Option<i64>,
+    warp_epoch: Option<u64>,
+) -> Option<(u16, Option<u64>)> {
+    let scope_lane = format!("{}:{}", model.source, model.id);
+    super::send::warp_rotate_reactive(
+        state,
+        config,
+        burn,
+        if burn { "reactive" } else { "connect-retry" },
+        budget,
+        &scope_lane,
+        (reset_unix, warp_epoch),
+    )
+    .await
+    .ok()
+}
+
+/// Warp lane setup (W2): custom providers opt in by
+/// slug in warp.lanes; reactive 429/tunnel rotates
+/// egress within the per-request GLOBAL hop budget
+/// (W3), shared with every outer retry/failover layer.
+/// Stamps the job's initial SOCKS port; returns the
+/// lane config, reactive flag and egress epoch.
+async fn custom_warp_setup(
+    state: &std::sync::Arc<AppState>,
+    model: &ModelDef,
+    job: &mut Job<'_>,
+    budget: &super::send::WarpHopBudget,
+) -> Result<
+    (
+        Option<(u16, router_core::config_store::WarpConfig)>,
+        bool,
+        Option<u64>,
+    ),
+    Box<ForwardError>,
+> {
+    let warp = super::send::warp_lane_port_budget(
+        state,
+        &model.source,
+        budget,
+        job.policy.disable_fallback,
+    )
+    .await?;
+    // Same-model egress rotation: disable-fallback
+    // (cross-provider only) never gates Warp hops.
+    let reactive = warp.as_ref().is_some_and(|(_, config)| config.reactive());
+    let snapshot = if warp.is_some() {
+        state.warp.active_snapshot().await
+    } else {
+        None
+    };
+    job.warp_port = snapshot
+        .map(|(port, _)| port)
+        .or_else(|| warp.as_ref().map(|(port, _)| *port));
+    Ok((warp, reactive, snapshot.map(|(_, epoch)| epoch)))
+}
+
 /// Connection walk shared by chat/JSON-media/multipart:
 /// skip cooling unless all cooling, 429/5xx/network fail
 /// over, last reply/error wins.
@@ -1023,44 +1110,71 @@ async fn walk_connections(
     mut job: Job<'_>,
     budget: &super::send::WarpHopBudget,
 ) -> Result<SendOutcome, Box<ForwardError>> {
-    // Warp lane (W2): custom providers opt in by slug in
-    // warp.lanes; reactive 429 rotates egress within the
-    // per-request GLOBAL hop budget (W3), shared with
-    // every outer retry/failover layer.
-    let warp =
-        super::send::warp_lane_port(state, &model.source, job.policy.disable_fallback).await?;
-    let reactive =
-        !job.policy.disable_fallback && warp.as_ref().is_some_and(|(_, config)| config.reactive());
-    job.warp_port = warp.as_ref().map(|(port, _)| *port);
+    let (warp, reactive, mut warp_epoch) =
+        custom_warp_setup(state, model, &mut job, budget).await?;
+    // providerStrategies round-robin start offset
+    // (sticky), once per request — warp hops reuse it.
+    let mut ordered: Vec<crate::providers::Connection> = connections.to_vec();
+    super::send::provider_strategy_rotate(
+        state,
+        &[&node.prefix, &node.id, &model.source],
+        &mut ordered,
+        job.policy.disable_fallback,
+    );
+    let connections: &[crate::providers::Connection] = &ordered;
     let mut hop = 0usize;
+    let mut hop_legs: Vec<crate::ActivityLeg> = Vec::new();
     loop {
         let reply = walk_once(state, model, node, connections, &job).await;
+        // Classify before claiming a hop: custom 429s
+        // used to burn provider-wide unconditionally —
+        // transient/policy 429s must not burn the /64,
+        // and quota burns scope to this model.
+        let decision = match &reply {
+            Ok(SendOutcome::Buffered(reply)) if reactive => {
+                Some(router_providers::zen_executor::warp_retry_decision(
+                    reply.status,
+                    true,
+                    &reply.headers,
+                    &reply.body,
+                ))
+            }
+            _ => None,
+        };
         match reply {
             Ok(SendOutcome::Buffered(mut reply))
-                if reply.status == 429 && reactive && budget.claim() =>
+                if matches!(reply.status, 403 | 429 | 500 | 502 | 503 | 504)
+                    && reactive
+                    && !matches!(
+                        decision,
+                        Some(router_providers::zen_executor::Warp429Decision::Surface(_))
+                    )
+                    && budget.claim() =>
             {
                 let (_, config) = warp.as_ref().expect("warp hop implies warp");
-                if let Ok(port) = super::send::warp_rotate_reactive(
-                    state,
-                    config,
-                    true,
-                    "reactive",
-                    budget,
-                    &model.source,
-                    router_providers::zen_executor::warp_429_reset_unix(
-                        crate::warp::now_unix(),
-                        &reply.headers,
-                        &reply.body,
-                    ),
-                )
-                .await
+                let burn = matches!(
+                    decision,
+                    Some(router_providers::zen_executor::Warp429Decision::BurnHop)
+                );
+                let reset = router_providers::zen_executor::warp_429_reset_unix(
+                    crate::warp::now_unix(),
+                    &reply.headers,
+                    &reply.body,
+                );
+                if let Some((port, epoch)) =
+                    custom_warp_hop(state, model, config, budget, burn, reset, warp_epoch).await
                 {
+                    super::send::record_failed_hop_reply(&mut hop_legs, &reply);
                     job.warp_port = Some(port);
+                    warp_epoch = epoch;
                 } else {
                     // Rotation exhausted: verbatim terminal
                     // 429, not a synthetic 502.
                     reply.warp = crate::WarpMark::Terminal429;
-                    return Ok(SendOutcome::Buffered(reply));
+                    return super::send::outcome_with_legs(
+                        Ok(SendOutcome::Buffered(reply)),
+                        hop_legs,
+                    );
                 }
                 hop += 1;
                 tracing::info!(hop, "custom 429: warp egress rotated");
@@ -1070,22 +1184,46 @@ async fn walk_connections(
             {
                 // Budget exhausted: verbatim terminal 429.
                 reply.warp = crate::WarpMark::Terminal429;
-                return Ok(SendOutcome::Buffered(reply));
+                return super::send::outcome_with_legs(Ok(SendOutcome::Buffered(reply)), hop_legs);
             }
-            other => return other,
+            // SOCKS/ProxyConnect tunnel failure arrives as
+            // Err, never a buffered reply (TokenHarbor
+            // device: routed through Warp, 502, no
+            // rotation): rebuild/resample egress inside
+            // this request, no burn, same keys walk.
+            Err(error)
+                if super::send::warp_socks_hop_worthy(reactive, warp.is_some(), &error.message)
+                    && budget.claim() =>
+            {
+                let (_, config) = warp.as_ref().expect("warp hop implies warp");
+                let Some((port, epoch)) =
+                    custom_warp_hop(state, model, config, budget, false, None, warp_epoch).await
+                else {
+                    // Rotation exhausted: original tunnel
+                    // error, not a synthetic replacement.
+                    return super::send::outcome_with_legs(Err(error), hop_legs);
+                };
+                super::send::record_failed_hop_error(
+                    &mut hop_legs,
+                    &model.id,
+                    &model.source,
+                    &error,
+                );
+                job.warp_port = Some(port);
+                warp_epoch = epoch;
+                hop += 1;
+                tracing::info!(hop, "custom socks failure: warp egress rotated");
+            }
+            other => return super::send::outcome_with_legs(other, hop_legs),
         }
     }
 }
 
 /// Connection candidates for one walk: all active in
-/// priority order, or only the first under
-/// disable-fallback.
-fn walk_candidates<T>(connections: &[T], disable_fallback: bool) -> &[T] {
-    if disable_fallback {
-        &connections[..connections.len().min(1)]
-    } else {
-        connections
-    }
+/// priority order. Intra-provider failover is never
+/// truncated by disable-fallback (cross-provider only).
+fn walk_candidates<T>(connections: &[T], _disable_fallback: bool) -> &[T] {
+    connections
 }
 
 async fn walk_once(
@@ -1095,36 +1233,55 @@ async fn walk_once(
     connections: &[crate::providers::Connection],
     job: &Job<'_>,
 ) -> Result<SendOutcome, Box<ForwardError>> {
-    // Disable-fallback: first priority connection only,
-    // cooling or not — no cooldown skip to a later one.
     let connections = walk_candidates(connections, job.policy.disable_fallback);
     // Skip cooling connections unless every active one is
     // cooling or ignores rate limits (then try them all).
     let now = now_ms();
-    let any_ready = !job.policy.disable_fallback
-        && connections
-            .iter()
-            .any(|conn| conn.ignore_rate_limit || !is_cooling(state, &conn.id, now));
+    let any_ready = connections
+        .iter()
+        .any(|conn| conn.ignore_rate_limit || !is_cooling(state, &conn.id, now));
     let mut last_reply: Option<UpstreamReply> = None;
     let mut last_error: Option<Box<ForwardError>> = None;
+    // Failed-connection legs ride the final outcome:
+    // intra-provider failover dials stay in Request
+    // Logs, not just the last key's result.
+    let mut legs: Vec<crate::ActivityLeg> = Vec::new();
+    let mut last_reply_leg: Option<usize> = None;
+    let warp = job.warp_port.is_some();
     for conn in connections {
         if any_ready && !conn.ignore_rate_limit && is_cooling(state, &conn.id, now_ms()) {
             continue;
         }
         match attempt_connection(job, conn).await {
-            Attempt::Live(live) => return Ok(SendOutcome::Live(live)),
+            Attempt::Live(mut live) => {
+                let mut all = legs;
+                all.append(&mut live.extra_activity);
+                live.extra_activity = all;
+                return Ok(SendOutcome::Live(live));
+            }
             Attempt::ErrorFrame(reply) => {
+                if !conn.ignore_rate_limit {
+                    mark_cooling(state, &conn.id, now_ms() + cooldown_ms(&reply.headers));
+                }
                 tracing::warn!(
                     model = %model.id,
                     "custom connection error frame, trying next"
                 );
+                legs.push(super::send::failed_reply_leg(&reply, warp));
+                last_reply_leg = Some(legs.len() - 1);
                 last_reply = Some(reply);
             }
-            Attempt::Reply(reply) => {
-                // 401/403 is this key's rejection, 429 its
-                // quota: next active connection gets the
-                // request (disabled never in the walk).
-                if matches!(reply.status, 401 | 403 | 429) || reply.status >= 500 {
+            Attempt::Reply(mut reply) => {
+                // This key's rejection/quota/limit (incl.
+                // 402 credits, quota-shaped 400, 200 error
+                // envelope): next active connection gets
+                // the request (disabled never in the walk).
+                // Plain request-shaped 4xx is terminal.
+                if crate::failover::connection_retryable(
+                    reply.status,
+                    &reply.body,
+                    reply.content_type.as_deref(),
+                ) {
                     if !conn.ignore_rate_limit {
                         mark_cooling(state, &conn.id, now_ms() + cooldown_ms(&reply.headers));
                     }
@@ -1133,33 +1290,70 @@ async fn walk_once(
                         status = reply.status,
                         "custom connection failed, trying next"
                     );
+                    legs.push(super::send::failed_reply_leg(&reply, warp));
+                    last_reply_leg = Some(legs.len() - 1);
                     last_reply = Some(reply);
                     continue;
                 }
                 // Success and non-retryable 4xx return at once.
+                let mut all = legs;
+                all.append(&mut reply.extra_activity);
+                reply.extra_activity = all;
                 return Ok(SendOutcome::Buffered(Box::new(reply)));
             }
-            Attempt::Failed(error) => {
+            Attempt::Failed(mut error) => {
+                // Warp SOCKS tunnel failure is the egress,
+                // not this key: never park it, and
+                // short-circuit the walk on the first one
+                // — every remaining key shares the dead
+                // tunnel. The hop layer rotates and
+                // re-walks; prior failed legs ride along.
+                if super::send::warp_tunnel_failure(warp, &error.message) {
+                    let mut all = legs;
+                    all.extend(std::mem::take(&mut error.extra_activity).into_vec());
+                    error.extra_activity = all.into_boxed_slice();
+                    return Err(error);
+                }
                 // Network/SSRF/key failure on this connection:
                 // park it like a 5xx (except ignore-rate-limit)
                 // and try the next; last error wins.
                 if !conn.ignore_rate_limit {
                     mark_cooling(state, &conn.id, now_ms() + DEFAULT_COOLDOWN_MS);
                 }
+                legs.push(super::send::failed_error_leg(
+                    &model.id,
+                    &model.source,
+                    &error,
+                    warp,
+                ));
                 last_error = Some(error);
             }
         }
     }
-    if let Some(reply) = last_reply {
+    if let Some(mut reply) = last_reply {
+        // Main row is this reply; its own leg duplicates it.
+        if let Some(index) = last_reply_leg {
+            legs.remove(index);
+        }
+        let mut all = legs;
+        all.append(&mut reply.extra_activity);
+        reply.extra_activity = all;
         return Ok(SendOutcome::Buffered(Box::new(reply)));
     }
-    Err(last_error.unwrap_or_else(|| {
+    let mut error = last_error.unwrap_or_else(|| {
         forward_error_for(
             model,
             502,
             format!("{}: no connection available", node.prefix),
         )
-    }))
+    });
+    // Main row is the last error; its leg (last pushed)
+    // duplicates it. No-connection error has no leg.
+    legs.pop();
+    let mut all = legs;
+    all.extend(std::mem::take(&mut error.extra_activity).into_vec());
+    error.extra_activity = all.into_boxed_slice();
+    Err(error)
 }
 
 #[cfg(test)]
@@ -1239,11 +1433,42 @@ mod tests {
     }
 
     #[test]
-    fn disable_fallback_walk_candidates_first_only() {
+    fn disable_fallback_still_walks_intra_provider_keys() {
+        // disableFallback stops cross-provider/model
+        // fallback only; keys inside this provider
+        // still fail over in priority order.
         let connections = vec!["first", "second"];
-        assert_eq!(walk_candidates(&connections, true), ["first"]);
-        assert_eq!(walk_candidates(&connections, false).len(), 2);
+        assert_eq!(walk_candidates(&connections, true), ["first", "second"]);
+        assert_eq!(walk_candidates(&connections, false), ["first", "second"]);
         assert_eq!(walk_candidates::<&str>(&[], true).len(), 0);
+    }
+
+    #[test]
+    fn ovh_thinking_fields_stripped() {
+        let mut body = TtValue::parse(
+            r#"{"model":"ovh/x","preserve_thinking":true,"chat_template_kwargs":{"a":1},"enable_thinking":false,"temperature":0.5}"#,
+        )
+        .expect("parse");
+        strip_ovh_thinking_fields(&mut body);
+        for key in [
+            "preserve_thinking",
+            "chat_template_kwargs",
+            "enable_thinking",
+        ] {
+            assert!(body.get(key).is_none(), "{key} stripped");
+        }
+        assert_eq!(body.get("temperature").and_then(TtValue::as_f64), Some(0.5));
+    }
+
+    #[test]
+    fn retry_after_parks_connection() {
+        // 429 park (OVHcloud included): Retry-After
+        // seconds win, clamped; absent/garbled = 60s.
+        let headers = BTreeMap::from([("retry-after".to_string(), "120".to_string())]);
+        assert_eq!(cooldown_ms(&headers), 120_000);
+        let headers = BTreeMap::from([("retry-after".to_string(), "99999".to_string())]);
+        assert_eq!(cooldown_ms(&headers), MAX_COOLDOWN_MS);
+        assert_eq!(cooldown_ms(&BTreeMap::new()), DEFAULT_COOLDOWN_MS);
     }
 
     #[test]

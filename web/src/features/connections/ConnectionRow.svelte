@@ -34,7 +34,7 @@
     activeProxyDropdownId: string | null
     dropdownPos: { top: number; right: number }
     onToggleSelect: (id: string) => void
-    onSwapPriority: (idx: number, delta: -1 | 1) => void
+    onSwapPriority: (connId: string, delta: -1 | 1) => void
     onAssignProxyPool: (conn: ProviderConnection, poolId: string | null) => void
     onSelectFreebuffAccount: (connId: string) => void
     onRefreshOne: (conn: ProviderConnection) => void
@@ -89,7 +89,7 @@
   // badgeFor owns the precedence between the live probe and the
   // connection's persisted testStatus; the markup below only renders
   // the verdict it returns.
-  let connBadge = $derived(badgeFor(status, conn.testStatus, lastErr))
+  let connBadge = $derived(badgeFor(status, conn.testStatus, lastErr, conn.isActive))
   let appeal = $derived(appealUrl(conn))
 
   function openAppeal(url: string) {
@@ -125,7 +125,7 @@
             type="button"
             disabled={isFirst || !!reorderingConnId}
             title={isFirst ? 'Already first' : 'Move up'}
-            onclick={() => onSwapPriority(idx, -1)}
+            onclick={() => onSwapPriority(conn.id, -1)}
             class="p-1 rounded disabled:opacity-40 {isFirst || reorderingConnId
               ? 'text-text-muted/30 cursor-not-allowed'
               : 'hover:bg-sidebar text-text-muted hover:text-primary cursor-pointer'}"
@@ -136,7 +136,7 @@
             type="button"
             disabled={isLast || !!reorderingConnId}
             title={isLast ? 'Already last' : 'Move down'}
-            onclick={() => onSwapPriority(idx, 1)}
+            onclick={() => onSwapPriority(conn.id, 1)}
             class="p-1 rounded disabled:opacity-40 {isLast || reorderingConnId
               ? 'text-text-muted/30 cursor-not-allowed'
               : 'hover:bg-sidebar text-text-muted hover:text-primary cursor-pointer'}"
@@ -190,7 +190,15 @@
             </p>
           {/if}
           <div class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
-            {#if connBadge === 'queued'}
+            {#if connBadge === 'disabled'}
+              <span
+                class="inline-flex items-center gap-1.5 rounded-full font-semibold bg-surface-2 text-text-muted px-2 py-0.5 text-[10px]"
+                title="Disabled — excluded from routing"
+              >
+                <span class="size-1.5 rounded-full bg-text-muted/50"></span>
+                disabled
+              </span>
+            {:else if connBadge === 'queued'}
               <span
                 class="inline-flex items-center gap-1.5 rounded-full font-semibold bg-surface-2 text-text-muted px-2 py-0.5 text-[10px]"
                 title="Waiting for its turn"

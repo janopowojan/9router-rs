@@ -88,7 +88,7 @@ pub(crate) async fn chat_completions(
                                 .to_vec(),
                         )
                     });
-            stamp_client_response(&state, activity_id, &body);
+            stamp_client_outcome(&state, activity_id, status, &body);
             reply_response(status, content_type.as_deref(), body)
         }
         Err(e) if e.governance.is_some() => {
@@ -151,6 +151,69 @@ pub(crate) fn stamp_client_response(state: &AppState, activity_id: i64, body: &[
     if let Ok(mut store) = state.activity.lock() {
         store.update_client_response(activity_id, &payload_text(body));
     }
+}
+
+/// Stamp final body + amend the row to the final client
+/// status: a post-record translation/fold 502 must not
+/// stay logged 200/ok (log truth = client outcome).
+pub(crate) fn stamp_client_outcome(state: &AppState, activity_id: i64, status: u16, body: &[u8]) {
+    if activity_id <= 0 {
+        return;
+    }
+    if let Ok(mut store) = state.activity.lock() {
+        store.update_client_response(activity_id, &payload_text(body));
+        if status >= 400 {
+            let (message, _) = upstream_error_parts(body, false);
+            store.update_client_outcome(activity_id, i64::from(status), &message);
+        }
+    }
+}
+
+/// Provider error inside a 2xx buffered body: SSE error
+/// frame before any valid finish, or a JSON error
+/// envelope. Error after a valid finish is a completed
+/// stream (`DeepSeek` shape) — not an error outcome.
+fn body_error_message(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let mut finished = false;
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            finished = true;
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if chunk
+            .pointer("/choices/0/finish_reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|reason| !reason.is_empty())
+        {
+            finished = true;
+        }
+        if !finished
+            && let Some(message) = chunk
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .filter(|message| !message.is_empty())
+        {
+            return message.to_string();
+        }
+    }
+    if text.trim_start().starts_with('{')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim())
+        && value.get("choices").is_none()
+        && let Some(message) = value
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+    {
+        return message.to_string();
+    }
+    String::new()
 }
 
 fn stamp_client_error(state: &AppState, error: &ForwardError, _response: &Response) {
@@ -549,6 +612,7 @@ fn commit_live(
             extra_activity: std::mem::take(&mut live.extra_activity),
             guardrail_stream_block: true,
             warp: crate::WarpMark::new(false, live.warp_routed),
+            egress: crate::EgressAttribution::default(),
             provider_request_payload: String::new(),
             provider_request_headers: std::collections::BTreeMap::new(),
             provider_response_payload: String::new(),
@@ -579,6 +643,7 @@ fn commit_live(
         connection_id: live.connection_id.clone(),
         extra_activity: live.extra_activity.clone(),
         warp_routed: live.warp_routed,
+        egress: live.egress.clone(),
         provider_request_payload: live.provider_request_payload.clone(),
         provider_request_headers: live.provider_request_headers.clone(),
         detail: ingress.detail,
@@ -870,6 +935,7 @@ struct LiveRecord {
     connection_id: String,
     extra_activity: Vec<ActivityLeg>,
     warp_routed: bool,
+    egress: crate::EgressAttribution,
     provider_request_payload: String,
     provider_request_headers: std::collections::BTreeMap<String, String>,
     detail: LogDetail,
@@ -894,7 +960,7 @@ fn record_live_legs(store: &mut activity::Store, record: &LiveRecord) {
         store.record(
             activity::Input {
                 kind: record.kind.clone(),
-                model: leg.model.clone(),
+                model: auth::published_id(&leg.upstream, &leg.model),
                 requested_model: record.requested.clone(),
                 upstream: leg.upstream.clone(),
                 connection_id: leg.connection_id.clone(),
@@ -929,6 +995,9 @@ fn record_live_legs(store: &mut activity::Store, record: &LiveRecord) {
                 provider_response_payload: leg.provider_response_payload.clone(),
                 provider_request_headers: leg.provider_request_headers.clone(),
                 warp_routed: leg.warp_routed,
+                egress_key: leg.egress.key.clone(),
+                egress_epoch: leg.egress.epoch,
+                reset_at: leg.egress.reset_at,
                 leg: true,
                 ..activity::Input::default()
             },
@@ -955,7 +1024,7 @@ fn record_live_completion(record: &LiveRecord, outcome: &LiveOutcome) {
         store.record(
             activity::Input {
                 kind: record.kind.clone(),
-                model: record.model_id.clone(),
+                model: auth::published_id(&record.source, &record.model_id),
                 requested_model: record.requested.clone(),
                 upstream: record.source.clone(),
                 connection_id: record.connection_id.clone(),
@@ -971,11 +1040,11 @@ fn record_live_completion(record: &LiveRecord, outcome: &LiveOutcome) {
                 status_code,
                 finish_reason,
                 tool_calls: None,
-                failover_from: if record.model_id == record.requested {
-                    String::new()
-                } else {
-                    record.requested.clone()
-                },
+                failover_from: auth::failover_from(
+                    &record.requested,
+                    &record.source,
+                    &record.model_id,
+                ),
                 client: record.client.clone(),
                 tokens_saved: record.savings.tokens_saved,
                 rtk_original_tokens: record.savings.original_tokens,
@@ -987,9 +1056,13 @@ fn record_live_completion(record: &LiveRecord, outcome: &LiveOutcome) {
                 max_output_tokens,
                 effort: record.detail.effort.clone(),
                 thinking: record.detail.thinking.clone(),
-                upstream_error: match outcome.error {
-                    Some((_, reason)) if !outcome.guardrail_block => reason.to_string(),
-                    _ => String::new(),
+                upstream_error: if outcome.upstream_error.is_empty() {
+                    match outcome.error {
+                        Some((_, reason)) if !outcome.guardrail_block => reason.to_string(),
+                        _ => String::new(),
+                    }
+                } else {
+                    outcome.upstream_error.clone()
                 },
                 request_headers: record.detail.request_headers.clone(),
                 response_headers: record.response_headers.clone(),
@@ -1005,6 +1078,9 @@ fn record_live_completion(record: &LiveRecord, outcome: &LiveOutcome) {
                 provider_response_payload: outcome.provider_response_payload.clone(),
                 provider_request_headers: record.provider_request_headers.clone(),
                 warp_routed: record.warp_routed,
+                egress_key: record.egress.key.clone(),
+                egress_epoch: record.egress.epoch,
+                reset_at: record.egress.reset_at,
                 ..activity::Input::default()
             },
             now_ms(),
@@ -1028,6 +1104,7 @@ fn live_cost(record: &LiveRecord, usage: Option<dashboard::TokenUsage>) -> f64 {
         extra_activity: Vec::new(),
         guardrail_stream_block: false,
         warp: crate::WarpMark::new(false, false),
+        egress: crate::EgressAttribution::default(),
         provider_request_payload: String::new(),
         provider_request_headers: std::collections::BTreeMap::new(),
         provider_response_payload: String::new(),
@@ -1211,6 +1288,7 @@ async fn apply_post_hooks(
                     error.extra_activity =
                         std::mem::take(&mut reply.extra_activity).into_boxed_slice();
                     error.warp_routed = reply.warp_routed();
+                    error.egress = reply.egress.clone();
                     error
                         .provider_request_payload
                         .clone_from(&reply.provider_request_payload);
@@ -1285,7 +1363,7 @@ fn record_legs(store: &mut activity::Store, rec: &ForwardRecord<'_>) {
         store.record(
             activity::Input {
                 kind: rec.kind.to_string(),
-                model: leg.model.clone(),
+                model: auth::published_id(&leg.upstream, &leg.model),
                 requested_model: rec.requested.clone(),
                 upstream: leg.upstream.clone(),
                 connection_id: leg.connection_id.clone(),
@@ -1319,6 +1397,9 @@ fn record_legs(store: &mut activity::Store, rec: &ForwardRecord<'_>) {
                 provider_response_payload: leg.provider_response_payload.clone(),
                 provider_request_headers: leg.provider_request_headers.clone(),
                 warp_routed: leg.warp_routed,
+                egress_key: leg.egress.key.clone(),
+                egress_epoch: leg.egress.epoch,
+                reset_at: leg.egress.reset_at,
                 ..activity::Input::default()
             },
             now_ms(),
@@ -1343,7 +1424,7 @@ fn record_guardrail_block(
     store.record(
         activity::Input {
             kind: rec.kind.to_string(),
-            model: reply.model_id.clone(),
+            model: auth::published_id(&reply.source, &reply.model_id),
             requested_model: rec.requested.clone(),
             upstream: reply.source.clone(),
             connection_id: reply.connection_id.clone(),
@@ -1381,10 +1462,25 @@ fn record_guardrail_block(
             provider_response_payload: provider_response_of(reply),
             provider_request_headers: reply.provider_request_headers.clone(),
             warp_routed: reply.warp_routed(),
+            egress_key: reply.egress.key.clone(),
+            egress_epoch: reply.egress.epoch,
+            reset_at: reply.egress.reset_at,
             ..activity::Input::default()
         },
         now_ms(),
     )
+}
+
+fn reply_error_outcome(reply: &UpstreamReply) -> Option<(i64, String)> {
+    if reply.status >= 400 {
+        Some((
+            i64::from(reply.status),
+            upstream_error_parts(&reply.body, false).0,
+        ))
+    } else {
+        let message = body_error_message(&reply.body);
+        (!message.is_empty()).then_some((502, message))
+    }
 }
 
 fn record_main(
@@ -1404,6 +1500,7 @@ fn record_main(
             error.source.clone_from(&reply.source);
             error.connection_id.clone_from(&reply.connection_id);
             error.warp_routed = reply.warp_routed();
+            error.egress = reply.egress.clone();
             error
                 .provider_request_payload
                 .clone_from(&reply.provider_request_payload);
@@ -1413,6 +1510,10 @@ fn record_main(
             record_error(store, rec, &error, duration_ms)
         }
         Ok(reply) => {
+            // Log truth = client outcome: a >=400 reply or
+            // a 2xx body carrying a provider error frame /
+            // envelope is an error row, never ok/200.
+            let error_outcome = reply_error_outcome(reply);
             let usage = usage_from_reply(reply);
             let cost = activity_cost(rec.state, reply, usage);
             let (context_window, max_output_tokens) =
@@ -1420,7 +1521,7 @@ fn record_main(
             store.record(
                 activity::Input {
                     kind: rec.kind.to_string(),
-                    model: reply.model_id.clone(),
+                    model: auth::published_id(&reply.source, &reply.model_id),
                     requested_model: rec.requested.clone(),
                     upstream: reply.source.clone(),
                     connection_id: reply.connection_id.clone(),
@@ -1434,15 +1535,23 @@ fn record_main(
                     reasoning_tokens: usage.map(|u| u.reasoning),
                     cost,
                     duration_ms,
-                    status: "ok".to_string(),
-                    status_code: None,
-                    finish_reason: finish_reason_from_reply(reply),
-                    tool_calls: None,
-                    failover_from: if reply.model_id == rec.requested {
-                        String::new()
+                    status: if error_outcome.is_some() {
+                        "error".to_string()
                     } else {
-                        rec.requested.clone()
+                        "ok".to_string()
                     },
+                    status_code: error_outcome.as_ref().map(|(code, _)| *code),
+                    finish_reason: if error_outcome.is_some() {
+                        "stream_error".to_string()
+                    } else {
+                        finish_reason_from_reply(reply)
+                    },
+                    tool_calls: None,
+                    failover_from: auth::failover_from(
+                        &rec.requested,
+                        &reply.source,
+                        &reply.model_id,
+                    ),
                     client: rec.client.clone(),
                     tokens_saved: rec.savings.tokens_saved,
                     rtk_original_tokens: rec.savings.original_tokens,
@@ -1454,11 +1563,9 @@ fn record_main(
                     max_output_tokens,
                     effort: rec.detail.effort.clone(),
                     thinking: rec.detail.thinking.clone(),
-                    upstream_error: if reply.status >= 400 {
-                        upstream_error_parts(&reply.body, false).0
-                    } else {
-                        String::new()
-                    },
+                    upstream_error: error_outcome
+                        .as_ref()
+                        .map_or_else(String::new, |(_, message)| message.clone()),
                     request_headers: rec.detail.request_headers.clone(),
                     response_headers: reply.headers.clone(),
                     correlation_id: rec.detail.correlation_id.clone(),
@@ -1471,6 +1578,9 @@ fn record_main(
                     provider_response_payload: provider_response_of(reply),
                     provider_request_headers: reply.provider_request_headers.clone(),
                     warp_routed: reply.warp_routed(),
+                    egress_key: reply.egress.key.clone(),
+                    egress_epoch: reply.egress.epoch,
+                    reset_at: reply.egress.reset_at,
                     ..activity::Input::default()
                 },
                 now_ms(),
@@ -1486,15 +1596,15 @@ fn record_error(
     error: &ForwardError,
     duration_ms: i64,
 ) -> Option<i64> {
-    let model = if error.model.is_empty() {
-        rec.requested.clone()
-    } else {
-        error.model.clone()
-    };
     let upstream = if error.source.is_empty() {
         source_of(rec.state, &rec.requested)
     } else {
         error.source.clone()
+    };
+    let model = if error.model.is_empty() {
+        rec.requested.clone()
+    } else {
+        auth::published_id(&upstream, &error.model)
     };
     // Guardrail-blocked turn: the provider did the
     // work, so usage/cost stay on the error row
@@ -1569,6 +1679,9 @@ fn record_error(
             },
             provider_request_headers: error.provider_request_headers.clone(),
             warp_routed: error.warp_routed,
+            egress_key: error.egress.key.clone(),
+            egress_epoch: error.egress.epoch,
+            reset_at: error.egress.reset_at,
             ..activity::Input::default()
         },
         now_ms(),
@@ -1648,4 +1761,139 @@ pub(crate) fn finish_reason_from_reply(reply: &UpstreamReply) -> String {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod log_prefix_tests {
+    use super::*;
+
+    fn reply(model_id: &str, source: &str, legs: Vec<ActivityLeg>) -> UpstreamReply {
+        UpstreamReply {
+            status: 200,
+            content_type: Some("application/json".to_string()),
+            headers: std::collections::BTreeMap::new(),
+            body: br#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#
+                .to_vec(),
+            model_id: model_id.to_string(),
+            source: source.to_string(),
+            connection_id: String::new(),
+            responses_wire: false,
+            extra_activity: legs,
+            guardrail_stream_block: false,
+            warp: crate::WarpMark::new(false, false),
+            egress: crate::EgressAttribution::default(),
+            provider_request_payload: String::new(),
+            provider_request_headers: std::collections::BTreeMap::new(),
+            provider_response_payload: String::new(),
+        }
+    }
+
+    fn record(
+        state: &std::sync::Arc<AppState>,
+        requested: &str,
+        result: &Result<UpstreamReply, Box<ForwardError>>,
+    ) {
+        record_forward(&ForwardRecord {
+            state,
+            kind: "chat",
+            requested: requested.to_string(),
+            client: String::new(),
+            api_key_id: String::new(),
+            api_key_name: String::new(),
+            api_key_display: String::new(),
+            flight: 0,
+            started: std::time::Instant::now(),
+            savings: crate::RtkSavings::default(),
+            guardrail_block: None,
+            detail: LogDetail::default(),
+            result,
+        });
+    }
+
+    /// Direct kc/oc success logs the published id, not
+    /// the bare catalog id, and is not a failover.
+    /// Combo fallback legs keep their lane prefix.
+    #[test]
+    fn request_log_keeps_kc_oc_prefix() {
+        let dir =
+            std::env::temp_dir().join(format!("log-prefix-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = crate::Config {
+            data_dir: dir.clone(),
+            vault: router_core::vault::Vault::new([7u8; 32]),
+            ..crate::Config::default()
+        };
+        let state = crate::build_state(&config);
+        record(
+            &state,
+            "kc/intellect",
+            &Ok(reply("intellect", "kilo", vec![])),
+        );
+        record(
+            &state,
+            "oc/hy4-flash",
+            &Ok(reply("hy4-flash", "zen", vec![])),
+        );
+        // Bare requested, published prefixed served: same
+        // model, never a failover (device: kilo-auto/free
+        // -> kc/kilo-auto/free).
+        for (requested, served, source) in [
+            ("kilo-auto/free", "kilo-auto/free", "kilo"),
+            ("hy4-flash", "hy4-flash", "zen"),
+            ("qfmodel", "qd/qfmodel", "qoder"),
+            ("qfmodel", "qdcn/qfmodel", "qoder-cn"),
+            ("gemini-x", "agy/gemini-x", "antigravity-cli"),
+            ("claude-x", "kr/claude-x", "kiro"),
+            ("mini-x", "mmc/mini-x", "minimax-code"),
+        ] {
+            record(&state, requested, &Ok(reply(served, source, vec![])));
+        }
+        // Genuine: cross-lane same bare, and different model.
+        record(
+            &state,
+            "kc/kilo-auto/free",
+            &Ok(reply("kilo-auto/free", "zen", vec![])),
+        );
+        record(
+            &state,
+            "kilo-auto/free",
+            &Ok(reply("other/free", "kilo", vec![])),
+        );
+        let leg = ActivityLeg {
+            model: "intellect".to_string(),
+            upstream: "kilo".to_string(),
+            status: "error".to_string(),
+            status_code: Some(429),
+            ..ActivityLeg::default()
+        };
+        record(
+            &state,
+            "combo/mix",
+            &Ok(reply("hy4-flash", "zen", vec![leg])),
+        );
+        let events = state
+            .activity
+            .lock()
+            .expect("activity lock")
+            .get_detail_events();
+        assert_eq!(events.len(), 13, "{events:?}");
+        assert_eq!(events[0].model, "kc/intellect");
+        assert_eq!(events[0].requested_model, "kc/intellect");
+        assert_eq!(events[0].failover_from, "");
+        assert_eq!(events[1].model, "oc/hy4-flash");
+        assert_eq!(events[1].failover_from, "");
+        for event in &events[2..9] {
+            assert_eq!(event.failover_from, "", "{event:?}");
+        }
+        assert_eq!(events[2].model, "kc/kilo-auto/free");
+        assert_eq!(events[9].model, "oc/kilo-auto/free");
+        assert_eq!(events[9].failover_from, "kc/kilo-auto/free");
+        assert_eq!(events[10].failover_from, "kilo-auto/free");
+        assert!(events[11].leg);
+        assert_eq!(events[11].model, "kc/intellect");
+        assert_eq!(events[12].model, "oc/hy4-flash");
+        assert_eq!(events[12].failover_from, "combo/mix");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
